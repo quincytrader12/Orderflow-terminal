@@ -5,7 +5,7 @@
 // forward-tested on fresh data, and put together as a team.
 import { describe, expect, it } from 'vitest';
 import { checkFlow, buildSpec, FLOW_DEFAULT, type Flow } from './flow';
-import { dailyOf, Farm, farmKey, farmKind, farmNiche, ladderOf, paceIdOf, PACES, provenEdge, scoreOf, slipWhy, STAGES, VAULT, type FarmSave, type Survivor } from './farm';
+import { dailyOf, etaOf, etaWords, Farm, farmKey, farmKind, farmNiche, ladderOf, paceIdOf, PACES, provenEdge, scoreOf, slipWhy, STAGES, VAULT, type FarmSave, type Survivor } from './farm';
 import { COSTS } from './backtest';
 import { ctxOf, type Market } from './library';
 import { runAll, withBench } from './research';
@@ -941,5 +941,62 @@ describe('variety in the top lists, and the deploy card', () => {
     expect(card.dd95).toBe(0.12);
     expect(card.recoverDays).toBe(3);
     expect(cardWords(card).join(' | ')).toMatch(/about 2\.0 trades a week \| a bad run: −12 %.*\| longest stretch below its best: 3 days \| starts on probation at ¼ size/);
+  });
+});
+
+describe('v2.8: families that proved themselves are bred from more — the tests stay the same', () => {
+  const sv = (id: string, strategies: string[], stage: Survivor['stage']) =>
+    ({ id, key: id, flow: flow({ strategies }), name: id, style: 'intraday', tfH: 1, coins: ['BTC'], stage, oos: { sharpe: 2, trades: 40 } }) as unknown as Survivor;
+
+  it('a block in proven strategies is drawn more often (up to three times), others as before', () => {
+    let t = 1_000_000;
+    const farm = new Farm({ coins: ['BTC'], styles: ['intraday'] }, { seed: 1, now: () => t });
+    const w = (k: string) => (farm as unknown as { weight(k: string): number }).weight(k);
+    const before = { macd: w('strategy:macd'), rsi: w('strategy:rsi') };
+    farm.survivors = [sv('a', ['macd'], 'proven'), sv('b', ['macd', 'rsi'], 'proving'), sv('c', ['macd'], 'proven')];
+    t += 61_000;
+    expect(w('strategy:macd')).toBeCloseTo(before.macd * 2, 9);
+    expect(w('strategy:rsi')).toBe(before.rsi);
+    // four or more proven: three times, no more
+    farm.survivors = Array.from({ length: 7 }, (_, i) => sv(`p${i}`, ['macd'], 'proven'));
+    t += 61_000;
+    expect(w('strategy:macd')).toBeCloseTo(before.macd * 3, 9);
+  });
+});
+
+describe('v2.8: about how long each recruit has to go', () => {
+  const x = (o: Partial<Survivor>) => ({ tfH: 1 / 12, oos: { trades: 0, bars: 0 }, forward: null, ...o }) as unknown as Survivor;
+  it('from its fresh-data pace, or its live paper pace when faster, or its test pace before it has either', () => {
+    // 10 fresh trades in 4 days: 15 to go at 2.5 a day
+    expect(etaOf(x({ forward: { trades: 10, days: 4 } as Survivor['forward'] }))).toMatchObject({ need: 15, days: 6, from: 'fresh' });
+    // live paper is faster: 20 in 2 days, 5 to go
+    expect(etaOf(x({ forward: { trades: 10, days: 4 } as Survivor['forward'], shadow: { trades: 20, days: 2, ret: 0, winRate: 0, sharpe: 0, at: 0 } }))).toMatchObject({ need: 5, days: 0.5, from: 'paper' });
+    // nothing fresh yet: its unseen stretch — 365 trades over a year of 5-minute candles is one a day
+    const e = etaOf(x({ oos: { trades: 365, bars: 105_120 } as Survivor['oos'] }));
+    expect(e).toMatchObject({ need: 25, from: 'test' });
+    expect(e!.days).toBeCloseTo(25, 6);
+    expect(etaOf(x({}))).toBeNull();
+    expect(etaOf(x({ forward: { trades: 30, days: 3 } as Survivor['forward'] }))).toMatchObject({ need: 0 });
+  });
+  it('in words', () => {
+    expect(etaWords({ need: 13, days: 2.2, perDay: 6, from: 'fresh' })).toBe('about 2 days to 25 trades (13 to go)');
+    expect(etaWords({ need: 3, days: 0.2, perDay: 15, from: 'paper' })).toBe('about 5 hours to 25 trades (3 to go, on live paper)');
+    expect(etaWords({ need: 25, days: 100, perDay: 0.25, from: 'test' })).toBe('about 3 months to 25 trades (25 to go, at its test pace)');
+    expect(etaWords({ need: 0, days: 0, perDay: 1, from: 'fresh' })).toBe('has its 25 trades');
+    expect(etaWords(null)).toBe('no pace to go by yet');
+  });
+});
+
+describe('v2.8: one look at the vault for a kind, however many bots are tested at once', () => {
+  it('a queued bot whose kind failed at the vault since it was queued is dropped', () => {
+    const farm = new Farm({ coins: ['BTC'], styles: ['intraday'] }, { seed: 1 });
+    const f = flow({ strategies: ['macd'] });
+    const F = farm as unknown as { queue: { flow: Flow; is: unknown }[]; burn(f: Flow): void; nextQueued(): unknown };
+    const other = flow({ strategies: ['rsi'] });
+    F.queue.push({ flow: f, is: {} }, { flow: other, is: {} });
+    F.burn(f);
+    // (step and takeJob both take the next bot this way)
+    expect((F.nextQueued() as { flow: Flow }).flow).toBe(other);
+    expect(F.queue).toHaveLength(0);
   });
 });

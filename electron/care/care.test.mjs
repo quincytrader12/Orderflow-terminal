@@ -757,4 +757,22 @@ describe('the scalping army on the phone', () => {
     expect(msg.html).toMatch(/2 proven scalping strategies so far · Sharpe together 1\.10 \(needs 1\.5\)/);
     expect(msg.html).toMatch(/VWAP band <i>\(wins 66%\)<\/i>[\s\S]*needs: 12 of 25 fresh-data trades/);
   });
+
+  it('v2.8 /army while it forms: the starter army on paper, and how long each recruit has to go', () => {
+    const a = { ...army(['a', 'b']), ready: false, sharpe: 1.1 };
+    const ap = new Approvals({
+      db: { get: () => undefined, set: () => {} },
+      teams: () => [],
+      deployed: () => [],
+      deploy: async () => {},
+      army: () => a,
+      starter: () => ({ [a.members[0].id]: { trades: 4, ret: 0.02, winRate: 0.75, sharpe: 2, days: 2, at: 0 }, [a.members[1].id]: { trades: 2, ret: -0.004, winRate: 0.5, sharpe: 0, days: 2, at: 0 } }),
+      recruits: () => [{ id: 'r', name: 'VWAP band · r', style: 'scalp5', coins: ['BTC'], stage: 'proving', winRate: 0.66, trades: 90, missing: ['12 of 25 fresh-data trades'], eta: { need: 13, days: 2.2, perDay: 6, from: 'fresh' } }],
+    });
+    const [msg] = ap.armyPool();
+    expect(msg.keyboard).toBeUndefined();
+    expect(msg.html).toMatch(/Starter army \(paper\)[\s\S]*6 paper trades · \+0\.8% at equal shares · wins 67%[\s\S]*Live deploy waits for the full army/);
+    expect(msg.html).toMatch(/paper 4 tr \+2\.0%/);
+    expect(msg.html).toMatch(/⏱ about 2 days to 25 trades \(13 to go\)/);
+  });
 });

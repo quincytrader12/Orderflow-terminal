@@ -503,6 +503,47 @@ describe('v2.5: regimes, and the army’s recruits on paper', () => {
     expect(shadowed.at(-1).rec1).toMatchObject({ trades: 1, winRate: 0 });
     expect(shadowed.at(-1).rec1.ret).toBeLessThan(0);
   });
+
+  it('v2.8: with the swarm stopped the recruits are still paper-traded — never an order — and starting the swarm hands over without taking the signal twice', async () => {
+    const now = Date.UTC(2026, 10, 5, 12);
+    const { s, ex, shadowed } = setup(now, [], [{ id: 'rec1', name: 'carry · x', spec: carry(), tfH: 1, blocked: [] }]);
+    sw = s;
+    sw.setMode('paper');
+    expect(await sw.paperIdle()).toBe(true);
+    expect(sw.running).toBe(false);
+    expect(sw.paperArmy.open).toHaveLength(1);
+    expect(sw.paperArmy.open[0]).toMatchObject({ rid: 'rec1', coin: 'ETH', side: 'sell' });
+    expect(ex.ccxt.placeOrder).not.toHaveBeenCalled();
+    // the same signal on the next look: not taken again
+    const at = sw.paperArmy.open[0].at;
+    sw.paperArmy.open = [];
+    await sw.paperIdle();
+    expect(sw.paperArmy.open).toHaveLength(0);
+    // the swarm starts: the same paper book, and the signal already acted on is not taken again either
+    await sw.start();
+    await sw.slow();
+    expect(sw.paperArmy.open).toHaveLength(0);
+    await sw.stop();
+    // a paper trade left open is followed on 1-minute candles: the price runs through its stop
+    sw.paperArmy.open = [{ rid: 'rec1', coin: 'ETH', side: 'sell', entry: 3000, stop: 3010, target: 2900, until: at + 24 * HOUR, at }];
+    const ohlcv = ex.ccxt.ohlcv.getMockImplementation();
+    ex.ccxt.ohlcv = vi.fn(async (e, sym, tf, n) => (tf === '1m' ? [{ time: at + 60_000, open: 3001, high: 3020, low: 2999, close: 3015, volume: 1 }] : ohlcv(e, sym, tf, n)));
+    sw.shadowAt = 0;
+    await sw.paperIdle();
+    expect(sw.paperArmy.open).toHaveLength(0);
+    expect(shadowed.at(-1).rec1).toMatchObject({ trades: 1, winRate: 0 });
+    expect(ex.ccxt.placeOrder).not.toHaveBeenCalled();
+  });
+
+  it('v2.8: nothing to follow — no recruit, no open paper trade — asks the exchange for nothing', async () => {
+    const now = Date.UTC(2026, 10, 5, 12);
+    const { s, ex } = setup(now, []);
+    sw = s;
+    const before = ex.ccxt.ohlcv.mock.calls.length;
+    expect(await sw.paperIdle()).toBe(false);
+    expect(ex.ccxt.ohlcv.mock.calls.length).toBe(before);
+    expect(ex.ccxt.history).not.toHaveBeenCalled();
+  });
 });
 
 describe('v2.6: strategies bred on 10-second order flow run on the swarm’s own trade stream', () => {

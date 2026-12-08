@@ -1,10 +1,15 @@
 import type { XPost } from '../shared/xapi';
 import type { Authority, LabConfig, LabDeployed, LabStatus, LabTest } from '../lab/store';
 import type { ResearchResult, VariantScore } from '../lab/research';
-import type { FarmCfg, FarmState } from '../lab/farm';
+import type { FarmCfg, FarmState, ShadowRecord } from '../lab/farm';
 
 /** the edge finder's state as the desktop process reports it */
-export type FarmView = FarmState & { starting?: boolean; wanted?: boolean };
+export type FarmView = FarmState & {
+  starting?: boolean;
+  wanted?: boolean;
+  /** the starter army's live paper record, by member id (the swarm paper-trades an army not deployed yet, on each member's own coins) */
+  starterPaper?: Record<string, ShadowRecord>;
+};
 import type { StrategySpec } from '../lab/backtest';
 import type { Kline } from '../core/types';
 import type { TokenInfo, WalletActivity, WalletBalances } from '../shared/solana';

@@ -14,7 +14,7 @@
 import { accountWords, needWords } from '../../src/lab/accountFit.ts';
 import { randomBytes } from 'node:crypto';
 import { escapeHtml as e } from '../../src/shared/telegram.ts';
-import { paceIdOf, sizedUp } from '../../src/lab/farm.ts';
+import { etaWords, paceIdOf, sizedUp } from '../../src/lab/farm.ts';
 import { flowWords } from '../../src/lab/flowWords.ts';
 import { regimeList } from '../../src/lab/regime.ts';
 import { bullets, card, date, drop, fine, head, note, num, pct, section, table } from '../../src/shared/tgcard.ts';
@@ -246,6 +246,8 @@ export class Approvals {
     /** the scalping army (farm.ts), its recruits, and deploying all of it at once */
     this.armyFn = o.army ?? (() => null);
     this.recruitsFn = o.recruits ?? (() => []);
+    /** the starter army's live paper record, by member id */
+    this.starterFn = o.starter ?? (() => ({}));
     this.armyDeployFn = o.deployArmy ?? null;
     /** rotation: every deployment ({ id, on, pausedBy, spec: { name } }), swapping one member in, telling the edge finder who is benched */
     this.deploymentsFn = o.deployments ?? (() => []);
@@ -357,12 +359,19 @@ export class Approvals {
     if (a?.ready) return [{ html: armyText(a, { swarm: this.swarmFn() }), keyboard: this.makeArmy(a) }];
     const have = a?.members ?? [];
     const recruits = this.recruitsFn() ?? [];
+    const paper = this.starterFn() ?? {};
+    const recs = have.map((m) => paper[m.id]).filter((r) => r?.trades > 0);
+    const trades = recs.reduce((n, r) => n + r.trades, 0);
+    const starter = trades
+      ? `${trades} paper trade${trades === 1 ? '' : 's'} · ${pct(recs.reduce((n, r) => n + r.ret, 0) / have.length, 1)} at equal shares · wins ${Math.round((recs.reduce((n, r) => n + r.winRate * r.trades, 0) / trades) * 100)}%`
+      : 'waiting for the first signal';
     return [
       {
         html: card([
           head('⚔️', 'The scalping army is forming', have.length ? `${have.length} proven scalping ${have.length === 1 ? 'strategy' : 'strategies'} so far${a && a.sharpe < 1.5 ? ` · Sharpe together ${num(a.sharpe)} (needs 1.5)` : ''}.` : 'No proven scalping strategy yet.'),
-          have.length ? section('✅ In the army', have.map((m) => `⚡ ${e(m.name.split(' · ')[0])} <i>(${tfWords(m.tfH)}${Number.isFinite(m.oos?.winRate) ? ` · wins ${Math.round(m.oos.winRate * 100)}%` : ''})</i>`)) : null,
-          recruits.length ? section('⏳ On their way', recruits.slice(0, 5).map((r) => `• ${e(r.name.split(' · ')[0])}${Number.isFinite(r.winRate) ? ` <i>(wins ${Math.round(r.winRate * 100)}%)</i>` : ''}\n      <i>needs: ${e(r.missing.join('; ') || 'time on fresh data')}</i>${r.shadow?.trades ? `\n      <i>live paper: ${r.shadow.trades} trade${r.shadow.trades === 1 ? '' : 's'} · ${pct(r.shadow.ret, 1)} · wins ${Math.round(r.shadow.winRate * 100)}%</i>` : ''}`)) : null,
+          have.length ? section('🪖 Starter army (paper)', [`<i>Paper-traded live together on their own coins, swarm running or not — never an order: ${starter}. Live deploy waits for the full army.</i>`]) : null,
+          have.length ? section('✅ In the army', have.map((m) => `⚡ ${e(m.name.split(' · ')[0])} <i>(${tfWords(m.tfH)}${Number.isFinite(m.oos?.winRate) ? ` · wins ${Math.round(m.oos.winRate * 100)}%` : ''}${paper[m.id]?.trades ? ` · paper ${paper[m.id].trades} tr ${pct(paper[m.id].ret, 1)}` : ''})</i>`)) : null,
+          recruits.length ? section('⏳ On their way', recruits.slice(0, 5).map((r) => `• ${e(r.name.split(' · ')[0])}${Number.isFinite(r.winRate) ? ` <i>(wins ${Math.round(r.winRate * 100)}%)</i>` : ''}\n      <i>needs: ${e(r.missing.join('; ') || 'time on fresh data')}</i>${r.eta !== undefined ? `\n      <i>⏱ ${e(etaWords(r.eta))}</i>` : ''}${r.shadow?.trades ? `\n      <i>live paper: ${r.shadow.trades} trade${r.shadow.trades === 1 ? '' : 's'} · ${pct(r.shadow.ret, 1)} · wins ${Math.round(r.shadow.winRate * 100)}%</i>` : ''}`)) : null,
           section('What the army needs', bullets(['Three or more proven scalping strategies (1-, 5-, 15-minute or hourly)', 'Each significant on the unseen data (or confirmed on new coins) and proven on fresh data', 'No two moving together, and a Sharpe of 1.5+ together'])),
           note('Leave the edge finder running on the scalping paces — the army is sent here the moment it is ready.'),
         ]),

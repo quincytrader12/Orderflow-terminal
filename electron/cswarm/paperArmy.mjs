@@ -21,6 +21,17 @@ export class PaperArmy {
     this.open = saved?.open ?? [];
     /** each recruit's record: { trades, wins, ret, first, last, days: { [day]: ret } } */
     this.recs = saved?.recs ?? {};
+    /** the last signal candle each recruit acted on, per coin ("rid|coin" → candle time): one paper trade a signal, swarm running or not */
+    this.seen = saved?.seen ?? {};
+  }
+
+  /** a signal on a candle already acted on is not taken again */
+  fresh(rid, coin, bar) {
+    return bar > (this.seen[`${rid}|${coin}`] ?? 0);
+  }
+
+  markSeen(rid, coin, bar) {
+    this.seen[`${rid}|${coin}`] = bar;
   }
 
   isOpen(rid, coin) {
@@ -50,6 +61,51 @@ export class PaperArmy {
       this.close(p, exit, now, hitStop ? 'stop' : hitTarget ? 'target' : 'time');
       closed.push(p);
       return false;
+    });
+    return closed;
+  }
+
+  /**
+   * While the swarm is stopped there is no live price stream: the open paper trades on a coin are
+   * followed on its 1-minute candles instead, as carefully as a candle allows — a candle that
+   * touched both the stop and the target counts as the stop, and the minute the trade opened in
+   * (part of it before the entry) can only stop it out, never reach the target. Returns those closed.
+   */
+  tickBars(coin, bars, barMs, now) {
+    const closed = [];
+    this.open = this.open.filter((p) => {
+      if (p.coin !== coin) return true;
+      const long = p.side === 'buy';
+      for (const b of bars) {
+        if (b.time + barMs <= p.at) continue;
+        const partial = b.time < p.at;
+        const stopHit = long ? b.low <= p.stop : b.high >= p.stop;
+        const targetHit = !partial && p.target !== null && (long ? b.high >= p.target : b.low <= p.target);
+        if (stopHit) {
+          // a stop fills at the stop — or at the open, if the candle opened past it
+          const gap = !partial && (long ? b.open < p.stop : b.open > p.stop);
+          this.close(p, gap ? b.open : p.stop, Math.max(p.at, b.time), 'stop');
+          closed.push(p);
+          return false;
+        }
+        if (targetHit) {
+          this.close(p, p.target, b.time, 'target');
+          closed.push(p);
+          return false;
+        }
+        if (b.time + barMs >= p.until && b.time + barMs <= now) {
+          this.close(p, b.close, b.time + barMs, 'time');
+          closed.push(p);
+          return false;
+        }
+      }
+      // no candles for a long while (the coin's history unavailable): closed where it opened, as the live tick does
+      if (now >= p.until + 10 * 60_000 && !bars.some((b) => b.time + barMs > p.at)) {
+        this.close(p, p.entry, now, 'no price');
+        closed.push(p);
+        return false;
+      }
+      return true;
     });
     return closed;
   }
@@ -89,9 +145,10 @@ export class PaperArmy {
   keepOnly(ids) {
     this.open = this.open.filter((p) => ids.has(p.rid));
     for (const rid of Object.keys(this.recs)) if (!ids.has(rid)) delete this.recs[rid];
+    for (const k of Object.keys(this.seen)) if (!ids.has(k.split('|')[0])) delete this.seen[k];
   }
 
   toJSON() {
-    return { open: this.open, recs: this.recs };
+    return { open: this.open, recs: this.recs, seen: this.seen };
   }
 }

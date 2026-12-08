@@ -1769,6 +1769,7 @@ app.whenReady().then(async () => {
     // the scalping army: every member at once, with the swarm's coins and a slot for each
     army: () => lab?.farmState().army ?? null,
     recruits: () => lab?.farmState().armyRecruits ?? [],
+    starter: () => lab?.farmState().starterPaper ?? {},
     deployArmy: (authority) => deployArmy(authority, 'phone'),
     // rotation: a benched member (paused for drifting, or retired) is replaced by the next proven one, on your tap
     deployments: () => (lab ? lab.deployedList : []),
@@ -2026,6 +2027,13 @@ app.whenReady().then(async () => {
           setInterval(() => flowRec.sync(), 60_000);
         }, 120_000);
       }
+      // the army's recruits are paper-traded live while the swarm is stopped too (never an order):
+      // once a minute, on the swarm's coins — the running swarm does it itself
+      if (process.env.NOVUS_NO_IDLEPAPER !== '1')
+        setTimeout(() => {
+          void cswarm.paperIdle();
+          setInterval(() => void cswarm.paperIdle(), 60_000);
+        }, 150_000);
       log('info', 'exchange services ready');
     })
     .catch((e) => {

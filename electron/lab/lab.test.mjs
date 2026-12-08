@@ -7,6 +7,7 @@ import { CryptoSwarm } from '../cswarm/cswarm.mjs';
 import { evaluate, research, scoreVariants } from '../../src/lab/research.ts';
 import { alignFunding, LabService } from './lab.mjs';
 import { createFarmRunner } from './farmLoop.mjs';
+import { FLOW_DEFAULT } from '../../src/lab/flow.ts';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -647,5 +648,48 @@ describe('the 10-second order-flow pace', () => {
     expect(asked[0].from).toBe(now - 14 * 86_400_000);
     lab.farmHealth(r);
     expect(lab.farmData).toMatchObject({ ok: true, tries: 0, building: ['ETH 4 h'] });
+  });
+});
+
+describe('v2.8: the starter army on paper', () => {
+  const flow = { ...FLOW_DEFAULT, style: 'scalp5', coins: 'BTC ETH', models: [], risks: [] };
+  const setup = () => {
+    const pushed = [];
+    const lab = new LabService({ ccxt: {}, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: (ch, m) => ch === 'lab:farm' && pushed.push(m), makeWorker: inlineWorker, now: () => T0 });
+    const posted = [];
+    lab.farmW = { postMessage: (m) => posted.push(m) };
+    const base = lab.farmState.bind(lab);
+    lab.farmState = () => ({
+      ...base(),
+      armyRecruits: [{ id: 'r1', name: 'Recruit · r1', flow, tfH: 1 / 12, regimes: { blocked: [] } }],
+      army: { ready: false, members: [{ id: 'm1', name: 'Member · m1', flow, tfH: 1 / 12, coins: ['BTC', 'ETH'], assigned: ['ETH'], regimes: { blocked: ['wild-range'] } }, { id: 'm2', name: 'Member · m2', flow, tfH: 0.25, coins: ['SOL'], regimes: { blocked: [] } }] },
+    });
+    return { lab, posted, pushed };
+  };
+  const T0 = Date.UTC(2026, 11, 8);
+
+  it('the members of an army not deployed yet are paper-traded beside the recruits, each on its own coins', () => {
+    const { lab } = setup();
+    const list = lab.armyShadow();
+    expect(list.map((x) => [x.id, x.coins ?? null, x.blocked])).toEqual([
+      ['r1', null, []],
+      ['army:m1', ['ETH'], ['wild-range']],
+      ['army:m2', ['SOL'], []],
+    ]);
+    // a deployed member trades for real: not on paper
+    lab.deployedList = [{ id: 'L1', on: true, spec: { name: 'Member · m2' }, targets: { crypto: true } }];
+    expect(lab.armyShadow().map((x) => x.id)).toEqual(['r1', 'army:m1']);
+  });
+
+  it('their paper records are shown, never sent to the edge finder (they do not count toward proven)', () => {
+    const { lab, posted, pushed } = setup();
+    const rec = { trades: 3, ret: 0.01, winRate: 2 / 3, sharpe: 1, days: 1, at: T0 };
+    lab.farmShadow({ r1: rec, 'army:m1': { ...rec, trades: 5 } });
+    expect(posted).toEqual([{ type: 'shadow', records: { r1: rec } }]);
+    expect(lab.farmState().starterPaper).toEqual({ m1: { ...rec, trades: 5 } });
+    expect(pushed.at(-1).starterPaper).toEqual({ m1: { ...rec, trades: 5 } });
+    // only the starter's: nothing to the edge finder
+    lab.farmShadow({ 'army:m2': rec });
+    expect(posted).toHaveLength(1);
   });
 });

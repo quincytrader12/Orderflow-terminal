@@ -12,6 +12,7 @@ import { desktop, type FarmView } from "../desktop/bridge";
 import { sendToBot } from "../lab/bridge";
 import {
   cardWords,
+  etaWords,
   isStar,
   LADDER,
   sizedUp,
@@ -1156,6 +1157,7 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
                 <th title="Its share of the army's risk: inverse volatility, so each member carries the same risk">SHARE OF RISK</th>
                 <th className="l" title="The market regimes it sits out live: those where it lost on data it never saw (volatility against the last 200 candles; trending or ranging by how straight the price moved)">SITS OUT</th>
                 <th title="Its record on fresh data: the vault and the candles since it was found">FRESH DATA</th>
+                <th title="Starter army: until it is deployed, the army is paper-traded live on each member's own coins (swarm running or not) — never an order. Shown here only: it does not count toward proven.">ON PAPER</th>
                 <th className="l">STAGE</th>
               </tr>
             </thead>
@@ -1172,6 +1174,17 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
                   <td className="mono">{pct(m.weight, 0)}</td>
                   <td className="l muted" data-member-sits>{regimeList(m.regimes?.blocked) || "—"}</td>
                   <td className="mono">{m.fresh ? `${pct(m.fresh.ret)} · ${m.fresh.trades} tr` : "—"}</td>
+                  <td className="mono" data-member-paper>
+                    {farm.starterPaper?.[m.id]?.trades ? (
+                      <span className={farm.starterPaper[m.id].ret >= 0 ? "up" : "down"}>
+                        {pct(farm.starterPaper[m.id].ret, 1)} · {farm.starterPaper[m.id].trades} tr
+                      </span>
+                    ) : deployed.some((d) => d.name === m.name) ? (
+                      "live"
+                    ) : (
+                      "waiting"
+                    )}
+                  </td>
                   <td className={`l ${STAGE_TONE[m.stage] ?? ""}`}>{LADDER.find((l) => l.id === m.stage)?.name ?? m.stage}</td>
                 </tr>
               ))}
@@ -1197,6 +1210,7 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
             </div>
           ) : (
             <div className="lab-line muted">
+              <StarterLine a={a} paper={farm.starterPaper} />
               Forming: {a.members.length < 3 ? `${a.members.length} of 3 members needed` : `Sharpe together ${num(a.sharpe)} (needs 1.5)`}
               {a.members.some((m) => !m.card?.fit?.fits) ? " · a member does not fit the account yet" : ""} — it is offered on your phone (/army) the moment it is ready.
             </div>
@@ -1215,17 +1229,43 @@ function ArmyBox({ farm, explain, busy, onSel, onMsg, onFocus }: { farm: FarmVie
             <div key={r.id} className="lab-line" onClick={() => onSel(r.id)}>
               <b>{r.name.split(" · ")[0]}</b> <span className="muted">· {paceOf(r.style)} · {LADDER.find((l) => l.id === r.stage)?.name ?? r.stage}{Number.isFinite(r.winRate) ? ` · wins ${pct(r.winRate!, 0)}` : ""}</span>
               <div className="muted">needs: {r.missing.join("; ") || "time on fresh data"}</div>
+              {r.eta !== undefined && (
+                <div className="muted" data-recruit-eta title="At the pace it trades — on fresh data or live paper, whichever is faster (its test pace before it has any). Only a guide: the trades still have to come in, in profit and steady.">
+                  ⏱ {etaWords(r.eta)}
+                </div>
+              )}
               {r.shadow && r.shadow.trades > 0 ? (
                 <div className="muted" data-recruit-paper>
                   live paper: {r.shadow.trades} trade{r.shadow.trades === 1 ? "" : "s"} · <span className={r.shadow.ret >= 0 ? "up" : "down"}>{pct(r.shadow.ret, 1)}</span> · wins {pct(r.shadow.winRate, 0)}
                 </div>
               ) : (
-                <div className="muted" data-recruit-paper>live paper: waiting for its first signal (the swarm paper-trades it while running)</div>
+                <div className="muted" data-recruit-paper>live paper: waiting for its first signal (paper-traded live, swarm running or not)</div>
               )}
             </div>
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** the starter army: the proven members so far, paper-traded together until the full army is ready */
+function StarterLine({ a, paper }: { a: NonNullable<FarmView["army"]>; paper?: FarmView["starterPaper"] }) {
+  const recs = a.members.map((m) => paper?.[m.id]).filter((r): r is NonNullable<typeof r> => !!r && r.trades > 0);
+  const trades = recs.reduce((n, r) => n + r.trades, 0);
+  const wins = recs.reduce((n, r) => n + r.winRate * r.trades, 0);
+  const ret = recs.length ? recs.reduce((n, r) => n + r.ret, 0) / a.members.length : 0;
+  return (
+    <div data-army-starter>
+      <b>🪖 STARTER ARMY (paper)</b> — the {a.members.length} proven member{a.members.length === 1 ? "" : "s"} so far, paper-traded live together on {a.members.length === 1 ? "its" : "their"} own coins:{" "}
+      {trades ? (
+        <>
+          {trades} trade{trades === 1 ? "" : "s"} · <span className={ret >= 0 ? "up" : "down"}>{pct(ret, 1)}</span> at equal shares · wins {pct(wins / trades, 0)}
+        </>
+      ) : (
+        "waiting for the first signal"
+      )}
+      . Live deploy waits for the full army.
     </div>
   );
 }
@@ -1676,12 +1716,20 @@ function Settings({
             Gentle
           </button>
           <button
+            className={`chip${pace === "balanced" ? " active" : ""}`}
+            onClick={() => setPace("balanced")}
+            title="One processor core plus up to two helper threads, leaving cores free: several times more bots an hour, the terminal stays smooth"
+          >
+            Balanced
+          </button>
+          <button
             className={`chip${pace === "full" ? " active" : ""}`}
             onClick={() => setPace("full")}
-            title="One processor core flat out: more bots an hour"
+            title="Every spare processor core (helper threads, as many as your computer's cores and free memory allow): the most bots an hour. The tests are the same at every speed."
           >
             Full
           </button>
+          {farm.running && (farm.threads ?? 1) > 1 && <span className="muted">breeding on {farm.threads} threads</span>}
         </div>
         <div className="farm-chips">
           <span>Shuffle drawdown limit</span>

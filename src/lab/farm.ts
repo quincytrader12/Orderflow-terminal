@@ -104,8 +104,12 @@ export interface FarmCfg {
   /** the trading styles bred (each needs its candles: 15 m, 1 h, 4 h, 1 d) */
   styles: StyleId[];
   sides: "both" | "long";
-  /** gentle: uses about half of one processor core, so the terminal stays smooth; full: as fast as it can */
-  pace: "gentle" | "full";
+  /**
+   * gentle: about half of one processor core, so the terminal stays smooth; balanced: one core
+   * plus up to two helper threads; full: every spare core (helper threads, as many as the
+   * computer's cores and free memory allow). The tests are the same at every speed.
+   */
+  pace: "gentle" | "balanced" | "full";
   /** the deepest drawdown allowed in the unlucky 1-in-20 shuffle, at 1 % risk a trade */
   maxDD: number;
   /** the version of these settings (2: scalping is bred beside intraday and swing) */
@@ -355,6 +359,8 @@ export interface FarmState {
   running: boolean;
   cfg: FarmCfg;
   startedAt: number;
+  /** threads breeding: this one plus its helpers (farmLoop.mjs) */
+  threads?: number;
   gen: number;
   tried: number;
   /** bots tried a minute, recently */
@@ -561,6 +567,56 @@ export interface ArmyRecruit {
   tfH: number;
   shadow?: ShadowRecord;
   regimes?: { blocked: RegimeKey[] };
+  /** about how long until it has its 25 fresh trades, at the pace it trades (null: no pace to go by yet) */
+  eta?: RecruitEta | null;
+}
+
+/**
+ * About how long a recruit needs to reach its 25 fresh trades: from the pace it has traded on
+ * fresh data or on live paper (the faster route), or — before it has any — on the unseen
+ * stretch of its test. Only a guide: the trades still have to come in, in profit and steady,
+ * before it counts as proven.
+ */
+export interface RecruitEta {
+  /** trades still to come (0: it has them, and waits on the rest) */
+  need: number;
+  /** days, at its pace */
+  days: number;
+  /** trades a day it is going at */
+  perDay: number;
+  /** where the pace comes from */
+  from: "fresh" | "paper" | "test";
+}
+
+/** a recruit's estimate (see RecruitEta) */
+export function etaOf(x: Pick<Survivor, "forward" | "shadow" | "oos" | "tfH">): RecruitEta | null {
+  const f = x.forward;
+  const sh = x.shadow;
+  const have = Math.max(f?.trades ?? 0, sh?.trades ?? 0);
+  const need = Math.max(0, PROVEN_TRADES - have);
+  const rate = (trades: number, days: number) => (trades > 0 && days >= 1 ? trades / days : 0);
+  const fresh = f ? rate(f.trades, f.days) : 0;
+  const paper = sh ? rate(sh.trades, sh.days) : 0;
+  const testDays = x.oos?.bars ? (x.oos.bars / barsPerYear(x.tfH)) * 365 : 0;
+  const test = rate(x.oos?.trades ?? 0, testDays);
+  // each route counts on its own (fresh trades and paper trades are not added together), so the faster one is the estimate
+  const toGo = (n: number) => Math.max(0, PROVEN_TRADES - n);
+  const opts: { perDay: number; from: RecruitEta["from"]; left: number }[] = [];
+  if (fresh > 0) opts.push({ perDay: fresh, from: "fresh", left: toGo(f?.trades ?? 0) });
+  if (paper > 0) opts.push({ perDay: paper, from: "paper", left: toGo(sh?.trades ?? 0) });
+  if (!opts.length && test > 0) opts.push({ perDay: test, from: "test", left: need });
+  if (!opts.length) return need ? null : { need: 0, days: 0, perDay: 0, from: "fresh" };
+  const best = opts.map((o) => ({ ...o, days: o.left / o.perDay })).sort((a, b) => a.days - b.days)[0];
+  return { need: best.left, days: best.days, perDay: best.perDay, from: best.from };
+}
+
+/** "about 2 days to 25 trades" */
+export function etaWords(e: RecruitEta | null | undefined): string {
+  if (!e) return "no pace to go by yet";
+  if (!e.need) return `has its ${PROVEN_TRADES} trades`;
+  const d = e.days;
+  const when = d < 1 / 24 ? "under an hour" : d < 1 ? `about ${Math.max(1, Math.round(d * 24))} hour${Math.round(d * 24) === 1 ? "" : "s"}` : d < 60 ? `about ${Math.round(d)} day${Math.round(d) === 1 ? "" : "s"}` : `about ${Math.round(d / 30)} months`;
+  return `${when} to ${PROVEN_TRADES} trades (${e.need} to go${e.from === "paper" ? ", on live paper" : e.from === "test" ? ", at its test pace" : ""})`;
 }
 
 /** a pace waiting for a proven edge */
@@ -709,6 +765,14 @@ interface Ind {
   fit: number;
   done: boolean;
 }
+
+/** the gauntlet's answer: survived (the survivor), or the stage it failed at and why */
+export type GauntletResult = { ok: true; s: Survivor } | { ok: false; at: Stage; why: string };
+
+/** a piece of the edge finder's work for a helper thread (farmLoop.mjs, farmHelper.mjs): train a bot, or put one through the gauntlet */
+export type FarmJob = { id: number; data: number } & ({ kind: "train"; flow: Flow } | { kind: "gauntlet"; flow: Flow; is: Perf; tried: number });
+/** a helper thread's answer */
+export type FarmJobResult = { kind: "train"; r: ReturnType<Farm["train"]> } | { kind: "gauntlet"; res: GauntletResult };
 
 /** the blocks a bot may be bred from, given the coins, the funding history and the candles */
 interface Pool {
@@ -864,6 +928,7 @@ export class Farm {
     this.ctxs = {};
     this.inner = {};
     this.fwd = {};
+    this.dataGen++;
     // other candles: the stretches of the training years the overfit meter compares are no longer the same
     this.genBlocks = {};
     for (const [tf, ms] of Object.entries(byTf)) {
@@ -1014,10 +1079,27 @@ export class Farm {
   private weight(key: string): number {
     const st = this.stats.get(key);
     // a block barely tried yet (one added in an update) is drawn twice as often until it has had a fair hearing
-    if (!st) return 2;
-    const w = Math.max(0.15, Math.min(4, (10 * (st.pass + 2 * st.surv + 1)) / (st.n + 10)));
-    return st.n < 40 ? Math.max(w, 2) : w;
+    const w0 = st ? Math.max(0.15, Math.min(4, (10 * (st.pass + 2 * st.surv + 1)) / (st.n + 10))) : 2;
+    const w = !st || st.n < 40 ? Math.max(w0, 2) : w0;
+    // a block in strategies already PROVEN on fresh data is drawn more often (half as often again
+    // for each, up to three times as often): the search spends its time near what has worked —
+    // what it finds there still has to pass every test from the start
+    const pv = this.provenBlocks().get(key) ?? 0;
+    return pv ? Math.min(8, w * (1 + 0.5 * Math.min(4, pv))) : w;
   }
+
+  /** how many proven strategies (not faded) each block is in, worked out again at most once a minute */
+  private provenBlocks(): Map<string, number> {
+    const t = this.now();
+    if (this.pbAt && t - this.pbAt < 60_000 && t >= this.pbAt) return this.pbMap;
+    this.pbAt = t || 1;
+    const m = new Map<string, number>();
+    for (const x of this.survivors) if (x.stage === "proven") for (const k of blockKeys(x.flow)) m.set(k, (m.get(k) ?? 0) + 1);
+    this.pbMap = m;
+    return m;
+  }
+  private pbAt = 0;
+  private pbMap = new Map<string, number>();
 
   /** one of the ids, drawn by what the farm has learned about them */
   private pickW(ids: readonly string[], kind: string): string {
@@ -1446,11 +1528,13 @@ export class Farm {
     const live = this.survivors.filter(
       (x) => x.stage !== "faded" && x.style === this.cur.style,
     );
+    // the proven ones are the parents two times in three: their families are the ones that held up on fresh data
+    const proven = live.filter((x) => x.stage === "proven");
     let guard = 0;
-    const want = Math.min(4, live.length);
+    const want = Math.min(proven.length ? 6 : 4, live.length);
     let made = 0;
     while (made < want && guard++ < 60) {
-      const a = this.pick(live);
+      const a = proven.length && this.rnd() < 2 / 3 ? this.pick(proven) : this.pick(live);
       const mates = live.filter((x) => x !== a);
       const child =
         mates.length && this.rnd() < 0.6
@@ -1640,7 +1724,7 @@ export class Farm {
   gauntlet(
     f: Flow,
     is: Perf,
-  ): { ok: true; s: Survivor } | { ok: false; at: Stage; why: string } {
+  ): GauntletResult {
     const x = this.ctxFor(f)!;
     const bpy = barsPerYear(x.tfH);
     // 2 — the unseen 30 %
@@ -1733,15 +1817,23 @@ export class Farm {
       };
     // 6 — every setting nudged
     const nb = this.neighbours(f);
+    if (nb.length < 2)
+      return { ok: false, at: "nudge", why: "too few settings to nudge" };
     let kept = 0;
-    for (const n of nb) {
-      const y = this.ctxFor(n);
+    for (let i = 0; i < nb.length; i++) {
+      // once even every nudge still to come making money could not reach half, it has failed: stop there
+      // (the same bots fail as when every nudge is run — only sooner)
+      if (kept + (nb.length - i) < nb.length / 2)
+        return {
+          ok: false,
+          at: "nudge",
+          why: `${i - kept} of the first ${i} nudged versions lost money — at most ${kept + nb.length - i} of ${nb.length} could still make money (needs half)`,
+        };
+      const y = this.ctxFor(nb[i]);
       if (!y) continue;
       const r2 = runAll(y.ctxs, y.spec, "oos", this.costs);
       if (r2.rets.reduce((a, b) => a + b, 0) > 0) kept++;
     }
-    if (nb.length < 2)
-      return { ok: false, at: "nudge", why: "too few settings to nudge" };
     if (kept < nb.length / 2)
       return {
         ok: false,
@@ -2126,12 +2218,41 @@ export class Farm {
     what: "idle" | "trained" | "rejected" | "survived";
     name?: string;
   } {
-    const styles = this.styles();
-    if (!styles.length) return { what: "idle" };
+    if (!this.styles().length) return { what: "idle" };
     // the gauntlet runs on the bots that trained well, one at a time
-    const g = this.queue.shift();
+    const g = this.nextQueued();
     if (g) return this.runGauntlet(g);
-    // each pace has its own population; they take turns, one bot at a time
+    const ind = this.nextInd();
+    if (!ind) return { what: "idle" };
+    let r: ReturnType<Farm["train"]>;
+    try {
+      r = this.train(ind.flow);
+    } catch {
+      r = { fit: -Infinity, is: null };
+    }
+    return this.trained(ind, r);
+  }
+
+  /**
+   * The next bot waiting for the gauntlet. One whose kind has used up its one look at the vault
+   * since it was queued (a bot of the same kind failed there first) is dropped: a kind never
+   * gets a second look at the vault, however many bots are being tested at once.
+   */
+  private nextQueued(): (Ind & { is?: Perf }) | undefined {
+    for (;;) {
+      const g = this.queue.shift() as (Ind & { is?: Perf }) | undefined;
+      if (!g || !this.burned.has(kindOf(g.flow))) return g;
+    }
+  }
+
+  /**
+   * The next bot to train: each pace has its own population and they take turns. null: nothing
+   * to train just now (a population waiting for bots still being trained elsewhere, or a copy
+   * of one already scored).
+   */
+  private nextInd(): Ind | null {
+    const styles = this.styles();
+    if (!styles.length) return null;
     this.turn = (this.turn + 1) % styles.length;
     const style = styles[this.turn];
     let isl = this.islands.get(style);
@@ -2147,22 +2268,22 @@ export class Farm {
     while (this.cursor < this.pop.length && this.pop[this.cursor].done)
       this.cursor++;
     if (this.cursor >= this.pop.length) {
-      this.breed();
-      return { what: "idle" };
+      // the next generation is bred only once every bot of this one has its score (helper threads may still be on some)
+      if (!this.pop.some((x) => x.done && Number.isNaN(x.fit))) this.breed();
+      return null;
     }
     const ind = this.pop[this.cursor++];
     ind.done = true;
     const had = this.seen.get(ind.key);
     if (had !== undefined) {
       ind.fit = had;
-      return { what: "idle" };
+      return null;
     }
-    let r: ReturnType<Farm["train"]>;
-    try {
-      r = this.train(ind.flow);
-    } catch {
-      r = { fit: -Infinity, is: null };
-    }
+    return ind;
+  }
+
+  /** a bot's training result, recorded: the archive, the funnel, and the gauntlet queue if it trained well */
+  private trained(ind: Ind, r: ReturnType<Farm["train"]>): { what: "trained"; name: string } {
     ind.fit = r.fit;
     this.seen.set(ind.key, r.fit);
     this.note(ind.flow, "n");
@@ -2206,21 +2327,118 @@ export class Farm {
     return { what: "trained", name: buildSpec(ind.flow).spec.name };
   }
 
-  private runGauntlet(g: Ind & { is?: Perf }): {
+  // ---------- work shared with helper threads (farmLoop.mjs, farmHelper.mjs) ----------
+
+  /**
+   * The next piece of work for a helper thread: a bot through the gauntlet first, else a bot to
+   * train. The helper holds the same candles and costs, so it gets exactly the result this thread
+   * would (train / gauntlet); the result comes back through finishJob. null: nothing ready now.
+   */
+  takeJob(): FarmJob | null {
+    if (!this.styles().length) return null;
+    const g = this.nextQueued();
+    if (g) return this.jobOf({ kind: "gauntlet", flow: g.flow, is: g.is!, tried: this.tried }, g);
+    // a few tries: one population may be waiting for its last bots while another has work
+    for (let i = 0; i < Math.max(2, this.styles().length * 2); i++) {
+      const ind = this.nextInd();
+      if (ind) return this.jobOf({ kind: "train", flow: ind.flow }, ind);
+    }
+    return null;
+  }
+
+  private jobOf(j: { kind: "train"; flow: Flow } | { kind: "gauntlet"; flow: Flow; is: Perf; tried: number }, ind: Ind): FarmJob {
+    const id = ++this.jobSeq;
+    this.jobs.set(id, { ind, kind: j.kind, data: this.dataGen });
+    return { ...j, id, data: this.dataGen } as FarmJob;
+  }
+
+  /** a helper's answer to a job: recorded as if this thread had done the work (work on candles since replaced is done again) */
+  finishJob(id: number, res: FarmJobResult): { what: "idle" | "trained" | "rejected" | "survived"; name?: string } {
+    const j = this.jobs.get(id);
+    if (!j) return { what: "idle" };
+    this.jobs.delete(id);
+    if (j.data !== this.dataGen) {
+      this.returnJob(j);
+      return { what: "idle" };
+    }
+    if (j.kind === "train") return this.trained(j.ind, res.kind === "train" ? res.r : { fit: -Infinity, is: null });
+    if (res.kind !== "gauntlet") return { what: "idle" };
+    return this.runGauntlet(j.ind as Ind & { is: Perf }, res.res);
+  }
+
+  /** a job whose helper stopped (or whose candles were replaced): back in line, to be done again */
+  dropJob(id: number) {
+    const j = this.jobs.get(id);
+    if (!j) return;
+    this.jobs.delete(id);
+    this.returnJob(j);
+  }
+
+  private returnJob(j: { ind: Ind; kind: "train" | "gauntlet" }) {
+    if (j.kind === "gauntlet") this.queue.unshift(j.ind);
+    else {
+      // trained again: it goes back in its population as not done
+      j.ind.done = false;
+      j.ind.fit = NaN;
+      for (const isl of this.islands.values()) {
+        const k = isl.pop.indexOf(j.ind);
+        if (k >= 0) isl.cursor = Math.min(isl.cursor, k);
+      }
+    }
+  }
+
+  /** jobs out with helper threads */
+  jobsOut(): number {
+    return this.jobs.size;
+  }
+
+  /**
+   * A helper thread's side of a job: the same train / gauntlet this thread runs. The gauntlet is
+   * told how many bots were tried so far (its deflated Sharpe allows for them).
+   */
+  doJob(job: FarmJob): FarmJobResult {
+    if (job.kind === "train") {
+      try {
+        return { kind: "train", r: this.train(job.flow) };
+      } catch {
+        return { kind: "train", r: { fit: -Infinity, is: null } };
+      }
+    }
+    this.tried = Math.max(this.tried, job.tried);
+    try {
+      return { kind: "gauntlet", res: this.gauntlet(job.flow, job.is) };
+    } catch (e) {
+      return { kind: "gauntlet", res: { ok: false, at: "holdout", why: `could not be tested (${String((e as Error)?.message ?? e).slice(0, 80)})` } };
+    }
+  }
+
+  /** helper threads breeding with this one (farmLoop.mjs sets it) */
+  helpers = 0;
+  private jobSeq = 0;
+  private jobs = new Map<number, { ind: Ind; kind: "train" | "gauntlet"; data: number }>();
+  /** counts the deliveries of candles: work done on candles since replaced is not used */
+  private dataGen = 0;
+
+  private runGauntlet(g: Ind & { is?: Perf }, done?: GauntletResult): {
     what: "rejected" | "survived";
     name: string;
   } {
     const name = buildSpec(g.flow).spec.name;
-    let res: ReturnType<Farm["gauntlet"]>;
-    try {
-      res = this.gauntlet(g.flow, g.is!);
-    } catch (e) {
-      res = {
-        ok: false,
-        at: "holdout",
-        why: `could not be tested (${String((e as Error)?.message ?? e).slice(0, 80)})`,
-      };
-    }
+    let res: GauntletResult;
+    if (done) {
+      res = done;
+      // worked out in a helper thread: its stage is read here too (a newly proven one is queued to confirm)
+      if (res.ok) this.restage(res.s);
+    } else
+      try {
+        res = this.gauntlet(g.flow, g.is!);
+      } catch (e) {
+        res = {
+          ok: false,
+          at: "holdout",
+          why: `could not be tested (${String((e as Error)?.message ?? e).slice(0, 80)})`,
+        };
+      }
     if (!res.ok) {
       // its one look at the vault is used up
       if (res.at === "vault") this.burn(g.flow);
@@ -2722,7 +2940,7 @@ export class Farm {
       .filter((x) => paceIdOf(x.style) === "scalp" && !provenEdge(x) && x.stage !== "faded")
       .sort((a, b) => STAGE_RANK[b.stage] - STAGE_RANK[a.stage] || (b.forward?.trades ?? 0) - (a.forward?.trades ?? 0) || b.score - a.score)
       .slice(0, 8)
-      .map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x), flow: x.flow, tfH: x.tfH, shadow: x.shadow, regimes: x.regimes ? { blocked: x.regimes.blocked } : undefined }));
+      .map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x), flow: x.flow, tfH: x.tfH, shadow: x.shadow, regimes: x.regimes ? { blocked: x.regimes.blocked } : undefined, eta: etaOf(x) }));
   }
 
   /** the stars: proven on fresh data and over 200 % a year — the best first (at most ten) */
@@ -2940,6 +3158,7 @@ export class Farm {
       running,
       cfg: this.cfg,
       startedAt: this.startedAt,
+      threads: 1 + this.helpers,
       gen: this.gen,
       tried: this.tried,
       rate: this.rate(),

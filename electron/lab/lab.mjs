@@ -7,6 +7,7 @@
 // disk so the next run only fetches what is new. Funding history (for the
 // carry rule and the crowding filter) is best-effort: Binance USDⓈ-M, then
 // Hyperliquid.
+import { availableParallelism, freemem } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
@@ -159,8 +160,25 @@ export function packMarkets(byTf) {
   return { markets, transfer };
 }
 
+/** about how much memory one helper thread takes (its own copy of the candles and worked-out series) */
+export const HELPER_BYTES = 1.2e9;
+
+/**
+ * How many helper threads the edge finder starts at a pace: none at gentle (half of one core, as
+ * before); at balanced up to two, leaving cores free; at full every spare core. One core is always
+ * left to the app and one to the edge finder's own thread, and each helper must fit in the free
+ * memory with 2.5 GB to spare — the computer is never run short.
+ */
+export function farmHelpers(pace, { cores = availableParallelism(), free = freemem() } = {}) {
+  if (pace !== 'balanced' && pace !== 'full') return 0;
+  const spare = Math.max(0, cores - 2);
+  const want = pace === 'full' ? spare : Math.min(2, Math.ceil(spare / 2));
+  const room = Math.max(0, Math.floor((free - 2.5e9) / HELPER_BYTES));
+  return Math.max(0, Math.min(want, room, 8));
+}
+
 /** the fields of the edge finder's state the desktop process owns (the rest comes from its thread) */
-const FARM_OWN = ['running', 'starting', 'wanted', 'cfg', 'note', 'error', 'data'];
+const FARM_OWN = ['running', 'starting', 'wanted', 'cfg', 'note', 'error', 'data', 'starterPaper'];
 
 export class LabService {
   /**
@@ -229,7 +247,7 @@ export class LabService {
   /** what the edge finder shows when asked: its live state, or the last one saved */
   farmState() {
     const base = this.farmSnap ?? { running: false, cfg: this.farmCfg, startedAt: 0, gen: 0, tried: 0, rate: 0, population: 0, funnel: { bred: 0, trained: 0, holdout: 0, steady: 0, costs: 0, random: 0, nudge: 0, shuffle: 0, vault: 0, proof: 0 }, ladder: { new: 0, incubating: 0, proving: 0, proven: 0, faded: 0 }, top: [], watch: [], survivors: 0, recent: [], fleet: [], dataTo: 0, dataAt: 0, note: '', error: '' };
-    return { ...base, running: !!this.farmW, starting: this.farmStarting ?? false, wanted: this.farmWanted, cfg: this.farmCfg, note: this.farmNote || base.note, error: this.farmErr || (this.farmW ? '' : base.error), data: this.farmData ?? null };
+    return { ...base, running: !!this.farmW, starting: this.farmStarting ?? false, wanted: this.farmWanted, cfg: this.farmCfg, note: this.farmNote || base.note, error: this.farmErr || (this.farmW ? '' : base.error), data: this.farmData ?? null, starterPaper: this.starterPaper ?? {} };
   }
 
   /**
@@ -522,7 +540,7 @@ export class LabService {
       const beat = typeof SharedArrayBuffer === 'function' ? new SharedArrayBuffer(4) : null;
       this.farmBeat = beat ? { arr: new Int32Array(beat), last: 0 } : null;
       const packedC = packMarkets(r.confirm ?? {});
-      w.postMessage({ type: 'start', cfg: next, saveText: this.farmSavedText(), markets: packed.markets, confirm: packedC.markets, deployed: this.fleetOf(), bench: this.benchNames ?? [], costs: this.testCosts(), beat }, [...packed.transfer, ...packedC.transfer]);
+      w.postMessage({ type: 'start', cfg: next, helpers: this.helpersFor(next.pace), saveText: this.farmSavedText(), markets: packed.markets, confirm: packedC.markets, deployed: this.fleetOf(), bench: this.benchNames ?? [], costs: this.testCosts(), beat }, [...packed.transfer, ...packedC.transfer]);
       this.farmBegan = this.now();
       // fresher candles every so often: the survivors' and the fleet's forward tests move on
       this.farmSchedule();
@@ -535,6 +553,11 @@ export class LabService {
       this.farmPush();
     }
     return this.farmState();
+  }
+
+  /** helper threads for a pace: none at gentle; the rest as the computer's cores and free memory allow (farmHelpers) */
+  helpersFor(pace) {
+    return (this.farmHelpersFn ?? farmHelpers)(pace);
   }
 
   /** keep a strategy for good, or let it go: the running farm is told; a stopped one has it written into its save */
@@ -696,7 +719,17 @@ export class LabService {
   /** the army's recruits' live paper records from the swarm (paperArmy.mjs): the edge finder weighs them */
   farmShadow(records) {
     if (!records || typeof records !== 'object') return;
-    this.farmW?.postMessage({ type: 'shadow', records });
+    // the starter army's records are for the screen and the phone; the recruits' go to the edge finder
+    const mine = {};
+    const starter = {};
+    for (const [k, v] of Object.entries(records)) {
+      if (k.startsWith('army:')) starter[k.slice(5)] = v;
+      else mine[k] = v;
+    }
+    const was = JSON.stringify(this.starterPaper ?? {});
+    this.starterPaper = starter;
+    if (JSON.stringify(starter) !== was) this.farmPush();
+    if (Object.keys(mine).length) this.farmW?.postMessage({ type: 'shadow', records: mine });
   }
 
   /** the army's benched members (rotation, approve.mjs): the edge finder picks the army again without them */
@@ -709,8 +742,13 @@ export class LabService {
 
   /** the army's recruits, for the swarm to paper-trade live: their rules, their pace, the regimes they sit out */
   armyShadow() {
-    const rs = this.farmState().armyRecruits ?? [];
-    const key = rs.map((r) => `${r.id}:${(r.regimes?.blocked ?? []).join('+')}`).join(',');
+    const st = this.farmState();
+    const rs = st.armyRecruits ?? [];
+    // the starter army: the proven members of an army not deployed yet, paper-traded together on
+    // their own coins (ids "army:…" — their paper record is shown, never counted on the ladder)
+    const live = new Set(this.deployedList.map((d) => d.spec?.name));
+    const starter = (st.army?.members ?? []).filter((m) => !live.has(m.name));
+    const key = [...rs.map((r) => `${r.id}:${(r.regimes?.blocked ?? []).join('+')}`), ...starter.map((m) => `army:${m.id}:${(m.regimes?.blocked ?? []).join('+')}:${(m.assigned ?? m.coins ?? []).join('+')}`)].join(',');
     if (this.shadowKey === key) return this.shadowList;
     const out = [];
     for (const r of rs) {
@@ -718,6 +756,13 @@ export class LabService {
         out.push({ id: r.id, name: r.name, spec: { ...buildSpec(r.flow).spec, name: r.name }, tfH: r.tfH, blocked: r.regimes?.blocked ?? [] });
       } catch {
         /* a recruit whose rules cannot be built is not paper-traded */
+      }
+    }
+    for (const m of starter) {
+      try {
+        out.push({ id: `army:${m.id}`, name: m.name, spec: { ...buildSpec(m.flow).spec, name: m.name }, tfH: m.tfH, blocked: m.regimes?.blocked ?? [], coins: m.assigned?.length ? m.assigned : m.coins });
+      } catch {
+        /* a member whose rules cannot be built is not paper-traded */
       }
     }
     this.shadowKey = key;

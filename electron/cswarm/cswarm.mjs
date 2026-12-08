@@ -374,7 +374,7 @@ export class CryptoSwarm {
 
   setupCoin(coin) {
     const c = this.cfg;
-    const cs = { coin, symbol: symbolFor(coin, c.exchangeId), sid: `cswarm-${coin}`, price: NaN, funding: null, daily: null, dailyAt: 0, hourly: [], hourlyAt: 0, lastBar: 0, lab: {}, labLast: {}, engines: {}, busy: false, feed: 'connecting', feedError: null, micro: new MicroWatch(), tape: new TapeBars(), flow: new FlowBars(), flowRecent: [], flowPending: [], shadowLast: {} };
+    const cs = { coin, symbol: symbolFor(coin, c.exchangeId), sid: `cswarm-${coin}`, price: NaN, funding: null, daily: null, dailyAt: 0, hourly: [], hourlyAt: 0, lastBar: 0, lab: {}, labLast: {}, engines: {}, busy: false, feed: 'connecting', feedError: null, micro: new MicroWatch(), tape: new TapeBars(), flow: new FlowBars(), flowRecent: [], flowPending: [] };
     const eq = this.equity() > 0 ? this.equity() : c.paperStartUsd;
     for (const agent of ['auction']) {
       if (!c.agents[agent]) continue;
@@ -586,20 +586,68 @@ export class CryptoSwarm {
       for (const cs of this.coins.values()) for (const e of Object.values(cs.engines)) e.liveBalance = eq;
     }
     if (now - (this.trainedAt ?? 0) >= 10 * MIN) await this.retrain();
-    // the recruits' live paper records go to the edge finder every five minutes (a second route to proven)
-    if (now - (this.shadowAt ?? 0) >= 5 * MIN) {
-      this.shadowAt = now;
-      const ids = new Set((this.labShadow() ?? []).map((r) => r.id));
-      if (ids.size) this.paperArmy.keepOnly(ids);
-      const recs = this.paperArmy.records(now);
-      if (Object.keys(recs).length)
-        try {
-          this.onShadow(recs);
-        } catch (err) {
-          this.logFn('warn', `paper records: ${err?.message ?? err}`);
-        }
-    }
+    this.shareShadow(now);
     this.persist();
+  }
+
+  /** the recruits' live paper records go to the edge finder every five minutes (a second route to proven) */
+  shareShadow(now) {
+    if (now - (this.shadowAt ?? 0) < 5 * MIN) return;
+    this.shadowAt = now;
+    const ids = new Set((this.labShadow() ?? []).map((r) => r.id));
+    if (ids.size) this.paperArmy.keepOnly(ids);
+    const recs = this.paperArmy.records(now);
+    if (Object.keys(recs).length)
+      try {
+        this.onShadow(recs);
+      } catch (err) {
+        this.logFn('warn', `paper records: ${err?.message ?? err}`);
+      }
+  }
+
+  /**
+   * While the swarm is stopped, the army's recruits are still paper-traded live — never an order:
+   * once a minute (main.mjs) each coin's candles are read for their signals, and the open paper
+   * trades are followed on 1-minute candles (paperArmy.tickBars). The same paper book the running
+   * swarm keeps, so starting or stopping the swarm hands over without a break. (The 10-second
+   * order-flow recruits need the live trade stream: they wait for the swarm.)
+   */
+  async paperIdle() {
+    if (this.running || this.idleRun) return false;
+    this.idleRun = true;
+    try {
+      const now = this.now();
+      const c = this.cfg;
+      const recruits = c.agents.lab === false ? [] : (this.labShadow() ?? []).filter((r) => r?.id && r.spec && Number.isFinite(r.tfH) && !isFlowTf(r.tfH));
+      if (!recruits.length && !this.paperArmy.open.length) return false;
+      const idle = (this.idleCoins ??= new Map());
+      // the swarm's coins, the starter army's own coins, and any coin a paper trade is open on
+      const coins = [...new Set([...this.paperArmy.open.map((p) => p.coin), ...(recruits.length ? c.coins : []), ...recruits.flatMap((r) => r.coins ?? [])])];
+      for (const coin of coins) {
+        if (this.running) return false;
+        let cs = idle.get(coin);
+        if (!cs) idle.set(coin, (cs = { coin, symbol: symbolFor(coin, c.exchangeId), price: NaN, lab: {}, flowRecent: [] }));
+        try {
+          const bars = await this.ccxt.ohlcv(c.exchangeId, cs.symbol, '1m', 30);
+          if (bars.length) cs.price = bars[bars.length - 1].close;
+          if (this.running) return false;
+          this.paperArmy.tickBars(coin, bars, MIN, this.now());
+        } catch (err) {
+          this.sayOnce(`idle:${coin}`, 'lab', `${coin}: prices unavailable for the recruits' paper trades (${err?.message ?? err}) — trying again`, 'warn', 30 * MIN);
+          continue;
+        }
+        if (recruits.length) await this.labTick(cs, now, false, true);
+      }
+      if (this.running) return false;
+      this.shareShadow(now);
+      this.persist();
+      return true;
+    } catch (err) {
+      this.logFn('warn', `recruits' paper trades: ${err?.message ?? err}`);
+      return false;
+    } finally {
+      this.idleRun = false;
+    }
   }
 
   /**
@@ -608,11 +656,12 @@ export class CryptoSwarm {
    * signals to the council, and closes its trade on an opposite signal when
    * its rules say so.
    */
-  async labTick(cs, now, flowOnly = false) {
+  async labTick(cs, now, flowOnly = false, recruitsOnly = false) {
     // the 10-second strategies run on every new 10-second candle (tick), the rest once a minute
-    const strategies = this.labDeployed().filter((d) => (!d.coins?.length || d.coins.includes(cs.coin)) && isFlowTf(d.tfH) === flowOnly);
+    const strategies = recruitsOnly ? [] : this.labDeployed().filter((d) => (!d.coins?.length || d.coins.includes(cs.coin)) && isFlowTf(d.tfH) === flowOnly);
     // the scalping army's recruits: paper-traded on every coin the swarm watches, never with an order
-    const recruits = (this.labShadow() ?? []).filter((r) => r?.id && r.spec && Number.isFinite(r.tfH) && isFlowTf(r.tfH) === flowOnly);
+    // (a starter-army member only on its own coins; a recruit on every coin the swarm watches)
+    const recruits = (this.labShadow() ?? []).filter((r) => r?.id && r.spec && Number.isFinite(r.tfH) && isFlowTf(r.tfH) === flowOnly && (r.coins?.length ? r.coins.includes(cs.coin) : this.cfg.coins.includes(cs.coin)));
     if (!strategies.length && !recruits.length) return;
     for (const tfH of [...new Set([...strategies, ...recruits].map((d) => d.tfH))]) {
       const tf = isFlowTf(tfH) ? '10s' : tfH === 24 ? '1d' : tfH < 1 ? `${Math.round(tfH * 60)}m` : `${tfH}h`;
@@ -636,7 +685,8 @@ export class CryptoSwarm {
           L.bars = cs.flowRecent.slice(-want);
           L.at = now;
           if ((L.bars[L.bars.length - 1]?.time ?? 0) <= last) continue;
-        } else if (!L.bars.length || want > (L.want ?? 0)) {
+        } else if (!L.bars.length || want > (L.want ?? 0) || now - L.at > 8 * tfH * HOUR) {
+          // (and after a long pause — the swarm stopped, no recruit to follow — the whole history again, never a gap)
           // the first look, or a newly deployed strategy that needs a longer history than is held
           L.bars = await this.labHistory(cs.coin, cs.symbol, tf, tfH, now, want);
           L.at = now;
@@ -667,8 +717,8 @@ export class CryptoSwarm {
       for (const r of mineR) {
         if (this.paperArmy.isOpen(r.id, cs.coin) || (regime && r.blocked?.includes(regime))) continue;
         const sig = liveSignal(r.spec, market);
-        if (!sig || sig.bar <= (cs.shadowLast[r.id] ?? 0)) continue;
-        cs.shadowLast[r.id] = sig.bar;
+        if (!sig || !this.paperArmy.fresh(r.id, cs.coin, sig.bar)) continue;
+        this.paperArmy.markSeen(r.id, cs.coin, sig.bar);
         this.paperArmy.enter(r.id, cs.coin, sig, Number.isFinite(cs.price) ? cs.price : sig.price, (r.spec.exit?.maxBars ?? 12) * tfH * HOUR, now);
       }
       for (const d of mine) {
@@ -721,7 +771,7 @@ export class CryptoSwarm {
     const B = ((this.bench ??= {})[tfH] ??= { bars: [], at: 0 });
     const symbol = symbolFor('BTC', this.cfg.exchangeId);
     try {
-      if (!B.bars.length) {
+      if (!B.bars.length || now - B.at > 8 * tfH * HOUR) {
         B.bars = await this.labHistory('BTC', symbol, tf, tfH, now);
         B.want = labBarsFor(tfH);
         B.at = now;
