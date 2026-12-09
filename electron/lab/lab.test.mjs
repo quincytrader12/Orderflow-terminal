@@ -182,6 +182,35 @@ describe('the edge finder heals itself', () => {
     expect(ccxt.history.mock.calls.length - before).toBe(4);
   });
 
+  it('v2.8: a big download that runs out of time keeps what came in, and the next try carries on from there (not from nothing)', async () => {
+    let now = T0;
+    const all = trendWalk(7000, T0 + 500 * HOUR, 3);
+    const asked = [];
+    let cut = true;
+    const ccxt = {
+      history: vi.fn(async (_id, _sym, _tf, since) => {
+        asked.push(since);
+        const rows = all.filter((b) => b.time >= since && b.time <= now);
+        if (!cut) return rows;
+        // only the first half came in time
+        const half = rows.slice(0, Math.floor(rows.length / 2));
+        half.partial = true;
+        return half;
+      }),
+      fundingHistory: vi.fn(async () => []),
+    };
+    const lab = new LabService({ ccxt, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker, now: () => now, retryPause: 1 });
+    await expect(lab.candles('BTC', '1h', 0.2, 'binance')).rejects.toThrow(/only part of the history came in time .* kept, the rest on the next try/);
+    const first = asked[0];
+    cut = false;
+    const got = await lab.candles('BTC', '1h', 0.2, 'binance');
+    // the second try asked only for what was still missing
+    expect(asked.at(-1)).toBeGreaterThan(first + 30 * 24 * HOUR);
+    expect(got.stale).toBeUndefined();
+    const want = all.filter((b) => b.time >= first && b.time + HOUR <= now);
+    expect(got.bars.map((b) => b.time)).toEqual(want.map((b) => b.time));
+  });
+
   it('an outage does not stop it or drop a coin: it keeps its candles, tries again sooner and sooner-spaced, and heals when the exchange is back', async () => {
     let now = T0;
     const state = { down: false };

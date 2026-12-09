@@ -239,21 +239,33 @@ export class CcxtService {
     return rows.map(([t, o, h, l, c, v]) => ({ time: t, open: o, high: h, low: l, close: c, volume: v }));
   }
 
-  /** Candles from `since` to now, paged (public data; e.g. years of daily candles for a backtest). */
-  async history(id, symbol, timeframe, since, max = 6000) {
+  /**
+   * Candles from `since` to now, paged (public data; e.g. years of daily candles for a backtest).
+   * `o.stopAt` (a time): no new page is asked for after it — what came in so far is returned,
+   * marked `partial`, so a long download that runs out of time keeps its progress (and stops
+   * spending the exchange's request budget) instead of carrying on unseen.
+   */
+  async history(id, symbol, timeframe, since, max = 6000, o = {}) {
     const ex = this.candleExchange(id);
     await this.ready(ex);
     if (!ex.markets[symbol]) throw new Error(`${symbol} is not listed on ${ex.name}`);
     const step = ex.parseTimeframe(timeframe) * 1000;
+    // Hyperliquid answers up to 5,000 candles at once (its whole store of them): one request, not five
+    const page = ex.id === 'hyperliquid' ? 5000 : 1000;
     const out = [];
     let t = since;
     let skips = 0;
     while (out.length < max) {
-      const rows = await this.read(ex, () => ex.fetchOHLCV(symbol, timeframe, t, 1000), `${symbol} candles`);
+      if (o.stopAt && Date.now() >= o.stopAt) {
+        if (!out.length) throw new Error(`${ex.name} did not answer in time (${symbol} candles)`);
+        out.partial = true;
+        break;
+      }
+      const rows = await this.read(ex, () => ex.fetchOHLCV(symbol, timeframe, t, page), `${symbol} candles`);
       if (!rows?.length) {
         // nothing yet: asked for years before the coin was listed here (OKX and Bybit answer an empty page) — jump ahead a page and look again
-        if (out.length || t + 1000 * step >= Date.now() || ++skips > 60) break;
-        t += 1000 * step;
+        if (out.length || t + page * step >= Date.now() || ++skips > 60) break;
+        t += page * step;
         continue;
       }
       for (const [time, open, high, low, close, volume] of rows) if (!out.length || time > out[out.length - 1].time) out.push({ time, open, high, low, close, volume });

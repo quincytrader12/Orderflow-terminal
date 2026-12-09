@@ -869,6 +869,7 @@ function DetailView({
 /** an exchange's error, in words */
 function whyWords(e: string): string {
   if (/429|rate.?limit|too many|ddos|exceeded/i.test(e)) return "the exchange asked for fewer requests a minute (a rate limit) — it waits five minutes before trying again.";
+  if (/only part of the history/i.test(e)) return "a big download and a slow answer — what came in is kept, and each try carries on from there until it is complete.";
   if (/did not answer|timed? ?out|ETIMEDOUT|ECONNRESET|ENOTFOUND|EAI_AGAIN|network|fetch failed/i.test(e)) return "no answer from the exchange (the internet connection, or the exchange is slow).";
   return e.length > 160 ? `${e.slice(0, 160)}…` : e;
 }

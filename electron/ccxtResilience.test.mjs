@@ -77,6 +77,51 @@ describe('history from an exchange that stalls or fails', () => {
     expect((await svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).length).toBe(1);
   });
 
+  it('a long download that runs out of time stops asking and hands back what came in, marked partial', async () => {
+    const { svc } = svcWith({ markets: () => MARKETS });
+    // the time already up before the first page: nothing to hand back
+    await expect(svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR, 6000, { stopAt: Date.now() - 1 })).rejects.toThrow(/FakeX did not answer in time/);
+    // pages keep coming but the time runs out after the first: that page is handed back, marked partial
+    let pages = 0;
+    const { svc: slow } = svcWith({ markets: () => MARKETS, candles: () => (pages++, [[Date.now() - 900 * HOUR + pages * 2 * HOUR, 1, 1, 1, 1, 1], [Date.now() - 900 * HOUR + pages * 2 * HOUR + HOUR, 1, 1, 1, 1, 1]]) });
+    const stopAt = Date.now() + 40;
+    const t0 = Date.now();
+    const got = [];
+    const orig = slow.read.bind(slow);
+    slow.read = async (...a) => {
+      const r = await orig(...a);
+      await new Promise((ok) => setTimeout(ok, 50));
+      return r;
+    };
+    const bars = await slow.history('fakex', 'BTC/USDT', '1h', Date.now() - 900 * HOUR, 6000, { stopAt });
+    got.push(...bars);
+    expect(bars.partial).toBe(true);
+    expect(pages).toBe(1);
+    expect(got).toHaveLength(2);
+    expect(Date.now() - t0).toBeLessThan(500);
+  });
+
+  it('Hyperliquid is asked for up to 5,000 candles at once (its whole store): one request where five went before', async () => {
+    const f = fakeLib({ markets: () => MARKETS });
+    const limits = [];
+    class Hl extends f.lib.fakex {
+      constructor() {
+        super();
+        this.id = 'hyperliquid';
+        this.name = 'Hyperliquid';
+      }
+      fetchOHLCV(symbol, tf, since, limit) {
+        limits.push(limit);
+        return [[Date.now() - 2 * HOUR, 1, 2, 0.5, 1.5, 10], [Date.now() - HOUR, 1.5, 2, 1, 1.8, 12]];
+      }
+    }
+    const svc = new CcxtService({ list: () => [] }, { lib: { hyperliquid: Hl, fakex: f.lib.fakex, pro: {} } });
+    svc.marketsMs = svc.readMs = 5000;
+    expect(await svc.history('hyperliquid', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).toHaveLength(2);
+    expect(await svc.history('fakex', 'BTC/USDT', '1h', Date.now() - 3 * HOUR)).toHaveLength(2);
+    expect(limits).toEqual([5000]);
+  });
+
   it('the time limit lets a quick answer through untouched', async () => {
     expect(await deadline(Promise.resolve(7), 50, 'x')).toBe(7);
     await expect(deadline(Promise.reject(new Error('no')), 50, 'x')).rejects.toThrow('no');

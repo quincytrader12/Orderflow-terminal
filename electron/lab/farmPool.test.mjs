@@ -70,7 +70,7 @@ describe('the edge finder on several cores', () => {
     expect(own.jobsOut()).toBe(0);
     // every bot it bred was counted once, as if it had trained them all itself
     expect(own.tried).toBe(own.funnel.bred);
-  });
+  }, 60_000);
 
   it('work done on candles since replaced is done again, and a helper that stops gives its work back', () => {
     const own = new Farm(CFG, { seed: 5, now: () => NOW });

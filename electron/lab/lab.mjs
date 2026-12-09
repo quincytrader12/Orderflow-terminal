@@ -957,6 +957,15 @@ export class LabService {
         const bars = [...(from === since ? [] : have), ...fresh.filter((b) => !have.length || b.time > have[have.length - 1].time)];
         // only closed candles
         const closed = bars.filter((b) => b.time + tfH * HOUR <= this.now());
+        if (fresh.partial) {
+          // a big download that ran out of time: what came in is kept, and the next try carries on from there
+          // (it used to be thrown away, so a slow connection started from nothing every time and never got through)
+          if (closed.length) {
+            const older = cached.filter((b) => b.time < closed[0].time);
+            await this.storeBars(key, cached, older.length ? [...older, ...closed] : closed);
+          }
+          throw new Error(`only part of the history came in time (to ${new Date(closed[closed.length - 1]?.time ?? from).toISOString().slice(0, 16).replace('T', ' ')} UTC) — kept, the rest on the next try`);
+        }
         if (closed.length < (o.min ?? 600)) throw new Error(`only ${closed.length} candles`);
         // the whole history was asked for and it starts later: that is when the coin was listed here (later refreshes only top it up)
         if (from === since && closed[0].time > since + 7 * 24 * HOUR && this.listedOf()[`${id}-${coin}-${tf}`] !== closed[0].time) {
@@ -985,7 +994,8 @@ export class LabService {
       new Promise((resolve, reject) => {
         const t = setTimeout(() => reject(new Error(`${id} did not answer in ${Math.round(this.fetchTimeout / 1000)} s`)), this.fetchTimeout);
         t.unref?.();
-        this.ccxt.history(id, symbol, tf, from, max).then(
+        // no new page once there is no longer time for one (a page may take up to 30 s): what came in by then is kept (see candles)
+        this.ccxt.history(id, symbol, tf, from, max, { stopAt: Date.now() + Math.max(this.fetchTimeout * 0.5, this.fetchTimeout - 35_000) }).then(
           (v) => (clearTimeout(t), resolve(v)),
           (e) => (clearTimeout(t), reject(e)),
         );
