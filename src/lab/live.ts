@@ -2,7 +2,7 @@
 // and manage its open trade by its own exit rules — the same code paths the
 // backtest used, so what was tested is what trades.
 import { signalOf, sizeWeights, type StrategySpec } from './backtest';
-import { atr14, ctxOf, features, FILTER_MAP, garchOf, garchSigma, SIGNAL_MAP, type Market } from './library';
+import { atr14, ctxOf, features, FILTER_MAP, garchOf, garchSigma, SIGNAL_MAP, type Ctx, type Market } from './library';
 import type { Bar } from './series';
 import { metaOdds } from './ml';
 import { rulesOf } from './research';
@@ -80,10 +80,11 @@ export function liveMarket(coin: string, tfH: number, bars: Bar[], extra: { btc?
  * The strategy's call on the last closed bar: a new signal (one that switched
  * on at this bar), or null. Bars must be closed candles, oldest first.
  */
-export function liveSignal(spec: StrategySpec, m: Market): LiveSignal | null {
+export function liveSignal(spec: StrategySpec, m: Market, ctx?: Ctx): LiveSignal | null {
   const n = m.bars.length;
   if (n < 60) return null;
-  const c = ctxOf(m);
+  // (several strategies on the same candles share one context: each worked-out series once, not once each)
+  const c = ctx && ctx.m === m ? ctx : ctxOf(m);
   const sig = signalOf(c, spec);
   const i = n - 1;
   const d = sig[i];
@@ -140,9 +141,9 @@ export function liveSignal(spec: StrategySpec, m: Market): LiveSignal | null {
 }
 
 /** the strategy's current direction on the last closed bar (for "an opposite signal closes it") */
-export function liveDirection(spec: StrategySpec, m: Market): number {
+export function liveDirection(spec: StrategySpec, m: Market, ctx?: Ctx): number {
   if (m.bars.length < 60) return 0;
-  const sig = signalOf(ctxOf(m), spec);
+  const sig = signalOf(ctx && ctx.m === m ? ctx : ctxOf(m), spec);
   return sig[sig.length - 1];
 }
 

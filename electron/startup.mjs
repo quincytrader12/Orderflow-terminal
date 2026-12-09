@@ -11,6 +11,9 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 
+/** little memory left: under a tenth of it, or under 400 MB (Windows swaps to disk below that) */
+export const lowMemory = (free, total) => free < Math.max(400e6, total * 0.1);
+
 export const STEPS = ['starting', 'database', 'background engine', 'menus and messages', 'main window', 'page', 'shown', 'extras', 'running'];
 const FILE = 'startup.json';
 
@@ -23,14 +26,53 @@ export function lastStart(dir) {
   }
 }
 
-/** the last start never showed its window (and it was not this process): worth starting differently */
-export function failedBefore(prev, pid = process.pid) {
-  return !!prev && prev.pid !== pid && !prev.shown && STEPS.indexOf(prev.step) < STEPS.indexOf('shown');
+/** is a process still running (a copy that is still starting is not a start that failed) */
+export function pidAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
+/**
+ * The last start never showed its window (it froze or was closed on the way): worth starting
+ * differently. A copy that is still running is not a failed start — it is simply still on its
+ * way (a second click while it was starting used to be taken for one, and switched the graphics card off).
+ */
+export function failedBefore(prev, pid = process.pid, alive = pidAlive) {
+  return !!prev && prev.pid !== pid && !prev.shown && STEPS.indexOf(prev.step) < STEPS.indexOf('shown') && !alive(prev.pid);
 }
 
 /** the last start froze while starting the extras (stay awake, the topmost watcher…): this one leaves them off */
-export function extrasFailedBefore(prev, pid = process.pid) {
-  return !!prev && prev.pid !== pid && prev.step === 'extras';
+export function extrasFailedBefore(prev, pid = process.pid, alive = pidAlive) {
+  return !!prev && prev.pid !== pid && prev.step === 'extras' && !alive(prev.pid);
+}
+
+/**
+ * A copy that was told to close must end. Closing (and every restart: safe mode, leaving it, a
+ * restore) now and then hung for minutes with the windows gone — the copy still held its memory
+ * and the database while the new one started beside it ("database is locked", the computer out of
+ * memory, everything frozen). The watchdog thread ends the process itself once closing has taken
+ * `ms`. flag() is non-zero once closing began; kill() ends the process.
+ */
+export function makeExitGuard(flag, kill, write, { ms = 10_000, now = Date.now } = {}) {
+  let at = null;
+  let done = false;
+  return {
+    tick() {
+      if (done || !flag()) return false;
+      const t = now();
+      if (at === null) at = t;
+      if (t - at < ms) return false;
+      done = true;
+      write(`closing had not finished ${Math.round((t - at) / 1000)} s after it began — the process is ended now`);
+      kill();
+      return true;
+    },
+  };
 }
 
 /** the watchdog's decision on its own (tested): read() is the heartbeat, write(line) adds to the log */
@@ -66,7 +108,8 @@ export function makeStallWatch(read, step, write, { firstMs = 15_000, againMs = 
  * app's own thread is stuck.
  */
 export function startStartup(dir, logFile, log) {
-  const shared = new SharedArrayBuffer(8);
+  // [heartbeat, step, closing]
+  const shared = new SharedArrayBuffer(12);
   const s = new Int32Array(shared);
   const t0 = Date.now();
   let at = t0;
@@ -90,12 +133,16 @@ export function startStartup(dir, logFile, log) {
       const s = new Int32Array(workerData.shared);
       const steps = ${JSON.stringify(STEPS)};
       const makeStallWatch = ${makeStallWatch.toString()};
-      const w = makeStallWatch(() => Atomics.load(s, 0), () => steps[Atomics.load(s, 1)] || 'running', (line) => {
+      const makeExitGuard = ${makeExitGuard.toString()};
+      const write = (line) => {
         try { appendFileSync(workerData.logFile, new Date().toISOString() + ' WARN ' + line + '\\n'); } catch {}
-      });
-      setInterval(() => w.tick(), 1000);
+      };
+      const w = makeStallWatch(() => Atomics.load(s, 0), () => steps[Atomics.load(s, 1)] || 'running', write);
+      const g = makeExitGuard(() => Atomics.load(s, 2), () => process.kill(process.pid, 'SIGKILL'), write, { ms: workerData.exitMs });
+      // while closing the main thread is not expected to answer: no stall lines then, only the guard
+      setInterval(() => (Atomics.load(s, 2) ? g.tick() : w.tick()), 500);
     `;
-    worker = new Worker(code, { eval: true, workerData: { shared, logFile } });
+    worker = new Worker(code, { eval: true, workerData: { shared, logFile, exitMs: Number(process.env.NOVUS_EXIT_GUARD_MS) || 10_000 } });
     worker.unref();
     worker.on('error', (e) => log('warn', 'start-up watchdog stopped', e));
   } catch (e) {
@@ -120,6 +167,10 @@ export function startStartup(dir, logFile, log) {
     },
     get current() {
       return cur;
+    },
+    /** closing began: from now on the watchdog ends the process if closing hangs (makeExitGuard) */
+    closing() {
+      Atomics.store(s, 2, 1);
     },
     stop() {
       clearInterval(beat);

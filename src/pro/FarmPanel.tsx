@@ -85,8 +85,8 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
   // the strategy on show stays on show: it is chosen once (the first listed) and then only by a click
   const shown = useRef<Survivor | null>(null);
   const firstId =
-    farm?.tops?.find((b) => b.rows.length)?.rows[0].id ??
-    farm?.top[0]?.id ??
+    farm?.tops?.find((b) => b.rows?.length)?.rows[0]?.id ??
+    farm?.top?.[0]?.id ??
     null;
   useEffect(() => {
     if (!sel && firstId) setSel(firstId);
@@ -334,7 +334,7 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
             {!(farm.cfg.styles.some((x) => x === "scalp" || x === "scalp15") && farm.cfg.styles.some((x) => x === "intraday" || x === "intraday15") && farm.cfg.styles.some((x) => x === "swing" || x === "week")) && " Add the scalping, intraday and swing paces under ⚙ Settings."}
             {(farm.teamWait ?? []).map((w) => (
               <div key={w.pace} data-wait={w.pace}>
-                • <b>{w.pace[0].toUpperCase() + w.pace.slice(1)}</b>: {w.proven ? <span className="up">{w.proven} proven edge{w.proven === 1 ? "" : "s"} ✓</span> : "none proven yet"}
+                • <b>{w.pace ? w.pace[0].toUpperCase() + w.pace.slice(1) : ""}</b>: {w.proven ? <span className="up">{w.proven} proven edge{w.proven === 1 ? "" : "s"} ✓</span> : "none proven yet"}
                 {!w.proven && w.best ? ` — closest: ${w.best.name.split(" · ")[0]} (${w.best.missing.join("; ")})` : !w.proven ? " — nothing standing yet" : ""}
               </div>
             ))}
@@ -1282,7 +1282,7 @@ function TeamPoolView({
   onSel: (id: string) => void;
   onMsg: (m: string) => void;
 }) {
-  const [key, setKey] = useState<string>(teams[0].key);
+  const [key, setKey] = useState<string>(teams[0]?.key ?? "");
   const team = teams.find((t) => t.key === key) ?? teams[0];
   return (
     <div data-team-pool>

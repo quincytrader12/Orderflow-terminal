@@ -4,7 +4,7 @@
 // keeping the write-ahead log small. It opens its own connections; the main
 // process keeps one for the small, quick reads and writes.
 import { parentPort } from 'node:worker_threads';
-import { openConnection, pruneChunked, readColumns, readColumnsFromFile, recordChunked } from './db.mjs';
+import { openConnection, pruneChunked, pruneFlowChunked, readColumns, readColumnsFromFile, recordChunked } from './db.mjs';
 import { flowFromTrades, joinFlow } from './cswarm/flowBars.mjs';
 
 /**
@@ -88,7 +88,7 @@ parentPort.on('message', async (m) => {
     if (m.type === 'flowPrune') {
       const sql = openConnection(m.file);
       try {
-        const deleted = Number(sql.prepare('DELETE FROM flow_bars WHERE t < ?').run(m.olderThan).changes);
+        const deleted = await pruneFlowChunked(sql, m.olderThan);
         parentPort.postMessage({ id: m.id, deleted });
       } finally {
         sql.close();

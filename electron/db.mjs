@@ -155,7 +155,22 @@ function marketsOf(sql) {
  * counted from an older database) are left for the next run. Takes a raw
  * DatabaseSync so it can run on a worker's own connection.
  */
-export async function pruneChunked(sql, olderThan, { chunk = 4000, pauseMs = 4, skip = [] } = {}) {
+/** order-flow candles older than a time, deleted in small bites (one big delete held the database for seconds) */
+export async function pruneFlowChunked(sql, olderThan, { chunk = 2000, pauseMs = 25 } = {}) {
+  // (a table without row numbers: its key is the coin and the time)
+  const del = sql.prepare('DELETE FROM flow_bars WHERE (coin, t) IN (SELECT coin, t FROM flow_bars WHERE t < ? LIMIT ?)');
+  let total = 0;
+  let k;
+  do {
+    k = Number(del.run(olderThan, chunk).changes);
+    total += k;
+    if (k) await new Promise((r) => setTimeout(r, pauseMs));
+  } while (k === chunk);
+  return total;
+}
+
+// small bites with real pauses: each one holds the write lock, and the live recording waits for it
+export async function pruneChunked(sql, olderThan, { chunk = 1000, pauseMs = 25, skip = [] } = {}) {
   const del = sql.prepare('DELETE FROM trades WHERE rowid IN (SELECT rowid FROM trades WHERE venue = ? AND symbol = ? AND t < ? LIMIT ?)');
   const sub = sql.prepare('UPDATE trade_stats SET n = MAX(0, n - ?) WHERE venue = ? AND symbol = ?');
   const first = sql.prepare('UPDATE trade_stats SET first = (SELECT MIN(t) FROM trades WHERE venue = ? AND symbol = ?) WHERE venue = ? AND symbol = ?');
@@ -317,8 +332,17 @@ export class Db {
   }
 
   // ---- recorded trades ----
-  recordTrades(venue, symbol, rows) {
+  /** waitMs: how long to wait for a busy database this time (the main thread must not wait long; see recordQueue.mjs) */
+  recordTrades(venue, symbol, rows, waitMs = null) {
     if (!rows.length) return 0;
+    if (waitMs != null) this.db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.round(waitMs))};`);
+    try {
+      return this.recordNow(venue, symbol, rows);
+    } finally {
+      if (waitMs != null) this.db.exec(`PRAGMA busy_timeout = ${BUSY_MS};`);
+    }
+  }
+  recordNow(venue, symbol, rows) {
     this.db.exec('BEGIN');
     try {
       let lo = Infinity;

@@ -7,7 +7,7 @@
 // disk so the next run only fetches what is new. Funding history (for the
 // carry rule and the crowding filter) is best-effort: Binance USDⓈ-M, then
 // Hyperliquid.
-import { availableParallelism, freemem } from 'node:os';
+import { availableParallelism, freemem, totalmem } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
@@ -118,6 +118,49 @@ const intervalOf = (rows) => {
   return gaps.length ? Math.max(1, Math.round(median(gaps) / HOUR)) : 8;
 };
 
+/**
+ * Candles kept in memory, packed: six numbers a candle in one block (48 bytes) instead of a
+ * list of objects (about 176 bytes a candle once read from a file). The edge finder keeps
+ * every coin and candle size it tests at hand; as objects that was half a gigabyte in the
+ * desktop process, and on a computer with 4 GB that pushed Windows into swapping — every
+ * window froze for minutes at a time.
+ */
+export function packBars(bars) {
+  const n = bars.length;
+  const p = new Float64Array(n * 6);
+  for (let i = 0, k = 0; i < n; i++, k += 6) {
+    const b = bars[i];
+    p[k] = b.time;
+    p[k + 1] = b.open;
+    p[k + 2] = b.high;
+    p[k + 3] = b.low;
+    p[k + 4] = b.close;
+    p[k + 5] = b.volume;
+  }
+  return p;
+}
+
+/** packed candles back to a list of candle objects (fresh ones every time) */
+export function unpackBars(p, w = 6) {
+  const n = Math.floor(p.length / w);
+  const out = new Array(n);
+  for (let i = 0, k = 0; i < n; i++, k += w) out[i] = { time: p[k], open: p[k + 1], high: p[k + 2], low: p[k + 3], close: p[k + 4], volume: p[k + 5] };
+  return out;
+}
+
+/** how much memory the candle files kept at hand may take: a share of the computer's memory (a 4 GB one keeps about 100 MB) */
+export const barBudget = (total = totalmem()) => Math.round(Math.min(320e6, Math.max(32e6, total / 40)));
+
+/** the newest candle time of a market, packed or not */
+export const newestOf = (m) => (m.packed ? (m.newest ?? m.packed[m.packed.length - (m.w ?? 7)] ?? 0) : (m.bars[m.bars.length - 1]?.time ?? 0));
+
+/** a market as kept between refreshes: packed (see packBars) */
+export function slimMarket(m) {
+  if (m.packed) return m;
+  return { coin: m.coin, tfH: m.tfH, packed: packBars(m.bars), w: 6, newest: m.bars[m.bars.length - 1]?.time ?? 0, funding: m.funding ? Float64Array.from(m.funding) : null, hl: m.hl };
+}
+const slimAll = (byTf) => Object.fromEntries(Object.entries(byTf).map(([tf, ms]) => [tf, ms.map(slimMarket)]));
+
 /** markets as plain arrays, for a worker */
 const plainMarkets = (byTf) => Object.fromEntries(Object.entries(byTf).map(([tf, ms]) => [tf, ms.map((m) => ({ ...m, funding: m.funding ? Array.from(m.funding) : null }))]));
 
@@ -137,7 +180,9 @@ export function packMarkets(byTf) {
         if (m.packed) {
           const copy = m.packed.slice();
           transfer.push(copy.buffer);
-          return { coin: m.coin, tfH: m.tfH, packed: copy, w: m.w ?? 7, funding: null };
+          const funding = m.funding ? Float64Array.from(m.funding) : null;
+          if (funding) transfer.push(funding.buffer);
+          return { coin: m.coin, tfH: m.tfH, packed: copy, w: m.w ?? 7, funding };
         }
         const n = m.bars.length;
         const packed = new Float64Array(n * 6);
@@ -335,8 +380,9 @@ export class LabService {
     const fundSince = (_coin, first) => Math.min(first, this.now() - longest * 365 * 24 * HOUR);
     // candles a little behind (a missed refresh, under two candles or two hours old) are not a problem to retry fast for
     const late = [];
-    const behind = (tf, bars) => this.now() - (bars[bars.length - 1].time + TF_H[tf] * HOUR);
-    const isLate = (tf, bars) => behind(tf, bars) < Math.max(2 * TF_H[tf], 2) * HOUR;
+    // (a market as kept between refreshes is packed: newestOf reads either kind)
+    const behind = (tf, m) => this.now() - (newestOf(m) + TF_H[tf] * HOUR);
+    const isLate = (tf, m) => behind(tf, m) < Math.max(2 * TF_H[tf], 2) * HOUR;
     // the 10-second order-flow candles: from the swarm's saved candles and the terminal's recorded trades, never downloaded
     if (years[FLOW_TF]) {
       const ms = [];
@@ -371,15 +417,15 @@ export class LabService {
             }
           }
           if (got.stale) {
-            (isLate(tf, got.bars) ? late : stale).push(`${coin} ${tf}`);
+            (isLate(tf, got) ? late : stale).push(`${coin} ${tf}`);
             error ||= got.error;
           }
           // candles already in the farm that are fresher than what could be had now are kept
-          if (last && last.bars[last.bars.length - 1].time >= got.bars[got.bars.length - 1].time) return last;
+          if (last && newestOf(last) >= newestOf(got)) return last;
           // Hyperliquid did not answer this time: the candles with its prices are kept for up to a day
           // (switching the recent stretch to another exchange's prices would move every fresh-data record,
           // and a strategy could lose its proven badge for no reason of its own)
-          if (useHl && last?.hl && !got.hl && got.bars[got.bars.length - 1].time - last.bars[last.bars.length - 1].time < 24 * HOUR) return last;
+          if (useHl && last?.hl && !got.hl && newestOf(got) - newestOf(last) < 24 * HOUR) return last;
           let funding = null;
           if (this.cfg.funding && tf !== '1d') {
             try {
@@ -394,7 +440,7 @@ export class LabService {
         } catch (err) {
           error ||= String(err?.message ?? err);
           if (last) {
-            (isLate(tf, last.bars) ? late : stale).push(`${coin} ${tf}`);
+            (isLate(tf, last) ? late : stale).push(`${coin} ${tf}`);
             return last;
           }
           missing.push(`${coin} ${tf}`);
@@ -419,7 +465,7 @@ export class LabService {
           const last = this.farmConfirm?.[tf]?.find((m) => m.coin === coin);
           try {
             const got = await this.candles(coin, tf, yrs, 'binance', { any: true, skip: 'hyperliquid' });
-            return last && last.bars[last.bars.length - 1].time >= got.bars[got.bars.length - 1].time ? last : { coin, tfH: TF_H[tf], bars: got.bars, funding: null };
+            return last && newestOf(last) >= newestOf(got) ? last : { coin, tfH: TF_H[tf], bars: got.bars, funding: null };
           } catch {
             return last ?? null;
           }
@@ -427,9 +473,10 @@ export class LabService {
       ).filter(Boolean);
       if (ms.length) confirm[tf] = ms;
     }
-    this.farmConfirm = confirm;
+    // kept for the next refresh packed (a quarter of the memory); what is returned now is handed to the thread once
+    this.farmConfirm = slimAll(confirm);
     this.farmNote = '';
-    this.farmLast = out;
+    this.farmLast = slimAll(out);
     return { markets: out, confirm, stale, missing, late, building, error: error.slice(0, 300), hl: useHl ? { on: hlOn, off: hlOff, error: hlError.slice(0, 200) } : null };
   }
 
@@ -619,7 +666,7 @@ export class LabService {
   farmNewest() {
     let t = 0;
     // 10-second candles count by the half hour (sent along with the other paces' fresh candles, not every few seconds)
-    for (const ms of Object.values(this.farmLast ?? {})) for (const m of ms) t = Math.max(t, m.packed ? Math.floor((m.newest ?? 0) / 1_800_000) * 1_800_000 : m.bars[m.bars.length - 1]?.time ?? 0);
+    for (const ms of Object.values(this.farmLast ?? {})) for (const m of ms) t = Math.max(t, m.packed && (m.w ?? 7) === 7 ? Math.floor((m.newest ?? 0) / 1_800_000) * 1_800_000 : newestOf(m));
     return t;
   }
 
@@ -802,7 +849,7 @@ export class LabService {
     if (got) {
       this.barMem.delete(key);
       this.barMem.set(key, got);
-      return got;
+      return unpackBars(got);
     }
     let bars = [];
     try {
@@ -815,11 +862,38 @@ export class LabService {
     return bars;
   }
 
+  /** kept packed, the least recently used let go first once over the memory budget (barBudget) */
   remember(key, bars) {
     this.barMem ??= new Map();
     this.barMem.delete(key);
-    this.barMem.set(key, bars);
-    while (this.barMem.size > 80) this.barMem.delete(this.barMem.keys().next().value);
+    this.barMem.set(key, packBars(bars));
+    this.fitBars();
+  }
+
+  /** the least recently used candle files let go until the rest fit the budget (the newest one always stays) */
+  fitBars() {
+    if (!this.barMem) return;
+    const budget = this.barBudget ?? barBudget();
+    let used = 0;
+    for (const p of this.barMem.values()) used += p.byteLength;
+    while (used > budget && this.barMem.size > 1) {
+      const [k, p] = this.barMem.entries().next().value;
+      this.barMem.delete(k);
+      used -= p.byteLength;
+    }
+  }
+
+  /**
+   * The computer is short of memory: the candle files kept at hand are let go down to half the
+   * budget, and the budget stays halved (not below 16 MB) — they are on disk, and reading one
+   * again costs far less than Windows swapping.
+   */
+  trimMemory() {
+    const before = this.barMem?.size ?? 0;
+    const cur = this.barBudget ?? barBudget();
+    this.barBudget = Math.min(cur, Math.max(16e6, Math.round(cur / 2)));
+    this.fitBars();
+    return before - (this.barMem?.size ?? 0);
   }
 
   /**

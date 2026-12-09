@@ -587,6 +587,92 @@ describe('the desktop process stays free while the edge finder runs', () => {
   });
 });
 
+describe('v2.8.2: the edge finder keeps its candles small in memory', () => {
+  it('candles pack into six numbers each and come back the same', async () => {
+    const { packBars, unpackBars, barBudget } = await import('./lab.mjs');
+    const bars = walk(1000, Date.UTC(2026, 10, 1), 3);
+    const p = packBars(bars);
+    expect(p).toBeInstanceOf(Float64Array);
+    expect(p.byteLength).toBe(1000 * 48);
+    expect(unpackBars(p)).toEqual(bars);
+    // a 4 GB computer keeps about 100 MB of candle files at hand, a big one at most 320 MB
+    expect(barBudget(3.9e9)).toBeGreaterThan(90e6);
+    expect(barBudget(3.9e9)).toBeLessThan(110e6);
+    expect(barBudget(64e9)).toBe(320e6);
+    expect(barBudget(1e9)).toBe(32e6);
+  });
+
+  it('candle files are kept packed within a memory budget, oldest let go first, and read back whole', async () => {
+    const now = Date.UTC(2026, 10, 6, 12);
+    const all = walk(3000, now, 5);
+    const ccxt = { history: vi.fn(async (_id, _sym, _tf, since) => all.filter((b) => b.time >= since && b.time + HOUR <= now)), fundingHistory: vi.fn(async () => []) };
+    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
+    const lab = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, now: () => now });
+    // room for about two files of 2,000 candles
+    lab.barBudget = 2 * 2100 * 48;
+    const a = await lab.candles('BTC', '1h', 0.2, 'binance');
+    await lab.candles('ETH', '1h', 0.2, 'binance');
+    await lab.candles('SOL', '1h', 0.2, 'binance');
+    expect([...lab.barMem.keys()]).toEqual(['cache/binance-ETH-1h.json', 'cache/binance-SOL-1h.json']);
+    for (const v of lab.barMem.values()) expect(v).toBeInstanceOf(Float64Array);
+    // BTC was let go from memory: read again from its file, the same candles
+    ccxt.history.mockClear();
+    const again = await lab.candles('BTC', '1h', 0.2, 'binance');
+    expect(again.bars).toEqual(a.bars);
+    expect(ccxt.history).not.toHaveBeenCalled();
+    // short of memory: the budget halves (not below 16 MB) and the files kept shrink to fit
+    lab.barBudget = 40e6;
+    lab.trimMemory();
+    expect(lab.barBudget).toBe(20e6);
+    for (let i = 0; i < 10; i++) lab.trimMemory();
+    expect(lab.barBudget).toBe(16e6);
+    // a budget already under the floor is never raised by a trim
+    lab.barBudget = 2100 * 48;
+    lab.trimMemory();
+    expect(lab.barBudget).toBe(2100 * 48);
+    expect(lab.barMem.size).toBe(1);
+  });
+
+  it('the markets kept between refreshes are packed, and a fresher refresh still wins', async () => {
+    let now = Date.UTC(2026, 10, 6, 12);
+    const all = trendWalk(4000, now + 20 * HOUR, 3);
+    const ccxt = { history: vi.fn(async (_id, _sym, _tf, since) => all.filter((b) => b.time >= since && b.time + HOUR <= now)), fundingHistory: vi.fn(async () => []) };
+    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
+    const lab = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, now: () => now, retryPause: 1 });
+    const { newestOf } = await import('./lab.mjs');
+    const r = await lab.farmMarkets({ coins: ['BTC'], styles: ['intraday'], hl: false });
+    const tf = Object.keys(lab.farmLast)[0];
+    const kept = lab.farmLast[tf][0];
+    expect(kept.packed).toBeInstanceOf(Float64Array);
+    expect(kept.w).toBe(6);
+    expect(kept.bars).toBeUndefined();
+    expect(newestOf(kept)).toBe(newestOf(r.markets[tf][0]));
+    // the exchange fails: the kept (packed) market is used, and goes to the thread whole
+    ccxt.history.mockImplementation(async () => {
+      throw new Error('fetch failed');
+    });
+    lab.barMem.clear();
+    const { rmSync } = await import('node:fs');
+    rmSync(join(dir, 'cache'), { recursive: true, force: true });
+    now += HOUR;
+    const r2 = await lab.farmMarkets({ coins: ['BTC'], styles: ['intraday'], hl: false });
+    expect(r2.markets[tf][0]).toBe(kept);
+    const { packMarkets, unpackBars } = await import('./lab.mjs');
+    const sent = packMarkets(r2.markets).markets[tf][0];
+    expect(sent.w).toBe(6);
+    expect(unpackBars(sent.packed).map((b) => b.time)).toEqual(unpackBars(kept.packed).map((b) => b.time));
+  });
+
+  it('funding travels with a packed market too', async () => {
+    const { packMarkets, slimMarket } = await import('./lab.mjs');
+    const bars = walk(100, Date.UTC(2026, 10, 1), 2);
+    const m = slimMarket({ coin: 'BTC', tfH: 1, bars, funding: bars.map((_, i) => i * 1e-6) });
+    const sent = packMarkets({ '1h': [m] });
+    expect(Array.from(sent.markets['1h'][0].funding)).toEqual(bars.map((_, i) => i * 1e-6));
+    expect(sent.transfer.length).toBe(2);
+  });
+});
+
 describe('funding history is light on the exchanges', () => {
   it('is kept on disk, topped up at most every half hour, extended backwards only when asked for more, and Hyperliquid is asked only where its prices are', async () => {
     let now = Date.UTC(2026, 10, 10);

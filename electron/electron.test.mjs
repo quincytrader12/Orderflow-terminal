@@ -305,3 +305,41 @@ describe('recording a large batch in chunks', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe('v2.8.2: the live recording never waits long on a busy database', () => {
+  it('a batch that meets a locked database fails fast (for the queue to hold), and the usual wait comes back', async () => {
+    const { openConnection, BUSY_MS } = await import('./db.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'novus-busy-'));
+    const file = join(dir, 'novus-ordo.sqlite');
+    const db = new Db(file);
+    const other = openConnection(file);
+    other.exec('BEGIN IMMEDIATE');
+    const t0 = Date.now();
+    expect(() => db.recordTrades('hl', 'BTC', [{ t: 1, p: 1, q: 1, s: 'buy' }], 150)).toThrow(/locked|busy/);
+    expect(Date.now() - t0).toBeLessThan(BUSY_MS);
+    expect(Number(db.db.prepare('PRAGMA busy_timeout').get().timeout)).toBe(BUSY_MS);
+    other.exec('ROLLBACK');
+    expect(db.recordTrades('hl', 'BTC', [{ t: 1, p: 1, q: 1, s: 'buy' }], 150)).toBe(1);
+    other.close();
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('old order-flow candles go in small bites', async () => {
+    const { openConnection, pruneFlowChunked } = await import('./db.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'novus-flowprune-'));
+    const file = join(dir, 'novus-ordo.sqlite');
+    const db = new Db(file);
+    const S = 10_000;
+    const bars = Array.from({ length: 2500 }, (_, i) => ({ time: i * S, open: 1, high: 1, low: 1, close: 1, volume: 1, buyVol: 1 }));
+    db.recordFlowBars('BTC', bars);
+    db.recordFlowBars('ETH', bars);
+    const sql = openConnection(file);
+    expect(await pruneFlowChunked(sql, 2000 * S, { chunk: 300, pauseMs: 0 })).toBe(4000);
+    sql.close();
+    expect(db.flowBars('BTC').length).toBe(500);
+    expect(db.flowBars('ETH')[0].time).toBe(2000 * S);
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+});

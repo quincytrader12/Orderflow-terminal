@@ -3,7 +3,8 @@ import { app, BrowserWindow, clipboard, crashReporter, dialog, globalShortcut, i
 import { card as tgCard, head as tgHead, note as tgNote } from '../src/shared/tgcard.ts';
 import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
-import { dirname, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BotManager } from './amt/bots.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
@@ -37,7 +38,8 @@ import { crashText, lastErrors, markRunning, markRestart, markStopped, wakeText 
 import { endStuck, onScreen, pidAlive, readAck, runningPid, writeAck } from './handover.mjs';
 import { beatWaiter, claimWaiter, clearAlive, decide, judgeDrawing, readAlive, readStatus, sameApp, waitHtml, writeAlive, writeStatus } from './launch.mjs';
 import { handleOf, startTopmostWatch } from './topmostWatch.mjs';
-import { extrasFailedBefore, failedBefore, lastStart, splashHtml, startStartup } from './startup.mjs';
+import { makeRecordQueue } from './recordQueue.mjs';
+import { extrasFailedBefore, failedBefore, lastStart, lowMemory, splashHtml, startStartup } from './startup.mjs';
 import { buildSpec } from '../src/lab/flow.ts';
 import { testedStats } from '../src/lab/live.ts';
 import { withRegimes } from '../src/lab/regime.ts';
@@ -133,7 +135,8 @@ let pruning = null;
 function pruneOld(days) {
   if (pruning) return pruning;
   const t0 = Date.now();
-  pruning = dbTask({ type: 'prune', olderThan: Date.now() - days * DAY, skip: db.pendingMarkets() })
+  // in small bites with pauses (the live recording gets the database between them): it may take a while — fine on its own thread
+  pruning = dbTask({ type: 'prune', olderThan: Date.now() - days * DAY, skip: db.pendingMarkets() }, 60 * 60_000)
     .then((m) => {
       if (m.deleted) log('info', `pruned ${m.deleted} old trades in ${((Date.now() - t0) / 1000).toFixed(1)} s (on the database worker)`);
       return m.deleted;
@@ -232,6 +235,44 @@ function repaintAll() {
   }, 6000);
 }
 
+/**
+ * Close this copy, and make sure it really ends. app.exit sometimes hung for minutes (windows
+ * gone, process still there): the next copy then started beside a half-closed one that still held
+ * its memory and the database — "database is locked", the computer out of memory, every window
+ * frozen, and the restart taken for a crash. Now the threads and the database are let go first,
+ * and two guards end the process if closing still hangs: the watchdog thread (startup.mjs, after
+ * 10 s) and, on Windows, a small task of the system's own that ends it after 20 s.
+ */
+let exiting = false;
+function exitApp(code = 0) {
+  if (!exiting) {
+    exiting = true;
+    try {
+      boot?.closing();
+    } catch {
+      /* no watchdog */
+    }
+    if (process.platform === 'win32' && process.env.NOVUS_NO_EXIT_KILLER !== '1') {
+      try {
+        // only this process number, and only while it is still Novus Ordo (Windows reuses numbers)
+        const image = basename(process.execPath).replace(/"/g, '');
+        spawn('cmd.exe', ['/d', '/s', '/c', `"ping -n 21 127.0.0.1 >nul & taskkill /F /PID ${process.pid} /FI "IMAGENAME eq ${image}""`], { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true }).unref();
+      } catch {
+        /* the watchdog thread is still there */
+      }
+    }
+    for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => lab?.shutdownFarm(), () => void dbw?.terminate(), () => db?.close()]) {
+      try {
+        stop();
+      } catch {
+        /* closing anyway */
+      }
+    }
+    if (primary) clearAlive(userDataDir);
+  }
+  app.exit(code);
+}
+
 /** Restart once in safe mode (portable builds relaunch the portable exe itself). */
 function relaunchSafe(reason) {
   if (safeMode) return;
@@ -244,7 +285,7 @@ function relaunchSafe(reason) {
   markRestart(userDataDir, `safe mode: ${reason}`);
   const portable = process.env.PORTABLE_EXECUTABLE_FILE;
   app.relaunch(portable ? { execPath: portable, args: [] } : undefined);
-  app.exit(0);
+  exitApp(0);
 }
 
 /** Back to GPU rendering on the next start, which happens now. */
@@ -254,7 +295,7 @@ function leaveSafeMode() {
   markRestart(userDataDir, 'leaving safe mode');
   const portable = process.env.PORTABLE_EXECUTABLE_FILE;
   app.relaunch(portable ? { execPath: portable, args: [] } : { args: process.argv.slice(1).filter((a) => a !== '--safe-mode') });
-  app.exit(0);
+  exitApp(0);
 }
 
 /** the last session did not close properly (its marker was still there): told once the terminal is unlocked */
@@ -431,7 +472,12 @@ function createWindow() {
       care?.error('renderer', `The terminal's window crashed (${d.reason}). It reloads by itself; trading carries on in the background.`);
     }
     if (d.reason !== 'clean-exit' && !w.isDestroyed()) {
-      if ((w.__crashes = (w.__crashes ?? 0) + 1) <= 1) wc.reload();
+      // out of memory is not the graphics card: drawing without it would not help (and a restart starts a
+      // second copy beside this one) — the window is loaded again, a little later each time
+      const n = (w.__crashes = (w.__crashes ?? 0) + 1);
+      const memory = d.reason === 'oom' || lowMemory(freemem(), totalmem());
+      if (n <= 1) wc.reload();
+      else if (memory || safeMode) setTimeout(() => !w.isDestroyed() && wc.reload(), Math.min(60_000, 5_000 * n));
       else relaunchSafe(`renderer ${d.reason}`);
     }
   });
@@ -625,7 +671,8 @@ async function checkBlank(w, strikes = 0) {
     for (let i = 0; i < small.length; i += 4) seen.add((small[i] << 16) | (small[i + 1] << 8) | small[i + 2]);
     log('info', `render check: ${seen.size} colours`);
     if (seen.size > 2) return;
-    if (strikes === 0) return void setTimeout(() => void checkBlank(w, 1), 5000);
+    // (a count below zero only counted the waits for a visible window: this is the first blank look)
+    if (strikes <= 0) return void setTimeout(() => void checkBlank(w, 1), 5000);
     // still blank: its page is loaded again (never the whole app: that closed every window under you);
     // blank even after that: you are asked whether to restart without the graphics card
     if (strikes === 1 && !w.isDestroyed()) {
@@ -634,7 +681,10 @@ async function checkBlank(w, strikes = 0) {
       setTimeout(() => void checkBlank(w, 2), 8000);
     } else askSafeRestart('a window stayed blank after reloading');
   } catch (e) {
-    log('warn', 'render check failed', e);
+    // Windows could not hand over a snapshot this time (the window covered, the graphics busy): not a
+    // fault of its own — looked at again a little later, a few times at most
+    log('info', `render check: no snapshot this time (${e?.message ?? e}) — trying again later`);
+    if (strikes > -20) setTimeout(() => void checkBlank(w, Math.min(strikes, 0) - 5), 15_000);
   }
 }
 
@@ -1003,8 +1053,11 @@ function registerIpc() {
   // database
   handle('db:info', () => ({ ...db.info(), retentionDays: retentionDays() }));
   // live batches are small and quick here; a big one (a backfilled gap) is written on the database worker in chunks
+  // a busy database (the clean-up of old trades on its thread) holds a batch for a moment instead of
+  // stalling this thread for seconds and then losing it (recordQueue.mjs)
+  const liveRecord = makeRecordQueue((v, s, r) => db.recordTrades(v, s, r, 150), { log });
   handle('db:record', (_e, venue, symbol, rows) => {
-    if (!Array.isArray(rows) || rows.length <= 3000) return db.recordTrades(venue, symbol, rows ?? []);
+    if (!Array.isArray(rows) || rows.length <= 3000) return liveRecord.add(venue, symbol, rows ?? []);
     return dbTask({ type: 'record', venue, symbol, rows }).then(
       (m) => m.n,
       (e) => {
@@ -1643,7 +1696,7 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     markRestart(userDataDir, 'restart asked for');
     const portable = process.env.PORTABLE_EXECUTABLE_FILE;
     app.relaunch(portable ? { execPath: portable, args: [] } : { args: process.argv.slice(1) });
-    setTimeout(() => app.exit(0), 300);
+    setTimeout(() => exitApp(0), 300);
     return true;
   });
 }
@@ -1711,11 +1764,11 @@ app.whenReady().then(async () => {
         const portable = process.env.PORTABLE_EXECUTABLE_FILE;
         app.relaunch(portable ? { execPath: portable, args: [] } : { args: process.argv.slice(1) });
       } else markStopped(userDataDir);
-      app.exit(0);
+      exitApp(0);
       return;
     }
     dialog.showErrorBox('Novus Ordo could not start', `The database in ${userDataDir} could not be opened:\n\n${e?.message ?? e}\n\nLog: ${logFile()}`);
-    app.exit(1);
+    exitApp(1);
     return;
   }
   say('background engine', 'starting the background engine');
@@ -1852,7 +1905,7 @@ app.whenReady().then(async () => {
       globalShortcut.register('CommandOrControl+Alt+Shift+Q', () => {
         log('warn', 'closed at once with Ctrl + Alt + Shift + Q');
         markStopped(userDataDir);
-        app.exit(0);
+        exitApp(0);
       });
     } catch (e) {
       log('warn', 'could not set up Ctrl + Alt + Shift + Q', e);
@@ -1922,7 +1975,7 @@ app.whenReady().then(async () => {
     // closing never hangs: a copy stuck half-closed would hold on to the database and block the next start
     setTimeout(() => {
       log('warn', 'closing took over 10 s — forcing it');
-      app.exit(0);
+      exitApp(0);
     }, 10_000);
   });
   log('info', 'window created');
@@ -2045,7 +2098,7 @@ app.whenReady().then(async () => {
   const prune = () => {
     void pruneOld(retentionDays()).catch((e) => log('warn', 'prune failed', e));
     // the order-flow candles are kept a month
-    void dbTask({ type: 'flowPrune', olderThan: Date.now() - 30 * 86_400_000 }).catch((e) => log('warn', 'order-flow prune failed', e));
+    void dbTask({ type: 'flowPrune', olderThan: Date.now() - 30 * 86_400_000 }, 60 * 60_000).catch((e) => log('warn', 'order-flow prune failed', e));
   };
   setTimeout(prune, 90_000);
   // and the write-ahead log is folded back into the database regularly, so it never grows large
@@ -2058,6 +2111,15 @@ app.whenReady().then(async () => {
     if (late > 300) log('warn', `the main process was busy for ${late} ms ${late > 750 ? loadLine() : ''}`.trim());
     beat = now;
   }, 1000);
+  // the computer is short of memory (Windows starts swapping to disk, and every window stalls):
+  // what is only kept to save a file read is let go, at most every five minutes
+  let trimmedAt = 0;
+  setInterval(() => {
+    if (!lowMemory(freemem(), totalmem()) || Date.now() - trimmedAt < 5 * 60_000) return;
+    trimmedAt = Date.now();
+    const n = lab?.trimMemory?.() ?? 0;
+    if (n) log('info', `memory is short (${Math.round(freemem() / 1e6)} MB free): ${n} candle files kept at hand were let go`);
+  }, 30_000).unref?.();
   // a database from an older version: count its recorded trades in small slices
   const backlog = setInterval(() => {
     try {
@@ -2121,6 +2183,8 @@ app.on('second-instance', () => {
 async function confirmShowing(w, why, attempt = 0) {
   if (w.__confirming || w.isDestroyed()) return;
   w.__confirming = true;
+  // handed on to a next check: that one owns the flag from then on
+  let handed = false;
   try {
     await new Promise((r) => setTimeout(r, attempt === 1 ? 1500 : 300));
     if (w.isDestroyed()) return;
@@ -2131,8 +2195,29 @@ async function confirmShowing(w, why, attempt = 0) {
       log('info', `${why}: the window is on screen and drawing`);
       return;
     }
+    // no answer in time is not a blank window: the window (or the whole computer, short of memory and
+    // swapping) is too busy to take a snapshot. Rebuilding it or restarting the app then only made things
+    // worse — a restart started a second copy beside the busy one. It is given time and checked again;
+    // only a snapshot that really comes back empty counts as not drawn.
+    if (v === 'timeout') {
+      w.__slow = (w.__slow ?? 0) + 1;
+      if (w.__slow <= 4) {
+        log('info', `${why}: the window is slow to answer (${Math.round(freemem() / 1e6)} MB memory free) — checking again`);
+        await new Promise((r) => setTimeout(r, 10_000));
+        handed = true;
+        w.__confirming = false;
+        return void confirmShowing(w, why, attempt);
+      }
+      log('warn', `${why}: the window still does not answer (${Math.round(freemem() / 1e6)} MB memory free) — it is left as it is`);
+      w.__slow = 0;
+      pendingAck = false;
+      writeAck(userDataDir);
+      return;
+    }
+    w.__slow = 0;
     log('warn', `${why}: the window is not being drawn (${v})`);
     if (attempt === 0) {
+      handed = true;
       w.__confirming = false;
       return void confirmShowing(w, why, 1);
     }
@@ -2150,7 +2235,7 @@ async function confirmShowing(w, why, attempt = 0) {
       }
       return;
     }
-    if (!safeMode) {
+    if (!safeMode && !lowMemory(freemem(), totalmem())) {
       writeStatus(userDataDir, 'restarting', 'restarting without the graphics card');
       relaunchSafe('the window would not draw, even rebuilt');
       return;
@@ -2175,7 +2260,7 @@ async function confirmShowing(w, why, attempt = 0) {
     pendingAck = false;
     writeAck(userDataDir);
   } finally {
-    if (!w.isDestroyed()) w.__confirming = false;
+    if (!handed && !w.isDestroyed()) w.__confirming = false;
   }
 }
 
@@ -2302,7 +2387,7 @@ function restartSelf(reason) {
   const portable = process.env.PORTABLE_EXECUTABLE_FILE;
   const args = [...process.argv.slice(1).filter((a) => !a.startsWith('--novus-relaunched=')), `--novus-relaunched=${n + 1}`];
   app.relaunch(portable ? { execPath: portable, args: [`--novus-relaunched=${n + 1}`] } : { args });
-  app.exit(0);
+  exitApp(0);
   return true;
 }
 
@@ -2324,7 +2409,7 @@ async function handOver() {
     } catch {
       /* gone */
     }
-    app.exit(0);
+    exitApp(0);
     return;
   }
   const show = (text) => {
@@ -2347,7 +2432,7 @@ async function handOver() {
     } catch {
       /* gone */
     }
-    app.exit(code);
+    exitApp(code);
   };
   let said = '';
   for (;;) {
@@ -2410,11 +2495,11 @@ async function askAboutStuck() {
           });
   if (pick === 1) {
     await shell.openPath(join(userDataDir, 'logs'));
-    app.exit(0);
+    exitApp(0);
     return;
   }
   if (pick !== 0) {
-    app.exit(0);
+    exitApp(0);
     return;
   }
   const alive = readAlive(userDataDir);
@@ -2427,7 +2512,7 @@ async function askAboutStuck() {
   markRestart(userDataDir, 'a stuck copy was closed');
   const portable = process.env.PORTABLE_EXECUTABLE_FILE;
   app.relaunch(portable ? { execPath: portable, args: [] } : { args: process.argv.slice(1).filter((a) => !a.startsWith('--novus-relaunched=')) });
-  app.exit(0);
+  exitApp(0);
 }
 
 app.on('window-all-closed', () => {
@@ -2439,12 +2524,26 @@ app.on('window-all-closed', () => {
 });
 
 app.on('will-quit', () => {
+  // closing for good: should it hang from here on, the watchdog thread ends the process (exitApp)
+  try {
+    boot?.closing();
+  } catch {
+    /* no watchdog */
+  }
   // the computer gets its usual sleep back with the app closed (Windows lets go of it anyway)
   if (awakeId !== null) powerSaveBlocker.stop(awakeId);
   // closed properly: no crash report next time
   if (primary) {
     markStopped(userDataDir);
     clearAlive(userDataDir);
+  }
+  // nothing writes to the database once it is closed (the messages and the recorder used to, in the last second)
+  for (const stop of [() => care?.stop(), () => flowRec?.stop()]) {
+    try {
+      stop();
+    } catch {
+      /* closing anyway */
+    }
   }
   lab?.shutdownFarm();
   void dbw?.terminate();

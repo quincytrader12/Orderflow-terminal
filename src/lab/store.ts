@@ -113,13 +113,33 @@ export function startLabLink() {
     if (e.kind === 'done') void L.result().then((result) => useLab.setState({ result }));
   });
   if (L.farm) {
-    L.farm
-      .state()
-      .then((farm) => useLab.setState({ farm }))
-      .catch(() => {});
+    const F = L.farm;
+    let asking = false;
+    const whole = () => {
+      if (asking) return;
+      asking = true;
+      F.state()
+        .then((farm) => useLab.setState({ farm }))
+        .catch(() => {})
+        .finally(() => (asking = false));
+    };
+    whole();
     // only what changed arrives (see farmPush in lab.mjs): merged, so the lists that did not change keep their identity and are not redrawn
-    L.farm.onState((part) => useLab.setState((s) => ({ farm: s.farm ? ({ ...s.farm, ...part } as FarmView) : (part as FarmView) })));
+    L.farm.onState((part) => useLab.setState((s) => mergeFarm(s.farm, part, whole)));
   }
+}
+
+/**
+ * A part of the edge finder's state onto what the window holds. A part that arrives before the
+ * whole picture (the desktop process busy, the window just opened) is not a picture on its own —
+ * taken as one, the panel had no lists to show and crashed ("reading '0'"): the whole is asked
+ * for again, and the part waits for it.
+ */
+export function mergeFarm(cur: FarmView | null, part: Partial<FarmView>, askWhole: () => void): { farm: FarmView | null } {
+  if (cur) return { farm: { ...cur, ...part } as FarmView };
+  if (Array.isArray((part as FarmView).top)) return { farm: part as FarmView };
+  askWhole();
+  return { farm: null };
 }
 
 export const labApi = api;

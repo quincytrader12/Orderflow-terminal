@@ -29,6 +29,7 @@ import { TapeBars } from './tapeBars.mjs';
 import { FLOW_MS, FlowBars } from './flowBars.mjs';
 import { REGIME_WORDS, regimeNow } from '../../src/lab/regime.ts';
 import { liveDirection, liveMarket, liveSignal, manageLab, specNeeds } from '../../src/lab/live.ts';
+import { ctxOf } from '../../src/lab/library.ts';
 import { alignFunding, spliceCandles } from '../lab/lab.mjs';
 
 /**
@@ -714,9 +715,16 @@ export class CryptoSwarm {
       const market = liveMarket(cs.coin, tfH, closed, { btc, funding });
       // the market's regime now (regime.ts): each strategy sits out the regimes it lost in on data it never saw
       const regime = regimeNow(closed);
+      // one context for every strategy on these candles: each worked-out series (averages, ranges, volatility)
+      // once, shared, instead of once per strategy — on 1-minute candles that is thousands of candles each time
+      const ctx = ctxOf(market);
       for (const r of mineR) {
         if (this.paperArmy.isOpen(r.id, cs.coin) || (regime && r.blocked?.includes(regime))) continue;
-        const sig = liveSignal(r.spec, market);
+        // a breath between recruits too: with the swarm stopped they still run here every minute, beside
+        // every open window (a heat map, the edge finder) — none of them may wait on a dozen checks in a row
+        await new Promise((ok) => setImmediate(ok));
+        if (recruitsOnly ? this.running : !this.running) return;
+        const sig = liveSignal(r.spec, market, ctx);
         if (!sig || !this.paperArmy.fresh(r.id, cs.coin, sig.bar)) continue;
         this.paperArmy.markSeen(r.id, cs.coin, sig.bar);
         this.paperArmy.enter(r.id, cs.coin, sig, Number.isFinite(cs.price) ? cs.price : sig.price, (r.spec.exit?.maxBars ?? 12) * tfH * HOUR, now);
@@ -728,10 +736,10 @@ export class CryptoSwarm {
         const pos = this.openOn(cs.coin);
         // an opposite signal closes the Lab's own trade, if the rules say so
         if (pos && pos.agent === 'lab' && pos.labId === d.id && d.spec.exit.onFlip && !pos.closing) {
-          if (liveDirection(d.spec, market) === -dirOf(pos.side)) void this.close(pos, 'flip', Number.isFinite(cs.price) ? cs.price : closed[closed.length - 1].close);
+          if (liveDirection(d.spec, market, ctx) === -dirOf(pos.side)) void this.close(pos, 'flip', Number.isFinite(cs.price) ? cs.price : closed[closed.length - 1].close);
           continue;
         }
-        const sig = liveSignal(d.spec, market);
+        const sig = liveSignal(d.spec, market, ctx);
         if (!sig || sig.bar <= (cs.labLast[d.id] ?? 0)) continue;
         cs.labLast[d.id] = sig.bar;
         const block = d.spec.regimeBlock;
