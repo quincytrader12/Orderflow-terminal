@@ -757,6 +757,70 @@ export const PAPERS: Record<string, Paper> = {
     venue: 'Heliyon 9(3)',
     finding: 'Since 2020, bitcoin\'s returns cluster in the minutes around the turns of 15-minute candles — a footprint of algorithms that trade on 15-minute candle closes.',
   },
+  // ----- the HFT desk (electron/hft) -----
+  gb16: {
+    id: 'gb16',
+    cite: 'Gould & Bonart (2016)',
+    title: 'Queue imbalance as a one-tick-ahead price predictor in a limit order book',
+    venue: 'Market Microstructure and Liquidity 2(2)',
+    finding: 'The imbalance between the queues at the best bid and the best ask predicts the direction of the next mid-price move, strongly for large-tick assets.',
+  },
+  st18: {
+    id: 'st18',
+    cite: 'Stoikov (2018)',
+    title: 'The micro-price: a high-frequency estimator of future prices',
+    venue: 'Quantitative Finance 18(12)',
+    finding: 'A fair value between the bid and the ask, weighted by the queue sizes, forecasts short-term prices better than the mid or the weighted mid.',
+  },
+  bcs15: {
+    id: 'bcs15',
+    cite: 'Budish, Cramton & Shim (2015)',
+    title: 'The high-frequency trading arms race: frequent batch auctions as a market design response',
+    venue: 'Quarterly Journal of Economics 130(4)',
+    finding: 'Prices of closely related markets break apart for milliseconds whenever one moves first; trading the slower one toward the faster is a mechanical, repeatable profit for whoever is quick enough.',
+  },
+  ms20: {
+    id: 'ms20',
+    cite: 'Makarov & Schoar (2020)',
+    title: 'Trading and arbitrage in cryptocurrency markets',
+    venue: 'Journal of Financial Economics 135(2)',
+    finding: 'Crypto prices differ across exchanges by large, persistent amounts that move together; a common component leads, and the gaps close when capital can move.',
+  },
+  hb95: {
+    id: 'hb95',
+    cite: 'Hasbrouck (1995)',
+    title: 'One security, many markets: determining the contributions to price discovery',
+    venue: 'Journal of Finance 50(4)',
+    finding: 'When one asset trades in several markets, most new information shows up first in one of them (its information share); the others follow.',
+  },
+  bmm15: {
+    id: 'bmm15',
+    cite: 'Bacry, Mastromatteo & Muzy (2015)',
+    title: 'Hawkes processes in finance',
+    venue: 'Market Microstructure and Liquidity 1(1)',
+    finding: 'Trades and order-book events are self-exciting: each one raises the odds of more of the same in the next moments, which is why order flow comes in bursts.',
+  },
+  kyle85: {
+    id: 'kyle85',
+    cite: 'Kyle (1985)',
+    title: 'Continuous auctions and insider trading',
+    venue: 'Econometrica 53(6)',
+    finding: 'Prices move with net order flow at a rate set by how much informed trading the market expects (lambda); flow that does not move price is being absorbed by liquidity.',
+  },
+  as08: {
+    id: 'as08',
+    cite: 'Avellaneda & Stoikov (2008)',
+    title: 'High-frequency trading in a limit order book',
+    venue: 'Quantitative Finance 8(3)',
+    finding: 'A market maker should quote around a reservation price that leans against its inventory, with a spread set by volatility, risk aversion and how fast orders arrive.',
+  },
+  elo12: {
+    id: 'elo12',
+    cite: 'Easley, López de Prado & O\'Hara (2012)',
+    title: 'Flow toxicity and liquidity in a high-frequency world',
+    venue: 'Review of Financial Studies 25(5)',
+    finding: 'VPIN, the order imbalance over equal-volume buckets, measures how toxic the flow is to market makers; it rose sharply before the 2010 flash crash.',
+  },
 };
 
 export const paper = (id: string): Paper => PAPERS[id];

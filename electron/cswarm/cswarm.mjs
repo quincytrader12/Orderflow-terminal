@@ -96,7 +96,9 @@ export class CryptoSwarm {
    * @param o.db { get(key), set(key, value) }
    * @param o.emit (channel, payload) => void — 'state' and 'event' to the app
    */
-  constructor({ ccxt, db, emit = () => {}, now = Date.now, log = () => {}, labDeployed = () => [], labShadow = () => [], onShadow = () => {}, onFlow = null, flowHistory = null, onClosed = () => {}, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  constructor({ ccxt, db, emit = () => {}, now = Date.now, log = () => {}, labDeployed = () => [], labShadow = () => [], onShadow = () => {}, onFlow = null, flowHistory = null, onClosed = () => {}, hftHolds = () => false, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+    /** (coin) => true while the HFT desk holds a live position on the coin: the swarm keeps off it (one account, one position a coin) */
+    this.hftHolds = hftHolds;
     this.ccxt = ccxt;
     /** waiting for a resting entry to fill (tests pass their own) */
     this.sleep = sleep;
@@ -915,6 +917,12 @@ export class CryptoSwarm {
     if (!cs || !this.running || cs.busy || this.openOn(coin)) {
       e?.failed(cs?.busy || this.openOn(coin) ? `the swarm already holds ${coin}` : 'stopped');
       if (p.labId && this.running) this.labNote(p.labId, (b) => b.refused++);
+      return;
+    }
+    // the HFT desk trades this coin live right now: one account holds one position a coin, so the swarm waits
+    if (this.mode === 'live' && this.hftHolds(coin)) {
+      e?.failed(`the HFT desk holds a live ${coin} position`);
+      this.sayOnce(`hft:${coin}`, agent, `${coin}: a signal, not taken — the HFT desk holds a live position on ${coin}`, 'pass', 30 * MIN);
       return;
     }
     // paused by you (from the phone or the screen): no new trades; open ones are still managed

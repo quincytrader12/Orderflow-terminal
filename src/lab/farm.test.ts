@@ -5,7 +5,7 @@
 // forward-tested on fresh data, and put together as a team.
 import { describe, expect, it } from 'vitest';
 import { checkFlow, buildSpec, FLOW_DEFAULT, type Flow } from './flow';
-import { dailyOf, etaOf, etaWords, Farm, farmKey, farmKind, farmNiche, ladderOf, paceIdOf, PACES, provenEdge, scoreOf, slipWhy, STAGES, VAULT, type FarmSave, type Survivor } from './farm';
+import { dailyOf, etaOf, etaWords, Farm, recruitPace, recruitStalled, RECRUIT_MIN_PER_DAY, farmKey, farmKind, farmNiche, ladderOf, paceIdOf, PACES, provenEdge, scoreOf, slipWhy, STAGES, VAULT, type FarmSave, type Survivor } from './farm';
 import { COSTS } from './backtest';
 import { ctxOf, type Market } from './library';
 import { runAll, withBench } from './research';
@@ -590,7 +590,7 @@ describe('significance allows for every bot tried', () => {
       // moves with a1: never both
       scalper('twin', 'scalp1', S1.map((x) => x * 1.01 + 0.00001 * g()), 0.61),
       // not proven yet: a recruit
-      scalper('r1', 'scalp5', series(0.002, 0.01), 0.7, { stage: 'proving', forward: { bars: 20, trades: 12, ret: 0.02, sharpe: 1.2, maxDD: 0.01, days: 10 } }),
+      scalper('r1', 'scalp5', series(0.002, 0.01), 0.7, { stage: 'proving', oos: { sharpe: 3, trades: 105, t: 3, maxDD: 0.05, winRate: 0.7, bars: 288 * 30 } as Survivor['oos'], forward: { bars: 20, trades: 12, ret: 0.02, sharpe: 1.2, maxDD: 0.01, days: 10 } }),
       // not a scalper
       scalper('i1', 'intraday', series(0.004, 0.01), 0.5),
     ];
@@ -998,5 +998,27 @@ describe('v2.8: one look at the vault for a kind, however many bots are tested a
     // (step and takeJob both take the next bot this way)
     expect((F.nextQueued() as { flow: Flow }).flow).toBe(other);
     expect(F.queue).toHaveLength(0);
+  });
+});
+
+describe('scalping recruits that never fire do not hold up the line', () => {
+  const H = 3_600_000;
+  // one minute candles: 525 600 a year, so 1 440 bars are a day
+  const rec = (trades: number, days: number, shadow = 0) => ({ tfH: 1 / 60, oos: { trades, bars: days * 1440 } as Survivor['oos'], shadow: shadow ? ({ trades: shadow } as Survivor['shadow']) : undefined });
+  it('pace is trades a day in its own test', () => {
+    expect(recruitPace(rec(40, 4))).toBeCloseTo(10, 5);
+    expect(recruitPace(rec(3, 6))).toBeCloseTo(0.5, 5);
+    expect(recruitPace(rec(5, 0.5))).toBe(0); // under a day of test: no pace to go by
+    expect(RECRUIT_MIN_PER_DAY).toBeGreaterThan(0);
+  });
+  it('a recruit with no paper trade for three of its usual gaps (six hours to a day) gives up its place', () => {
+    const fast = rec(48, 2); // a trade every two hours: six hours is its chance
+    expect(recruitStalled(fast, 0, 5 * H)).toBe(false);
+    expect(recruitStalled(fast, 0, 6 * H)).toBe(true);
+    const slow = rec(4, 2); // one every 12 h: three gaps are 36 h, but a day is the most it waits
+    expect(recruitStalled(slow, 0, 23 * H)).toBe(false);
+    expect(recruitStalled(slow, 0, 24 * H)).toBe(true);
+    // one paper trade and it keeps its place
+    expect(recruitStalled(rec(48, 2, 1), 0, 48 * H)).toBe(false);
   });
 });

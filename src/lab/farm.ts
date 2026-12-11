@@ -610,6 +610,28 @@ export function etaOf(x: Pick<Survivor, "forward" | "shadow" | "oos" | "tfH">): 
   return { need: best.left, days: best.days, perDay: best.perDay, from: best.from };
 }
 
+/** a scalper trades at least this often in its own test (trades a day, all its coins) to take a recruit's place */
+export const RECRUIT_MIN_PER_DAY = 1;
+/** a recruit that sat idle is benched this long */
+export const RECRUIT_BENCH_MS = 86_400_000;
+
+/** trades a day in its own test (the unseen stretch), across its coins */
+export function recruitPace(x: Pick<Survivor, "oos" | "tfH">): number {
+  const days = x.oos?.bars ? (x.oos.bars / barsPerYear(x.tfH)) * 365 : 0;
+  return days >= 1 ? (x.oos.trades ?? 0) / days : 0;
+}
+
+/**
+ * A recruit holding up the line: watched live for three of its usual gaps between trades (its
+ * test pace) — never less than six hours, never more than a day — and not one paper trade in all that time.
+ */
+export function recruitStalled(x: Pick<Survivor, "oos" | "tfH" | "shadow">, since: number, now: number): boolean {
+  if ((x.shadow?.trades ?? 0) > 0) return false;
+  const pace = recruitPace(x);
+  const gapMs = pace > 0 ? 86_400_000 / pace : Infinity;
+  return now - since >= Math.max(6 * 3_600_000, Math.min(3 * gapMs, 24 * 3_600_000));
+}
+
 /** "about 2 days to 25 trades" */
 export function etaWords(e: RecruitEta | null | undefined): string {
   if (!e) return "no pace to go by yet";
@@ -2934,14 +2956,41 @@ export class Farm {
   }
   private enriched = new Set<string>();
 
-  /** the scalping strategies closest to joining the army, and what each still needs */
+  /**
+   * The scalping strategies closest to joining the army, and what each still needs.
+   *
+   * Eight places, and none of them may be held by a strategy that does not trade: a scalper that
+   * trades less than once a day in its own test is no scalper and never takes a place, and one that
+   * has been paper-traded live for many times its usual gap between trades (at least six hours)
+   * without a single signal gives its place up for a day (recruitIdle) — the next one in line gets
+   * its turn. Among equals the busier trader goes first.
+   */
   armyRecruits(): ArmyRecruit[] {
-    return this.survivors
-      .filter((x) => paceIdOf(x.style) === "scalp" && !provenEdge(x) && x.stage !== "faded")
-      .sort((a, b) => STAGE_RANK[b.stage] - STAGE_RANK[a.stage] || (b.forward?.trades ?? 0) - (a.forward?.trades ?? 0) || b.score - a.score)
-      .slice(0, 8)
-      .map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x), flow: x.flow, tfH: x.tfH, shadow: x.shadow, regimes: x.regimes ? { blocked: x.regimes.blocked } : undefined, eta: etaOf(x) }));
+    const now = this.now();
+    const pool = this.survivors
+      .filter((x) => paceIdOf(x.style) === "scalp" && !provenEdge(x) && x.stage !== "faded" && recruitPace(x) >= RECRUIT_MIN_PER_DAY && !((this.recruitIdle.get(x.id) ?? 0) > now))
+      .sort((a, b) => STAGE_RANK[b.stage] - STAGE_RANK[a.stage] || (b.forward?.trades ?? 0) - (a.forward?.trades ?? 0) || recruitPace(b) - recruitPace(a) || b.score - a.score);
+    const out: Survivor[] = [];
+    for (const x of pool) {
+      if (out.length >= 8) break;
+      const since = this.recruitSince.get(x.id) ?? (this.recruitSince.set(x.id, now), now);
+      if (recruitStalled(x, since, now)) {
+        // it has had its chance: a day on the bench, and its watch starts again when it is back
+        this.recruitIdle.set(x.id, now + RECRUIT_BENCH_MS);
+        this.recruitSince.delete(x.id);
+        continue;
+      }
+      out.push(x);
+    }
+    // a strategy no longer in the slate starts its watch afresh next time
+    const inSlate = new Set(out.map((x) => x.id));
+    for (const id of [...this.recruitSince.keys()]) if (!inSlate.has(id)) this.recruitSince.delete(id);
+    return out.map((x) => ({ id: x.id, name: x.name, style: x.style, coins: x.coins, stage: x.stage, winRate: x.oos.winRate, trades: x.oos.trades, missing: this.missingOf(x), flow: x.flow, tfH: x.tfH, shadow: x.shadow, regimes: x.regimes ? { blocked: x.regimes.blocked } : undefined, eta: etaOf(x) }));
   }
+  /** when each recruit took its place in the slate (its live watch began) */
+  private recruitSince = new Map<string, number>();
+  /** recruits that sat idle, benched until this time */
+  private recruitIdle = new Map<string, number>();
 
   /** the stars: proven on fresh data and over 200 % a year — the best first (at most ten) */
   stars(): Survivor[] {

@@ -711,6 +711,133 @@ export interface WalletRecord {
   connected_at: number;
 }
 
+/** an HFT strategy's numbers (electron/hft/runner.mjs statsOf) */
+export interface HftStats {
+  trades: number;
+  perDay: number;
+  days: number;
+  winRate: number | null;
+  avgNet: number | null;
+  avgGross: number | null;
+  pf: number | null;
+  sharpe: number | null;
+  t: number | null;
+  maxDD: number | null;
+  retDay: number | null;
+  holdS: number | null;
+  makerIn: number | null;
+}
+export interface HftCand {
+  id: string;
+  fam: string;
+  coin: string;
+  p: Record<string, number | string>;
+  name: string;
+  rule: string;
+  papers: string[];
+  stage: string;
+  why: string;
+  is: HftStats;
+  oos: HftStats;
+  double: HftStats | null;
+  beat: number | null;
+  nudge: { kept: number; tried: number } | null;
+  dsr: number | null;
+  fillRate: number | null;
+  missed: number;
+  hours: number;
+  tried: number;
+  at: number;
+  stale?: boolean;
+  newest?: { stage: string; why: string; avgNet: number | null; perDay: number; trades: number; at: number };
+}
+export interface HftTrade {
+  t0: number;
+  t1: number;
+  dir: number;
+  entry: number;
+  exit: number;
+  gross: number;
+  net: number;
+  why: string;
+  makerIn: boolean;
+  makerOut: boolean;
+}
+export interface HftDeployed {
+  id: string;
+  fam: string;
+  coin: string;
+  p: Record<string, number | string>;
+  name: string;
+  rule: string;
+  stage: string;
+  test: HftStats;
+  mode: 'paper' | 'live';
+  on: boolean;
+  at: number;
+  liveCapable: boolean;
+  state: string;
+  live: boolean;
+  tot: { n: number; wins: number; net: number; signals: number; iocMissed: number; restTried: number; restFilled: number } | null;
+  stats: HftStats;
+  proven: boolean;
+  recent: HftTrade[];
+  lastSignal: { t: number; dir: number; px: number; spread: number } | null;
+}
+export interface HftCoinView {
+  feed: string;
+  leadFeed: string;
+  error: string | null;
+  lagMs: number | null;
+  days: number;
+  bytes: number;
+  events: number;
+  last: number;
+  live: { mid: number; spreadBps: number; imb1: number; microBps: number; ofiZ: number; flow: number; burst: number; vpin: number; sigmaBps: number; gapBps: number; pairZ: number; bookAge: number } | null;
+}
+export interface HftGateCfg {
+  orderUsd: number;
+  coinUsd: number;
+  grossUsd: number;
+  perMin: number;
+  bandBps: number;
+  dayLossUsd: number;
+  streak: number;
+  pauseMin: number;
+  staleMs: number;
+  maxSpreadBps: number;
+  maxErrors: number;
+}
+export interface HftCfg {
+  on: boolean;
+  coins: string[];
+  leader: 'binance' | 'bybit' | 'off';
+  breed: boolean;
+  pace: 'gentle' | 'balanced' | 'full';
+  breedDays: number;
+  minPerDay: number;
+  costs: { takerBps: number; makerBps: number; slipBps: number; latMs: number; bandBps: number };
+  gate: HftGateCfg;
+}
+export interface HftView {
+  on: boolean;
+  running: boolean;
+  cfg: HftCfg;
+  armed: boolean;
+  coins: Record<string, HftCoinView>;
+  tapeBytes: number;
+  tapeError: string | null;
+  breeder: { on: boolean; note: string; perCoin: Record<string, { tried: number; hours: number; at: number }>; cands: HftCand[] };
+  deployed: HftDeployed[];
+  gate: { cfg: HftGateCfg; blocked: Record<string, number>; passed: number; dayPnl: number; pausedUntil: number; killed: { why: string; at: number } | null; perMinNow: number };
+  livePos: Record<string, { qty: number; usd: number }>;
+  notes: { t: number; text: string; kind: string }[];
+  stages: { id: string; name: string; plain: string }[];
+  families: Record<string, { name: string; short: string; plain: string; papers: string[] }>;
+  provenTrades: number;
+  at: number;
+}
+
 export interface NovusApi {
   desktop: true;
   app: { info(): Promise<{ version: string; platform: string; userData: string; db: DbInfo; vaultBackend: string; retentionDays: number; safeMode?: boolean }>; openExternal(url: string): Promise<void>; locked(): Promise<boolean>; unlock(code: string): Promise<boolean>; seal(): Promise<boolean>; changeKey(current: string, next: string): Promise<boolean>; leaveSafeMode(): Promise<void>; fullscreen(on?: boolean): Promise<boolean>; isFullscreen(): Promise<boolean>; onFullscreen(fn: (on: boolean) => void): () => void; status(): Promise<{ locked: boolean; sealedAt: number | null; botsRunning: number; botsLive: number }>; restart(): Promise<boolean>; autoStart(on?: boolean): Promise<{ on: boolean; supported: boolean; packaged: boolean }>; onSealed(fn: (reason: string) => void): () => void; stayAwake?(on?: boolean): Promise<boolean>; onAwake?(fn: (on: boolean) => void): () => void };
@@ -798,6 +925,19 @@ export interface NovusApi {
     /** the main window: a popped-out window asks for that history */
     onHeatAsk?(fn: (id: number) => void): () => void;
     heatReply?(id: number, data: unknown): void;
+  };
+  /** the HFT desk: tick feeds, the tape, the breeder, live paper and (armed) live orders */
+  hft?: {
+    state(): Promise<HftView | null>;
+    config(patch: Partial<Omit<HftCfg, 'costs' | 'gate'>> & { costs?: Partial<HftCfg['costs']>; gate?: Partial<HftGateCfg> }): Promise<HftView>;
+    deploy(id: string): Promise<HftView>;
+    undeploy(id: string): Promise<HftView>;
+    toggle(id: string, on: boolean): Promise<HftView>;
+    mode(id: string, mode: 'paper' | 'live'): Promise<HftView>;
+    arm(on: boolean, secretId?: string): Promise<HftView>;
+    kill(): Promise<HftView>;
+    resetKill(): Promise<HftView>;
+    onState(fn: (s: HftView) => void): () => void;
   };
   lab: {
     state(): Promise<LabStatus>;

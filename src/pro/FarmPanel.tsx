@@ -30,6 +30,7 @@ import { Popover, type PanelProps } from "../ui/controls";
 import { useZarRate } from "../ui/zarRate";
 import { accountWords, DEFAULT_ACCOUNT_USD, needWords, MIN_ORDER_USD } from "../lab/accountFit";
 import { Bars, LineChart } from "./charts";
+import { HftDesk } from "./HftDesk";
 
 const pct = (x: number, d = 1) =>
   !Number.isFinite(x)
@@ -64,6 +65,8 @@ export interface FarmConfig {
   explain: boolean;
   /** each pace's top five: best overall (quality) or best return */
   sort?: "quality" | "return";
+  /** candle strategies (the edge finder) or the HFT desk */
+  view?: "candles" | "hft";
 }
 export const FARM_PANEL_DEFAULTS: FarmConfig = { explain: true };
 
@@ -91,6 +94,31 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
   useEffect(() => {
     if (!sel && firstId) setSel(firstId);
   }, [sel, firstId]);
+  const viewSwitch = (
+    <span className="farm-sort hft-switch" data-view>
+      <button className={`chip ${c.view === "hft" ? "" : "active"}`} onClick={() => setConfig({ view: "candles" })} title="Strategies on candles: scalping, intraday, swing, position">
+        Candle strategies
+      </button>
+      <button className={`chip ${c.view === "hft" ? "active" : ""}`} onClick={() => setConfig({ view: "hft" })} title="The HFT desk: tick-by-tick strategies on the order book and the tape">
+        ⚡ HFT desk
+      </button>
+    </span>
+  );
+  if (c.view === "hft")
+    return (
+      <div className="pro-panel farm" data-farm>
+        <div className="farm-head">
+          {viewSwitch}
+          <span className="grow" />
+          <label className="check">
+            <input type="checkbox" checked={c.explain} onChange={(e) => setConfig({ explain: e.target.checked })} /> Explain
+          </label>
+        </div>
+        <div className="pro-scroll">
+          <HftDesk explain={c.explain} />
+        </div>
+      </div>
+    );
   if (!desktop?.lab?.farm)
     return (
       <div className="pro-empty">
@@ -164,6 +192,7 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
                   : "Stopped"}
           </span>
         </div>
+        {viewSwitch}
         <span className="grow" />
         <AccountBox
           farm={farm}

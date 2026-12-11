@@ -24,6 +24,8 @@ const listen = (set, fn) => {
 const verifiedListeners = new Set();
 const cswarmListeners = { state: new Set(), event: new Set() };
 const labListeners = { state: new Set(), event: new Set(), farm: new Set() };
+const hftListeners = new Set();
+ipcRenderer.on('hft:state', (_e, msg) => hftListeners.forEach((fn) => fn(msg)));
 const screenListeners = new Set();
 ipcRenderer.on('screens:changed', (_e, msg) => screenListeners.forEach((fn) => fn(msg)));
 const dockListeners = new Set();
@@ -71,6 +73,18 @@ contextBridge.exposeInMainWorld('novus', {
     heatReply: (id, data) => ipcRenderer.send('screens:heat-reply', id, data),
     onChanged: (fn) => listen(screenListeners, fn),
     onDock: (fn) => listen(dockListeners, fn),
+  },
+  hft: {
+    state: () => call('hft:state'),
+    config: (patch) => call('hft:config', patch),
+    deploy: (id) => call('hft:deploy', id),
+    undeploy: (id) => call('hft:undeploy', id),
+    toggle: (id, on) => call('hft:toggle', id, on),
+    mode: (id, mode) => call('hft:mode', id, mode),
+    arm: (on, secretId) => call('hft:arm', on, secretId),
+    kill: () => call('hft:kill'),
+    resetKill: () => call('hft:resetKill'),
+    onState: (fn) => listen(hftListeners, fn),
   },
   lab: {
     state: () => call('lab:state'),

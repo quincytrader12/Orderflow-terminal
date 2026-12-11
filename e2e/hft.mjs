@@ -1,0 +1,115 @@
+// HFT desk e2e: the real app with a recorded tape seeded in its folder (a leader that moves
+// 600 ms before our market). The desk starts, its breeder finds strategies on the tape and puts
+// them through the gauntlet, the HFT tab in the edge finder shows them with their numbers, and one
+// deploys on paper from the screen. No real order is possible: the desk is never armed here.
+//   npm run build && npm run build:main && xvfb-run -a node e2e/hft.mjs
+import { createRequire } from 'node:module';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { _electron as electron } from 'playwright-core';
+import { seedDesktopLedger, unlock, terminalWindow } from './unlock.mjs';
+import { TapeWriter, BOOK, LEAD, TRADE } from '../electron/hft/tape.mjs';
+
+const require = createRequire(import.meta.url);
+const OUT = process.env.E2E_OUT ?? 'e2e/screenshots/';
+mkdirSync(OUT, { recursive: true });
+const userData = mkdtempSync(join(tmpdir(), 'novus-hft-'));
+await seedDesktopLedger(userData);
+
+let failed = 0;
+const expect = (ok, what) => {
+  console.log(`  ${ok ? '✓' : '✗'} ${what}`);
+  if (!ok) failed++;
+};
+const step = (s) => console.log(`• ${s}`);
+
+// four hours of ETH tape ending a minute ago: Binance leads, Hyperliquid follows 600 ms later
+{
+  const dir = join(userData, 'hft');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'desk.json'), JSON.stringify({ v: 1, cfg: { coins: ['ETH'], pace: 'full' } }));
+  const hours = 4;
+  const T0 = Date.now() - hours * 3_600_000 - 60_000;
+  const w = new TapeWriter({ dir: join(dir, 'tape'), now: () => Date.now() });
+  let seed = 7;
+  const r = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const g = () => Math.sqrt(-2 * Math.log(Math.max(1e-12, r()))) * Math.cos(2 * Math.PI * r());
+  const n = hours * 36_000;
+  const L = [];
+  let x = 2000;
+  for (let i = 0; i < n; i++) {
+    x *= Math.exp((0.4 * g()) / 1e4 + (r() < 100 / 40_000 ? ((r() < 0.5 ? -1 : 1) * 14) / 1e4 : 0));
+    L.push(x);
+  }
+  let last = NaN;
+  for (let i = 0; i < n; i++) {
+    const t = T0 + i * 100;
+    const mid = L[Math.max(0, i - 6)];
+    const h = (mid * 0.25) / 1e4;
+    w.push('ETH', LEAD, t, L[i] - h, L[i] + h, 5, 5, 0, 0);
+    if (i % 2 === 0) w.push('ETH', BOOK, t + 1, mid - h, mid + h, 3 + r() * 4, 3 + r() * 4, 20, 20);
+    if (mid !== last && r() < 0.6) w.push('ETH', TRADE, t + 2, mid, 0.5, mid > last ? 1 : -1, 0, 0);
+    last = mid;
+  }
+  await w.close();
+}
+
+const app = await electron.launch({
+  executablePath: require('electron'),
+  args: ['.', '--no-sandbox'],
+  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000' },
+});
+const errors = [];
+try {
+  const page = await terminalWindow(app);
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 1600, height: 950 }).catch(() => undefined);
+  await unlock(page);
+  await page.waitForSelector('.pro-cmd-input', { timeout: 60_000 });
+  step('the HFT desk inside the edge finder');
+  await page.click('.pro-cmd-input');
+  await page.keyboard.type('FARM');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-farm] [data-view]', { timeout: 15_000 });
+  await page.click('[data-farm] [data-view] button:has-text("HFT desk")');
+  await page.waitForSelector('[data-hft]', { timeout: 30_000 });
+  expect(true, 'the ⚡ HFT desk tab opens');
+  expect((await page.locator('[data-hft-machine]').count()) === 1, 'the machine: every coin read tick by tick');
+  expect(/Never armed|Arm live/i.test(await page.locator('.hft-bar').innerText()), 'the desk starts disarmed (paper only)');
+  // the breeder works through the tape
+  await page.waitForFunction(() => document.querySelectorAll('[data-hft-cands] tbody tr').length > 0, null, { timeout: 90_000 });
+  const rows = await page.locator('[data-hft-cands] tbody tr').count();
+  expect(rows > 0, `the breeder found ${rows} strategies on the tape`);
+  const first = await page.locator('[data-hft-cands] tbody tr').first().innerText();
+  expect(/lead|Lead/.test(first), `the best one trades the leader’s lead (${first.replace(/\s+/g, ' ').slice(0, 120)})`);
+  await page.screenshot({ path: `${OUT}hft-desk.png` });
+  await page.locator('[data-hft-cands] tbody tr').first().click();
+  await page.waitForSelector('[data-hft-detail]', { timeout: 5000 });
+  const detail = await page.locator('[data-hft-detail]').innerText();
+  expect(/Win rate/i.test(detail) && /Sharpe/i.test(detail) && /drawdown/i.test(detail), 'its numbers like any other strategy: win rate, Sharpe, drawdown');
+  expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck/.test(detail), 'with the papers it is built on');
+  await page.screenshot({ path: `${OUT}hft-detail.png` });
+  await page.click('[data-hft-detail] button:has-text("Deploy on paper")');
+  await page.waitForFunction(() => /Deployed · [1-9]/.test(document.querySelector('[data-hft]')?.textContent ?? ''), null, { timeout: 10_000 });
+  expect(true, 'deployed on paper from the screen');
+  await page.screenshot({ path: `${OUT}hft-deployed.png` });
+  const st = await page.evaluate(() => window.novus.hft.state());
+  expect(st.armed === false && st.deployed.length === 1 && st.deployed[0].mode === 'paper', 'paper, not armed: no real order can go out');
+  step('back to the candle strategies');
+  await page.click('[data-farm] [data-view] button:has-text("Candle strategies")');
+  await page.waitForSelector('[data-stage]', { timeout: 10_000 });
+  expect(true, 'the candle edge finder is still there');
+  expect(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(' | ')}` : ''}`);
+} catch (e) {
+  console.log('  ✗', e?.message ?? e);
+  failed++;
+} finally {
+  await app.close().catch(() => undefined);
+  rmSync(userData, { recursive: true, force: true });
+}
+if (failed) {
+  console.log(`HFT e2e: ${failed} failed.`);
+  process.exit(1);
+}
+console.log('HFT e2e passed.');

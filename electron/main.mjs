@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { BotManager } from './amt/bots.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
 import { FlowRecorder } from './cswarm/flowRecorder.mjs';
+import { HftDesk } from './hft/desk.mjs';
 import { LabService } from './lab/lab.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
 import { Db, isLocked, openWithRetry } from './db.mjs';
@@ -83,6 +84,7 @@ const root = join(here, '..');
 const trainWorkerPath = join(here, 'trainWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const labWorkerPath = join(here, 'labWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const farmWorkerPath = join(here, 'farmWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
+const hftWorkerPath = join(here, 'hftWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const dbWorkerPath = join(here, 'dbWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 
 // ---------- the database's heavy work, on a thread of its own ----------
@@ -261,7 +263,7 @@ function exitApp(code = 0) {
         /* the watchdog thread is still there */
       }
     }
-    for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => lab?.shutdownFarm(), () => void dbw?.terminate(), () => db?.close()]) {
+    for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => void hft?.stop(), () => lab?.shutdownFarm(), () => void dbw?.terminate(), () => db?.close()]) {
       try {
         stop();
       } catch {
@@ -325,6 +327,8 @@ let cswarm;
 let lab;
 /** the 10-second order flow for the edge finder's coins the swarm is not streaming (cswarm/flowRecorder.mjs) */
 let flowRec = null;
+/** the HFT desk (electron/hft): tick feeds, the tape, the breeder, live paper and — when you arm it — live orders */
+let hft = null;
 let screens = null;
 let services = null;
 /** every finished trade, kept for good (care/journal.mjs) */
@@ -772,7 +776,7 @@ const ledgerRecord = () => {
 };
 
 // channels that need the exchange services, which load after the window is up
-const NEEDS_SERVICES = /^(ccxt|trade|amt|cswarm|lab):|^vault:test$/;
+const NEEDS_SERVICES = /^(ccxt|trade|amt|cswarm|lab|hft):|^vault:test$/;
 
 function registerIpc() {
   // the swarm keeps trading behind the lock screen: its own trades, balances and Telegram updates only
@@ -1004,6 +1008,20 @@ function registerIpc() {
   handle('lab:undeploy', (_e, id) => lab.undeploy(String(id)));
   handle('lab:toggle', (_e, id, on) => lab.toggle(String(id), Boolean(on)));
   handle('lab:authority', (_e, id, a) => lab.setAuthority(String(id), a === 'tested' ? 'tested' : 'council'));
+  // the HFT desk
+  const desk = () => {
+    if (!hft) throw new Error('the HFT desk starts about a minute and a half after the app');
+    return hft;
+  };
+  handle('hft:state', () => (hft ? hft.state() : null));
+  handle('hft:config', (_e, patch) => desk().setConfig(patch ?? {}));
+  handle('hft:deploy', (_e, id) => desk().deploy(String(id)));
+  handle('hft:undeploy', (_e, id) => desk().undeploy(String(id)));
+  handle('hft:toggle', (_e, id, on) => desk().toggle(String(id), Boolean(on)));
+  handle('hft:mode', (_e, id, mode) => desk().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
+  handle('hft:arm', (_e, on, secretId) => desk().arm(Boolean(on), secretId ? String(secretId) : ''));
+  handle('hft:kill', () => desk().kill());
+  handle('hft:resetKill', () => desk().resetKill());
   handle('cswarm:state', () => cswarm.state());
   handle('cswarm:start', async () => {
     const r = await cswarm.start();
@@ -2042,6 +2060,8 @@ app.whenReady().then(async () => {
         },
         log: (level, msg) => (level === 'warn' ? log('warn', msg) : undefined),
         onClosed: (p) => journal.record(fromSwarm(p, { labName: p.labId ? lab.deployedList.find((d) => d.id === p.labId)?.spec.name : null, venue: venueOf(cswarm.secretId) })),
+        // one account holds one position a coin: while the HFT desk holds a live one, the swarm keeps off that coin
+        hftHolds: (coin) => Math.abs(hft?.livePos?.[coin]?.qty ?? 0) > 0,
       });
       // the trades from before the journal existed join it, once
       if (!db.get('journal:imported')) {
@@ -2080,6 +2100,32 @@ app.whenReady().then(async () => {
           setInterval(() => flowRec.sync(), 60_000);
         }, 120_000);
       }
+      // the HFT desk: its own tick feeds and tape, the breeder thread, the deployed strategies on paper —
+      // started once the app has settled; real orders only when you arm it
+      if (process.env.NOVUS_NO_HFT !== '1')
+        setTimeout(() => {
+          try {
+            hft = new HftDesk({
+              ccxt: ccxtSvc,
+              dir: join(app.getPath('userData'), 'hft'),
+              emit: (ch, payload) => {
+                for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(`hft:${ch}`, payload);
+              },
+              log,
+              makeWorker: () => new Worker(hftWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 384 } }),
+              swarmHolds: (coin) => cswarm?.mode === 'live' && !!cswarm.openOn(coin),
+              secretOf: () => cswarm?.secretId ?? '',
+              // live HFT trades go to the trade journal (paper ones would be thousands a day: they stay on the desk)
+              onTrade: (tr) => {
+                if (!tr.live) return;
+                journal.record(fromSwarm({ id: `hft-${tr.id}-${tr.t1}`, labId: `hft:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, setup: 'HFT desk', why: tr.name }, { labName: `HFT · ${tr.name}`, venue: venueOf(cswarm?.secretId) }));
+              },
+            });
+            hft.start();
+          } catch (e) {
+            log('warn', 'HFT desk failed to start', e);
+          }
+        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 100_000);
       // the army's recruits are paper-traded live while the swarm is stopped too (never an order):
       // once a minute, on the swarm's coins — the running swarm does it itself
       if (process.env.NOVUS_NO_IDLEPAPER !== '1')

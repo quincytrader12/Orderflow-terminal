@@ -1,0 +1,542 @@
+// The HFT desk, inside the edge finder: the market read tick by tick, the tape it records, the
+// strategies the breeder finds (with every number, like any other strategy), the ones deployed on
+// paper or live, the risk gate and the kill switch. Real orders only when a strategy is set to live
+// AND the desk is armed — both your call.
+import { useEffect, useState } from "react";
+import { desktop, type HftCand, type HftDeployed, type HftStats, type HftView } from "../desktop/bridge";
+import { Popover } from "../ui/controls";
+
+const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
+const pc = (x: number | null | undefined, d = 0) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : `${(x * 100).toFixed(d)}%`);
+const gb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.round(b / 1e6)} MB`);
+const clock = (t: number) => {
+  const d = new Date(t);
+  return `${d.toLocaleTimeString("en-GB", { hour12: false })}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+};
+const ago = (t: number, now: number) => {
+  if (!t) return "never";
+  const s = Math.round((now - t) / 1000);
+  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
+};
+const tone = (x: number | null | undefined) => (x === null || x === undefined || !Number.isFinite(x) ? "" : x > 0 ? "up" : x < 0 ? "down" : "");
+
+export function useHft(): HftView | null {
+  const [s, setS] = useState<HftView | null>(null);
+  useEffect(() => {
+    const api = desktop?.hft;
+    if (!api) return;
+    let live = true;
+    const pull = () => void api.state().then((v) => live && v && setS(v)).catch(() => undefined);
+    pull();
+    const off = api.onState((v) => live && setS(v));
+    const t = setInterval(pull, 10_000);
+    return () => {
+      live = false;
+      off();
+      clearInterval(t);
+    };
+  }, []);
+  return s;
+}
+
+export function HftDesk({ explain }: { explain: boolean }) {
+  const s = useHft();
+  const [sel, setSel] = useState<string | null>(null);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const api = desktop?.hft;
+  if (!api) return <div className="pro-empty">The HFT desk runs in the desktop app.</div>;
+  if (!s) return <div className="pro-empty">The HFT desk starts about a minute and a half after the app — its feeds, its tape and its breeder.</div>;
+  const act = (p: Promise<unknown>, done?: string) => {
+    setBusy(true);
+    setMsg("");
+    p.then(() => done && setMsg(done))
+      .catch((e) => setMsg(String(e?.message ?? e)))
+      .finally(() => setBusy(false));
+  };
+  const cands = s.breeder.cands;
+  const pick = cands.find((c) => c.id === sel) ?? null;
+  const deployedIds = new Set(s.deployed.map((d) => d.id));
+  const anyLive = s.deployed.some((d) => d.mode === "live");
+  const stageName = (id: string) => s.stages.find((x) => x.id === id)?.name ?? id;
+  const stageIdx = (id: string) => s.stages.findIndex((x) => x.id === id);
+  return (
+    <div className="hft" data-hft>
+      <div className="hft-bar">
+        <span className={`farm-dot ${s.running ? "on" : ""}`} />
+        <div className="farm-title">
+          <b>⚡ HFT desk</b>
+          <span className="muted">
+            {s.running ? `Watching ${Object.keys(s.coins).join(", ")} tick by tick · tape ${gb(s.tapeBytes)}${s.breeder.on ? ` · breeder: ${s.breeder.note || "starting"}` : " · breeder off"}` : "Off"}
+          </span>
+        </div>
+        <span className="grow" />
+        <HftSettings s={s} busy={busy} onApply={(patch) => act(api.config(patch), "Settings saved.")} />
+        {s.armed ? (
+          <button className="btn hft-armed" disabled={busy} onClick={() => act(api.arm(false), "Disarmed: every strategy trades on paper.")} title="Real orders are being sent for strategies set to live. Click to disarm.">
+            ● ARMED
+          </button>
+        ) : (
+          <button
+            className="btn"
+            disabled={busy || !!s.gate.killed}
+            title={anyLive ? "Send real orders for the strategies you set to live" : "Set at least one deployed strategy to live first"}
+            onClick={() => {
+              if (!anyLive) return setMsg("Set a deployed strategy to live first — arming only affects strategies set to live.");
+              const names = s.deployed.filter((d) => d.mode === "live").map((d) => d.name).join(", ");
+              if (window.confirm(`Arm the HFT desk?\n\nReal orders will be sent on Hyperliquid for: ${names}.\n\nEvery order passes the risk gate: at most $${s.gate.cfg.orderUsd} an order, $${s.gate.cfg.coinUsd} a coin, $${s.gate.cfg.grossUsd} in all, ${s.gate.cfg.perMin} orders a minute, and it stops for the day at a $${s.gate.cfg.dayLossUsd} loss.`))
+                act(api.arm(true), "Armed. Real orders go out for the strategies set to live.");
+            }}
+          >
+            Arm live
+          </button>
+        )}
+        <button className="btn danger hft-kill" disabled={busy} onClick={() => act(api.kill(), "Kill switch: every HFT position closed, disarmed.")} title="Stop everything: no new orders, every HFT position closed, disarmed">
+          ■ KILL SWITCH
+        </button>
+      </div>
+      {s.gate.killed && (
+        <div className="lab-error">
+          Kill switch on since {clock(s.gate.killed.at)} — {s.gate.killed.why}.{" "}
+          <button className="btn" onClick={() => act(api.resetKill(), "Kill switch reset. The desk stays disarmed until you arm it.")}>
+            Reset
+          </button>
+        </div>
+      )}
+      {s.tapeError && <div className="lab-error">The tape could not be written: {s.tapeError}</div>}
+      {msg && (
+        <div className="lab-note" onClick={() => setMsg("")}>
+          {msg}
+        </div>
+      )}
+      {explain && (
+        <p className="muted hft-explain">
+          The big firms win the speed race with microwave towers and chips; this desk copies the rest of the machine. Every trade and every change at the best prices is recorded to disk (the tape); a breeder tests strategies built on the research of market microstructure on it — with the time an order takes to reach the exchange, the queue ahead of a resting order and every fee — and only those that trade all day, hold up on tape they never saw and survive worse fills are listed. Deployed ones trade on paper on the live feed with the same code; real orders only for strategies you set to live, while the desk is armed, through the risk gate.
+        </p>
+      )}
+      <Machine s={s} explain={explain} />
+      <h4 className="hft-h">The gauntlet</h4>
+      <Funnel s={s} />
+      <h4 className="hft-h">Strategies found · {cands.length}</h4>
+      {!cands.length ? (
+        <div className="muted hft-empty">
+          {Object.values(s.breeder.perCoin).some((x) => x.hours >= 2)
+            ? "None has passed training yet — the breeder keeps going, and most never will: at real costs, most high-frequency ideas lose."
+            : "The breeder starts once two hours of tape are recorded on a coin. Leave the app running: the longer the tape, the more honest the tests."}
+        </div>
+      ) : (
+        <CandTable cands={cands} sel={sel} onSel={setSel} deployedIds={deployedIds} stageName={stageName} stageIdx={stageIdx} total={s.stages.length} />
+      )}
+      {pick && <CandDetail c={pick} s={s} busy={busy} deployed={deployedIds.has(pick.id)} onDeploy={() => act(api.deploy(pick.id), `Deployed on paper: ${pick.name}. It trades the live feed tick by tick — compare its paper numbers with its test below.`)} stageName={stageName} />}
+      <h4 className="hft-h">Deployed · {s.deployed.length}</h4>
+      {!s.deployed.length ? (
+        <div className="muted hft-empty">Nothing deployed. Pick a strategy above and deploy it: it starts on paper.</div>
+      ) : (
+        <div className="hft-deployed">
+          {s.deployed.map((d) => (
+            <DeployedCard key={d.id} d={d} s={s} busy={busy} act={act} />
+          ))}
+        </div>
+      )}
+      <h4 className="hft-h">Risk gate</h4>
+      <Gate s={s} explain={explain} />
+      <h4 className="hft-h">Desk log</h4>
+      <div className="hft-notes">
+        {s.notes.map((n, i) => (
+          <div key={i} className={`hft-note ${n.kind}`}>
+            <span className="mono muted">{clock(n.t)}</span> {n.text}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** the market as the strategies read it, per coin, live */
+function Machine({ s, explain }: { s: HftView; explain: boolean }) {
+  return (
+    <table className="pro-table compact hft-machine" data-hft-machine>
+      <thead>
+        <tr>
+          <th>Coin</th>
+          <th title="Hyperliquid's feed and the leader's (Binance)">Feeds</th>
+          <th>Mid</th>
+          <th title="bps">Spread</th>
+          <th title="(bid size − ask size) / both, at the best prices — Gould & Bonart (2016)">Queue</th>
+          <th title="the microprice against the mid, bps — Stoikov (2018)">Micro</th>
+          <th title="order-flow imbalance over 3 s, z — Cont, Kukanov & Stoikov (2014)">OFI z</th>
+          <th title="aggressive buying − selling over 3 s, share of all traded">Flow</th>
+          <th title="trades a second against the last minute's pace">Burst</th>
+          <th title="order-flow toxicity — Easley, López de Prado & O'Hara (2012)">VPIN</th>
+          <th title="the leader against us, beyond the usual basis, bps">Lead gap</th>
+          <th title="the coin's drift from bitcoin, z">Pair z</th>
+          <th title="tape recorded on disk">Tape</th>
+        </tr>
+      </thead>
+      <tbody>
+        {Object.entries(s.coins).map(([coin, c]) => (
+          <tr key={coin}>
+            <td>
+              <b>{coin}</b>
+            </td>
+            <td className="mono">
+              <span className={c.feed === "open" ? "up" : "down"} title={c.error ?? ""}>
+                HL
+              </span>{" "}
+              <span className={c.leadFeed === "open" ? "up" : c.leadFeed === "off" ? "muted" : "down"}>lead</span>
+              {c.lagMs !== null && Number.isFinite(c.lagMs) && <span className="muted"> {Math.round(c.lagMs)} ms</span>}
+            </td>
+            <td className="mono">{c.live ? c.live.mid.toPrecision(6) : "—"}</td>
+            <td className="mono">{f(c.live?.spreadBps, 2)}</td>
+            <td className={`mono ${tone(c.live?.imb1)}`}>{f(c.live?.imb1, 2)}</td>
+            <td className={`mono ${tone(c.live?.microBps)}`}>{f(c.live?.microBps, 2)}</td>
+            <td className={`mono ${tone(c.live?.ofiZ)}`}>{f(c.live?.ofiZ, 1)}</td>
+            <td className={`mono ${tone(c.live?.flow)}`}>{f(c.live?.flow, 2)}</td>
+            <td className="mono">{c.live?.burst != null && Number.isFinite(c.live.burst) ? `${f(c.live.burst, 1)}×` : "—"}</td>
+            <td className="mono">{f(c.live?.vpin, 2)}</td>
+            <td className={`mono ${tone(c.live?.gapBps)}`}>{f(c.live?.gapBps, 1)}</td>
+            <td className={`mono ${tone(c.live?.pairZ)}`}>{coin === "BTC" ? "—" : f(c.live?.pairZ, 1)}</td>
+            <td className="mono muted">
+              {gb(c.bytes)} · {c.days} d
+            </td>
+          </tr>
+        ))}
+      </tbody>
+      {explain && (
+        <caption className="muted">
+          What the strategies read on every tick (updated every 2 s here). Green leans up, red down. The feed lag is how late Hyperliquid's book reaches this computer.
+        </caption>
+      )}
+    </table>
+  );
+}
+
+function Funnel({ s }: { s: HftView }) {
+  const tried = Object.values(s.breeder.perCoin).reduce((a, x) => a + x.tried, 0);
+  const counts = s.stages.map((_st, i) => (i === 0 ? tried : s.breeder.cands.filter((c) => s.stages.findIndex((x) => x.id === c.stage) >= i).length));
+  const hours = Object.entries(s.breeder.perCoin)
+    .map(([k, v]) => `${k} ${v.hours.toFixed(1)} h`)
+    .join(" · ");
+  return (
+    <div className="farm-funnel hft-funnel">
+      {s.stages.map((st, i) => (
+        <div key={st.id} className="hft-step" title={st.plain}>
+          <span className="hft-step-n mono">{counts[i].toLocaleString("en-US")}</span> <span>{st.name}</span>
+        </div>
+      ))}
+      <div className="muted">Tape bred on: {hours || "not yet"} (kept: the best 40 a coin)</div>
+    </div>
+  );
+}
+
+function CandTable({ cands, sel, onSel, deployedIds, stageName, stageIdx, total }: { cands: HftCand[]; sel: string | null; onSel: (id: string) => void; deployedIds: Set<string>; stageName: (id: string) => string; stageIdx: (id: string) => number; total: number }) {
+  return (
+    <table className="pro-table farm-table hft-cands" data-hft-cands>
+      <thead>
+        <tr>
+          <th>Strategy</th>
+          <th>Stage</th>
+          <th title="trades a day on the unseen tape">/day</th>
+          <th>Win</th>
+          <th title="average trade after every fee, bps">Net bps</th>
+          <th>PF</th>
+          <th title="a year's Sharpe from hourly results">Sharpe</th>
+          <th title="per-trade t-statistic">t</th>
+          <th title="deepest drawdown at 1× (one position the size of the account)">Max DD</th>
+          <th title="return a day at 1×">/day %</th>
+          <th title="average hold, seconds">Hold</th>
+        </tr>
+      </thead>
+      <tbody>
+        {cands.map((c) => (
+          <tr key={c.id} className={`${sel === c.id ? "sel" : ""} ${c.stale ? "muted" : ""}`} onClick={() => onSel(c.id)}>
+            <td className="farm-name" title={c.rule}>
+              {deployedIds.has(c.id) ? "● " : ""}
+              {c.name}
+            </td>
+            <td title={c.why || ""}>
+              <span className={stageIdx(c.stage) >= total - 3 ? "up b" : stageIdx(c.stage) >= 3 ? "up" : "muted"}>{stageName(c.stage)}</span>
+              {c.stale ? <span className="down"> · faded on the newest tape</span> : null}
+            </td>
+            <td className="mono">{f(c.oos.perDay, 0)}</td>
+            <td className="mono">{pc(c.oos.winRate)}</td>
+            <td className={`mono ${tone(c.oos.avgNet)}`}>{f(c.oos.avgNet, 2)}</td>
+            <td className="mono">{f(c.oos.pf, 2)}</td>
+            <td className="mono">{f(c.oos.sharpe, 1)}</td>
+            <td className="mono">{f(c.oos.t, 1)}</td>
+            <td className="mono">{pc(c.oos.maxDD, 2)}</td>
+            <td className={`mono ${tone(c.oos.retDay)}`}>{pc(c.oos.retDay, 2)}</td>
+            <td className="mono">{f(c.oos.holdS, 1)}s</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function StatRows({ a, b, la, lb }: { a: HftStats; b: HftStats | null; la: string; lb: string }) {
+  const rows: [string, (x: HftStats) => string][] = [
+    ["Trades", (x) => String(x.trades)],
+    ["Trades a day", (x) => f(x.perDay, 1)],
+    ["Win rate", (x) => pc(x.winRate)],
+    ["Average trade, net of fees (bps)", (x) => f(x.avgNet, 2)],
+    ["Average trade before fees (bps)", (x) => f(x.avgGross, 2)],
+    ["Profit factor", (x) => f(x.pf, 2)],
+    ["Sharpe (a year)", (x) => f(x.sharpe, 2)],
+    ["t (per trade)", (x) => f(x.t, 2)],
+    ["Deepest drawdown at 1×", (x) => pc(x.maxDD, 2)],
+    ["Return a day at 1×", (x) => pc(x.retDay, 3)],
+    ["Average hold", (x) => `${f(x.holdS, 1)} s`],
+    ["Entries filled as maker", (x) => pc(x.makerIn)],
+  ];
+  return (
+    <table className="pro-table compact">
+      <thead>
+        <tr>
+          <th />
+          <th>{la}</th>
+          {b && <th>{lb}</th>}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(([k, g]) => (
+          <tr key={k}>
+            <td>{k}</td>
+            <td className="mono">{g(a)}</td>
+            {b && <td className="mono">{g(b)}</td>}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function CandDetail({ c, s, busy, deployed, onDeploy, stageName }: { c: HftCand; s: HftView; busy: boolean; deployed: boolean; onDeploy: () => void; stageName: (id: string) => string }) {
+  const fam = s.families[c.fam];
+  return (
+    <div className="hft-detail" data-hft-detail>
+      <div className="hft-detail-head">
+        <b>{c.name}</b>
+        <span className="muted"> · {fam?.name}</span>
+        <span className="grow" />
+        <button className="btn bb2-primary" disabled={busy || deployed} onClick={onDeploy}>
+          {deployed ? "Deployed" : "Deploy on paper"}
+        </button>
+      </div>
+      <p>{c.rule}</p>
+      <p className="muted">
+        {fam?.plain} <i>{fam?.papers.join("; ")}</i>
+      </p>
+      <p>
+        Reached <b>{stageName(c.stage)}</b>
+        {c.why ? ` — stopped there: ${c.why}` : ""}. Bred on {c.hours.toFixed(1)} h of {c.coin} tape, one of {c.tried.toLocaleString("en-US")} tried on it
+        {c.beat !== null ? ` · beat ${c.beat} of 100 random bots` : ""}
+        {c.nudge ? ` · ${c.nudge.kept} of ${c.nudge.tried} nudged copies in profit` : ""}
+        {c.dsr !== null ? ` · chance the edge is real ${pc(c.dsr)}` : ""}
+        {c.fillRate !== null ? ` · resting entries filled ${pc(c.fillRate)}` : ""}
+        {c.missed ? ` · ${c.missed} entries missed (price ran past the band)` : ""}.
+      </p>
+      {c.newest && (
+        <p className={c.stale ? "down" : "muted"}>
+          On the newest tape ({ago(c.newest.at, s.at)}): {stageName(c.newest.stage)}, {f(c.newest.avgNet, 2)} bps a trade, {f(c.newest.perDay, 0)} a day{c.newest.why ? ` — ${c.newest.why}` : ""}.
+        </p>
+      )}
+      <StatRows a={c.is} b={c.oos} la="Training (first 70 %)" lb="Unseen tape (last 30 %)" />
+      {c.double && <p className="muted">With worse fills (three times the slippage, half again the latency): {f(c.double.avgNet, 2)} bps a trade over {c.double.trades} trades.</p>}
+    </div>
+  );
+}
+
+function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: boolean; act: (p: Promise<unknown>, done?: string) => void }) {
+  const api = desktop!.hft!;
+  const st = d.stats;
+  return (
+    <div className={`hft-dep ${d.live ? "live" : ""}`} data-hft-dep>
+      <div className="hft-detail-head">
+        <b>{d.name}</b>
+        <span className={`hft-badge ${d.live ? "live" : d.mode === "live" ? "wait" : ""}`}>{d.live ? "LIVE ORDERS" : d.mode === "live" ? (s.armed ? "live (next trade)" : "live — desk not armed") : "paper"}</span>
+        {d.proven && <span className="hft-badge proven">proven on the live feed</span>}
+        <span className="muted"> · {d.on ? d.state : "paused"}</span>
+        <span className="grow" />
+        <label className="check" title="Run it (paper or live)">
+          <input type="checkbox" checked={d.on} disabled={busy} onChange={(e) => act(api.toggle(d.id, e.target.checked))} /> On
+        </label>
+        <select className="ctl" value={d.mode} disabled={busy} onChange={(e) => act(api.mode(d.id, e.target.value as "paper" | "live"), e.target.value === "live" ? "Set to live: it sends real orders only while the desk is armed." : "Back on paper.")}>
+          <option value="paper">Paper</option>
+          <option value="live" disabled={!d.liveCapable}>
+            Live{d.liveCapable ? "" : " (resting orders: paper only)"}
+          </option>
+        </select>
+        <button className="btn" disabled={busy} onClick={() => act(api.undeploy(d.id))}>
+          Remove
+        </button>
+      </div>
+      <div className="muted">{d.rule}</div>
+      <table className="pro-table compact">
+        <thead>
+          <tr>
+            <th />
+            <th>Trades</th>
+            <th>/day</th>
+            <th>Win</th>
+            <th>Net bps</th>
+            <th>t</th>
+            <th>Return/day at 1×</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Its test (unseen tape)</td>
+            <td className="mono">{d.test.trades}</td>
+            <td className="mono">{f(d.test.perDay, 0)}</td>
+            <td className="mono">{pc(d.test.winRate)}</td>
+            <td className="mono">{f(d.test.avgNet, 2)}</td>
+            <td className="mono">{f(d.test.t, 1)}</td>
+            <td className="mono">{pc(d.test.retDay, 2)}</td>
+          </tr>
+          <tr>
+            <td>On the live feed</td>
+            <td className="mono">{st.trades}</td>
+            <td className="mono">{f(st.perDay, 0)}</td>
+            <td className="mono">{pc(st.winRate)}</td>
+            <td className={`mono ${tone(st.avgNet)}`}>{f(st.avgNet, 2)}</td>
+            <td className="mono">{f(st.t, 1)}</td>
+            <td className={`mono ${tone(st.retDay)}`}>{pc(st.retDay, 2)}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div className="muted">
+        {d.tot ? `${d.tot.signals.toLocaleString("en-US")} signals · ${d.tot.iocMissed} missed (price ran away)` : ""}
+        {d.lastSignal ? ` · last signal ${clock(d.lastSignal.t)} (${d.lastSignal.dir > 0 ? "buy" : "sell"} at ${d.lastSignal.px.toPrecision(6)}, spread ${f(d.lastSignal.spread, 2)} bps)` : " · no signal yet"}
+        {!d.proven ? ` · proven on the live feed at ${s.provenTrades} trades in profit` : ""}
+      </div>
+      {d.recent.length > 0 && (
+        <div className="hft-trades mono">
+          {d.recent.map((t, i) => (
+            <div key={i}>
+              {clock(t.t0)} → {clock(t.t1)} {t.dir > 0 ? "LONG " : "SHORT"} {t.entry.toPrecision(6)} → {t.exit.toPrecision(6)} <span className={tone(t.net)}>{f(t.net, 2)} bps</span> <span className="muted">{t.why}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Gate({ s, explain }: { s: HftView; explain: boolean }) {
+  const g = s.gate;
+  const names: Record<string, string> = { size: "Size", band: "Price band", position: "Position", rate: "Message rate", loss: "Loss limit", data: "Stale data / spread", killed: "Kill switch" };
+  return (
+    <div className="hft-gate" data-hft-gate>
+      <div className="hft-gate-row">
+        {Object.entries(names).map(([k, n]) => (
+          <span key={k} className="hft-gate-cell">
+            <span className="muted">{n}</span> <b className={g.blocked[k] ? "down" : ""}>{g.blocked[k] ?? 0}</b>
+          </span>
+        ))}
+        <span className="hft-gate-cell">
+          <span className="muted">Passed</span> <b className="up">{g.passed}</b>
+        </span>
+        <span className="hft-gate-cell">
+          <span className="muted">Today (live)</span> <b className={tone(g.dayPnl)}>${g.dayPnl.toFixed(2)}</b>
+        </span>
+      </div>
+      <div className="muted">
+        Limits: ${g.cfg.orderUsd} an order · ${g.cfg.coinUsd} a coin · ${g.cfg.grossUsd} in all · {g.cfg.perMin} orders a minute ({g.perMinNow} now) · {g.cfg.bandBps} bps band · stop for the day at −${g.cfg.dayLossUsd} · pause after {g.cfg.streak} losses in a row · no order on a book older than {g.cfg.staleMs / 1000} s
+        {g.pausedUntil > s.at ? ` · paused until ${new Date(g.pausedUntil).toLocaleTimeString()}` : ""}
+      </div>
+      {explain && <p className="muted">Every live order passes every gate before it leaves this computer (blocked counts above). Closing a position is never blocked. The kill switch fires by itself at the day&apos;s loss limit or after {g.cfg.maxErrors} failed orders in a row.</p>}
+    </div>
+  );
+}
+
+type HftPatch = Parameters<NonNullable<NonNullable<typeof desktop>["hft"]>["config"]>[0];
+
+function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply: (patch: HftPatch) => void }) {
+  const c = s.cfg;
+  const [coins, setCoins] = useState(c.coins.join(" "));
+  const [leader, setLeader] = useState(c.leader);
+  const [pace, setPace] = useState(c.pace);
+  const [lat, setLat] = useState(String(c.costs.latMs));
+  const [taker, setTaker] = useState(String(c.costs.takerBps));
+  const [maker, setMaker] = useState(String(c.costs.makerBps));
+  const [gate, setGate] = useState({ ...c.gate });
+  const [breed, setBreed] = useState(c.breed);
+  const [minPerDay, setMinPerDay] = useState(String(c.minPerDay));
+  const num = (v: string) => Number(v);
+  const G = (k: keyof typeof gate, label: string) => (
+    <label>
+      <span>{label}</span>
+      <input className="ctl mono" value={String(gate[k])} onChange={(e) => setGate({ ...gate, [k]: Number(e.target.value) })} style={{ width: 80 }} />
+    </label>
+  );
+  return (
+    <Popover label="⚙ HFT settings" title="Coins, the leader market, costs and the risk gate" align="right">
+      <div className="farm-settings hft-settings">
+        <label>
+          <span>Coins (Hyperliquid perpetuals; bitcoin is always watched)</span>
+          <input className="ctl mono" value={coins} onChange={(e) => setCoins(e.target.value)} />
+        </label>
+        <label>
+          <span>Leader market (moves first)</span>
+          <select className="ctl" value={leader} onChange={(e) => setLeader(e.target.value as typeof leader)}>
+            <option value="binance">Binance perpetuals</option>
+            <option value="bybit">Bybit perpetuals</option>
+            <option value="off">None</option>
+          </select>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={breed} onChange={(e) => setBreed(e.target.checked)} /> Breed strategies on the tape
+        </label>
+        <label>
+          <span>Breeder pace</span>
+          <select className="ctl" value={pace} onChange={(e) => setPace(e.target.value as typeof pace)}>
+            <option value="gentle">Gentle (about 40 % of a core)</option>
+            <option value="balanced">Balanced</option>
+            <option value="full">Full (a whole core)</option>
+          </select>
+        </label>
+        <label>
+          <span>Fewest trades a day to count as HFT</span>
+          <input className="ctl mono" value={minPerDay} onChange={(e) => setMinPerDay(e.target.value)} style={{ width: 80 }} />
+        </label>
+        <label>
+          <span>Latency to the exchange, ms (tested with this)</span>
+          <input className="ctl mono" value={lat} onChange={(e) => setLat(e.target.value)} style={{ width: 80 }} />
+        </label>
+        <label>
+          <span>Fees, bps: taker / maker</span>
+          <span>
+            <input className="ctl mono" value={taker} onChange={(e) => setTaker(e.target.value)} style={{ width: 60 }} /> / <input className="ctl mono" value={maker} onChange={(e) => setMaker(e.target.value)} style={{ width: 60 }} />
+          </span>
+        </label>
+        <b>Risk gate (live orders)</b>
+        {G("orderUsd", "Most in one order, $")}
+        {G("coinUsd", "Most held on one coin, $")}
+        {G("grossUsd", "Most held in all, $")}
+        {G("perMin", "Orders a minute")}
+        {G("bandBps", "Price band, bps")}
+        {G("dayLossUsd", "Stop for the day at a loss of, $")}
+        {G("streak", "Pause after this many losses in a row")}
+        {G("maxSpreadBps", "Widest spread to trade, bps")}
+        <button
+          className="btn"
+          disabled={busy}
+          onClick={() =>
+            onApply({
+              coins: coins.split(/[\s,]+/).filter(Boolean),
+              leader,
+              pace,
+              breed,
+              minPerDay: num(minPerDay),
+              costs: { latMs: num(lat), takerBps: num(taker), makerBps: num(maker) },
+              gate,
+            })
+          }
+        >
+          Save
+        </button>
+      </div>
+    </Popover>
+  );
+}

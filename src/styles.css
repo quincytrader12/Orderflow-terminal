@@ -6939,3 +6939,38 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
     display: none;
   }
 }
+
+/* ---------- the HFT desk (inside the edge finder) ---------- */
+.hft { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px 14px; }
+.hft-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hft-bar .grow, .hft-detail-head .grow { flex: 1; }
+.hft-h { margin: 10px 0 2px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted, #8a93a6); }
+.hft-explain { margin: 2px 0; max-width: 980px; }
+.hft-empty { padding: 6px 0; }
+.hft-kill { font-weight: 700; letter-spacing: 0.04em; }
+.hft-armed { background: #c0392b; color: #fff; border-color: #e74c3c; font-weight: 700; animation: hft-pulse 1.4s ease-in-out infinite; }
+@keyframes hft-pulse { 50% { opacity: 0.7; } }
+.hft-machine td, .hft-machine th { white-space: nowrap; }
+.hft-machine caption { caption-side: bottom; text-align: left; padding-top: 4px; }
+.hft-funnel { flex-direction: row; flex-wrap: wrap; gap: 6px 14px; padding: 2px 0; }
+.hft-step { display: inline-flex; gap: 4px; align-items: baseline; }
+.hft-step-n { font-weight: 700; }
+.hft-cands tr.sel td { background: var(--hover, rgba(120, 140, 180, 0.12)); }
+.hft-detail, .hft-dep { border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
+.hft-detail p { margin: 2px 0; }
+.hft-detail-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hft-deployed { display: grid; gap: 8px; }
+.hft-dep.live { border-color: #e74c3c; }
+.hft-badge { font-size: 11px; padding: 1px 6px; border-radius: 10px; border: 1px solid var(--border); }
+.hft-badge.live { background: #c0392b; color: #fff; border-color: #c0392b; }
+.hft-badge.wait { border-color: #e67e22; color: #e67e22; }
+.hft-badge.proven { border-color: #27ae60; color: #27ae60; }
+.hft-trades { font-size: 11px; max-height: 160px; overflow: auto; }
+.hft-gate { display: flex; flex-direction: column; gap: 4px; }
+.hft-gate-row { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.hft-gate-cell { display: inline-flex; gap: 4px; align-items: baseline; }
+.hft-notes { font-size: 12px; max-height: 200px; overflow: auto; }
+.hft-note.warn { color: #e67e22; }
+.hft-note.error { color: #e74c3c; }
+.hft-settings { display: flex; flex-direction: column; gap: 6px; min-width: 320px; }
+.hft-settings label { display: flex; justify-content: space-between; gap: 8px; align-items: center; }

@@ -363,7 +363,12 @@ export class CcxtService {
       if (state.stop) return;
       status('open');
       // trades only (the order-flow recorder): no order book, no price polling — the lightest feed there is
-      const loops = opts.tradesOnly ? [this.tradeLoop(state, ex, symbol, emit, status)] : [this.tradeLoop(state, ex, symbol, emit, status), this.bookLoop(state, ex, symbol, emit), this.statsLoop(state, ex, symbol, emit)];
+      // best bid and ask only (the HFT desk's leader market): the exchange's fastest stream, nothing else
+      if (opts.topOnly) return void (await Promise.allSettled([this.topLoop(state, ex, symbol, emit, status)]));
+      // the HFT desk: trades and the book, a book every `bookMs` (default 200) and `depth` levels deep — no price polling
+      const loops = [this.tradeLoop(state, ex, symbol, emit, status)];
+      if (!opts.tradesOnly) loops.push(this.bookLoop(state, ex, symbol, emit, opts));
+      if (!opts.tradesOnly && !opts.noStats) loops.push(this.statsLoop(state, ex, symbol, emit));
       if (opts.liquidations && ex.markets[symbol].contract && ex.has.watchLiquidations) loops.push(this.liquidationLoop(state, ex, symbol, emit));
       await Promise.allSettled(loops);
     })();
@@ -406,20 +411,51 @@ export class CcxtService {
     }
   }
 
-  async bookLoop(state, ex, symbol, emit) {
+  async bookLoop(state, ex, symbol, emit, opts = {}) {
     let last = 0;
+    const every = Number.isFinite(opts.bookMs) ? Math.max(0, opts.bookMs) : 200;
+    const depth = Number.isFinite(opts.depth) ? Math.max(1, opts.depth) : BOOK_DEPTH;
     while (!state.stop) {
       try {
         const ob = ex.has.watchOrderBook ? await ex.watchOrderBook(symbol) : await ex.fetchOrderBook(symbol, 100);
         const now = Date.now();
-        // full-book snapshots, throttled to 5/s to keep IPC light
-        if (now - last >= 200) {
+        // full-book snapshots, throttled (5/s by default) to keep IPC light
+        if (now - last >= every) {
           last = now;
-          emit({ kind: 'book', bids: ob.bids.slice(0, BOOK_DEPTH).map((l) => [l[0], l[1]]), asks: ob.asks.slice(0, BOOK_DEPTH).map((l) => [l[0], l[1]]), t: ob.timestamp ?? now });
+          emit({ kind: 'book', bids: ob.bids.slice(0, depth).map((l) => [l[0], l[1]]), asks: ob.asks.slice(0, depth).map((l) => [l[0], l[1]]), t: ob.timestamp ?? now });
         }
         if (!ex.has.watchOrderBook) await sleep(1000);
       } catch {
         if (state.stop) return;
+        await sleep(3000);
+      }
+    }
+  }
+
+  /**
+   * The best bid and ask only, as fast as the exchange sends them (Binance: the bookTicker stream):
+   * {kind:'top', bid, ask, bq, aq, t}. Falls back to the ticker where there is no such stream.
+   */
+  async topLoop(state, ex, symbol, emit, status) {
+    let failing = false;
+    while (!state.stop) {
+      try {
+        let x;
+        if (ex.has.watchBidsAsks) x = (await ex.watchBidsAsks([symbol]))?.[symbol];
+        else if (ex.has.watchTicker) x = await ex.watchTicker(symbol);
+        else {
+          x = await ex.fetchTicker(symbol);
+          await sleep(1000);
+        }
+        if (x && x.bid > 0 && x.ask > 0) emit({ kind: 'top', bid: x.bid, ask: x.ask, bq: x.bidVolume ?? 0, aq: x.askVolume ?? 0, t: x.timestamp ?? Date.now() });
+        if (failing) {
+          failing = false;
+          status('open');
+        }
+      } catch (e) {
+        if (state.stop) return;
+        failing = true;
+        status('error', String(e?.message ?? e));
         await sleep(3000);
       }
     }
@@ -816,7 +852,8 @@ export class CcxtService {
       const ex = this.privateExchange(secretId);
       await this.ready(ex);
       const market = ex.markets[req.symbol];
-      const { price } = await this.refPrice(ex, req.symbol);
+      // the HFT desk passes the price from its live book (it is fresher than a ticker, and saves a round trip)
+      const { price } = Number(req.refPx) > 0 ? { price: Number(req.refPx) } : await this.refPrice(ex, req.symbol);
       const quoteUsd = market && !USD_QUOTES.has(market.quote) ? await this.quoteUsd(ex, market.quote) : 1;
       // a spot close sells coins you hold: it may exceed the cap, but never what is held
       let capExempt = false;
