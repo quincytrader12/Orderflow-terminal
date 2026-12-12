@@ -853,6 +853,9 @@ export interface HftChart {
   curve: [number, number][];
   life: HftLife;
   orderUsd: number;
+  /** 'live': a price a second from the feed; 'minute': 1-minute prices while the feed is not arriving */
+  source?: 'live' | 'minute';
+  feed?: { state: string; error: string | null };
 }
 export interface HftCoinView {
   feed: string;

@@ -80,6 +80,35 @@ describe('the tape', () => {
     }
   });
 
+  it('reads only the newest records that fit its memory allowance, and bitcoin from the same moment on', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hft-'));
+    try {
+      const w = new TapeWriter({ dir, now: () => T0 + 2 * 86_400_000 });
+      for (let d = 0; d < 2; d++)
+        for (let i = 0; i < 100; i++) {
+          w.push('ETH', TRADE, T0 + d * 86_400_000 + i * 1000, 3000 + i, 1, 1);
+          w.push('BTC', BOOK, T0 + d * 86_400_000 + i * 1000 + 1, 1e5, 1e5 + 1, 1, 1, 0, 0);
+        }
+      await w.close();
+      const all = loadTape(dir, 'ETH');
+      expect(all.days.map((d) => d.buf.length)).toEqual([3200, 3200]);
+      // 1.5 days' worth: the whole newest day, the last half of the day before
+      const some = loadTape(dir, 'ETH', { maxBytes: 4800 });
+      expect(some.days.map((d) => d.buf.length)).toEqual([1600, 3200]);
+      const c = new Cursor(some.days[0].buf, some.days[0].start);
+      expect(c.next()).toBe(true);
+      expect([c.t, c.a]).toEqual([T0 + 50_000, 3050]);
+      // bitcoin for that first day starts where ETH's records start
+      const b = new Cursor(some.benchDays.get(some.days[0].start), some.days[0].start);
+      expect(b.next()).toBe(true);
+      expect(b.t).toBe(T0 + 50_001);
+      expect(some.benchDays.get(some.days[0].start).length).toBe(50 * 32);
+      expect(loadTape(dir, 'ETH', { maxBytes: 10 }).days).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps under its size cap by deleting the oldest days (never today)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hft-'));
     try {

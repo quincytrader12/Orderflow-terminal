@@ -37,7 +37,7 @@ export function useHftChart(id: string, minutes: number, on: boolean) {
     let live = true;
     const pull = () => void api.chart(id, minutes).then((v) => live && setCh(v)).catch(() => undefined);
     pull();
-    const t = setInterval(pull, 2000);
+    const t = setInterval(pull, 3000);
     return () => {
       live = false;
       clearInterval(t);
@@ -59,7 +59,7 @@ export function PriceTrades({ ch, height = 200 }: { ch: HftChart; height?: numbe
   if (pts.length < 2 || !ys.length)
     return (
       <div className="hft-chart-empty" ref={ref}>
-        Waiting for the live price…
+        {ch.feed && ch.feed.state !== "open" ? `${ch.coin}: the live feed is ${ch.feed.state === "connecting" ? "connecting" : "down"}${ch.feed.error ? ` (${ch.feed.error.slice(0, 120)})` : ""} — its 1-minute prices are being fetched` : `${ch.coin}: the first prices are on their way…`}
       </div>
     );
   const lo = Math.min(...ys);
@@ -131,6 +131,7 @@ export function PriceTrades({ ch, height = 200 }: { ch: HftChart; height?: numbe
         <span className="muted">
           {ch.trades.length} trade{ch.trades.length === 1 ? "" : "s"} in view
         </span>
+        {ch.source === "minute" && <span className="muted" title={ch.feed?.error ?? ""}>1-minute prices (live feed {ch.feed?.state === "open" ? "quiet" : ch.feed?.state ?? "off"})</span>}
       </div>
     </div>
   );
@@ -226,13 +227,13 @@ export function RecordPanel({ ch, height = 200 }: { ch: HftChart; height?: numbe
   );
 }
 
-/** both, side by side, with the time window */
-export function StrategyCharts({ id }: { id: string }) {
+/** both, side by side (or one above the other in a compact card), with the time window */
+export function StrategyCharts({ id, compact = false }: { id: string; compact?: boolean }) {
   const [ref, on] = useOnScreen<HTMLDivElement>();
   const [minutes, setMinutes] = useState(15);
   const ch = useHftChart(id, minutes, on);
   return (
-    <div className="hft-charts" ref={ref} data-hft-charts>
+    <div className={`hft-charts ${compact ? "compact" : ""}`} ref={ref} data-hft-charts>
       <div className="hft-charts-col">
         <div className="hft-charts-head">
           <b>What it is doing</b>
@@ -243,13 +244,13 @@ export function StrategyCharts({ id }: { id: string }) {
             </button>
           ))}
         </div>
-        {ch ? <PriceTrades ch={ch} /> : <div className="hft-chart-empty">Loading…</div>}
+        {ch ? <PriceTrades ch={ch} height={compact ? 170 : 200} /> : <div className="hft-chart-empty">Loading…</div>}
       </div>
       <div className="hft-charts-col">
         <div className="hft-charts-head">
           <b>How it is doing</b>
         </div>
-        {ch ? <RecordPanel ch={ch} /> : <div className="hft-chart-empty">Loading…</div>}
+        {ch ? <RecordPanel ch={ch} height={compact ? 130 : 200} /> : <div className="hft-chart-empty">Loading…</div>}
       </div>
     </div>
   );

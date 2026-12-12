@@ -2177,12 +2177,24 @@ app.whenReady().then(async () => {
   setInterval(() => void dbTask({ type: 'checkpoint' }).catch(() => undefined), 10 * 60_000);
   // a freeze of the main process is logged with its length, so a slow start or a stutter shows in the log
   let beat = Date.now();
+  // and every 15 minutes one line on how it went (hold-ups, the worst, memory, the busiest processes),
+  // so a /log from a slow computer shows where the time went
+  const health = { n: 0, worst: 0, lost: 0 };
   setInterval(() => {
     const now = Date.now();
     const late = now - beat - 1000;
     if (late > 300) log('warn', `the main process was busy for ${late} ms ${late > 750 ? loadLine() : ''}`.trim());
+    if (late > 100) {
+      health.n++;
+      health.lost += late;
+      health.worst = Math.max(health.worst, late);
+    }
     beat = now;
   }, 1000);
+  setInterval(() => {
+    log('info', `health (15 min): ${health.n} hold-ups of the main process over 0.1 s, ${(health.lost / 1000).toFixed(1)} s in all, the worst ${health.worst} ms ${loadLine()}`.trim());
+    health.n = health.worst = health.lost = 0;
+  }, 15 * 60_000).unref?.();
   // the computer is short of memory (Windows starts swapping to disk, and every window stalls):
   // what is only kept to save a file read is let go, at most every five minutes
   let trimmedAt = 0;

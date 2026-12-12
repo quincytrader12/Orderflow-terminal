@@ -20,6 +20,9 @@ function fakeLib(script) {
       this.closed = false;
     }
     // as CCXT does: the first attempt is remembered — a failed or stalled one too
+    setMarkets(m) {
+      this.markets = m;
+    }
     loadMarkets() {
       if (this.marketsLoading === undefined) this.marketsLoading = Promise.resolve(script.markets(this.k, ++this.tries)).then((m) => (this.markets = m));
       return this.marketsLoading;
@@ -192,5 +195,45 @@ describe('a trades-only feed (the order-flow recorder)', () => {
     const full = await run({});
     expect(full.trades).toBe(1);
     expect(full.book).toBe(1);
+  });
+});
+
+describe('one market list and one connection, not one per feed (v2.11.1: the lag on a slow line)', () => {
+  const until = async (fn, ms = 2000) => {
+    const end = Date.now() + ms;
+    while (!fn() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
+    return fn();
+  };
+  const counting = () => {
+    let loads = 0;
+    const s = svcWith({ markets: () => (loads++, { ...MARKETS, 'ETH/USDT': { symbol: 'ETH/USDT' } }) });
+    return { ...s, loads: () => loads };
+  };
+
+  it('feeds sharing a key use one connection, loading the market list once, closed only when the last one goes', async () => {
+    const { svc, made, loads } = counting();
+    const open = new Set();
+    for (const [sid, sym] of [['a', 'BTC/USDT'], ['b', 'ETH/USDT']]) svc.subscribe(sid, 'fakex', sym, (m) => m.kind === 'status' && m.state === 'open' && open.add(sid), { share: 'hft' });
+    expect(await until(() => open.size === 2)).toBe(true);
+    expect(made()).toBe(1);
+    expect(loads()).toBe(1);
+    const ex = svc.streams.get('a').ex;
+    svc.unsubscribe('a');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ex.closed).toBe(false);
+    svc.unsubscribe('b');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ex.closed).toBe(true);
+    expect(svc.sharedStreams.size).toBe(0);
+  });
+
+  it('separate feeds still get their own connection, but the market list is downloaded once and reused', async () => {
+    const { svc, made, loads } = counting();
+    const open = new Set();
+    for (const sid of ['x', 'y', 'z']) svc.subscribe(sid, 'fakex', 'BTC/USDT', (m) => m.kind === 'status' && m.state === 'open' && open.add(sid));
+    expect(await until(() => open.size === 3)).toBe(true);
+    expect(made()).toBe(3);
+    expect(loads()).toBe(1);
+    for (const sid of ['x', 'y', 'z']) svc.unsubscribe(sid);
   });
 });

@@ -392,7 +392,14 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
           Remove
         </button>
       </div>
-      <div className="muted">{d.rule}</div>
+      <div className="muted hft-rule" title={d.rule}>
+        {d.rule}
+      </div>
+      {!d.ready && d.gaps.length > 0 && d.mode !== "live" && <div className="muted hft-gaps">Before it is ready for live: {d.gaps.join(" · ")}</div>}
+      {d.trial && <TrialLine d={d} s={s} />}
+      <StrategyCharts id={d.id} compact />
+      <details className="hft-more">
+        <summary>Its test, its signals and its latest trades</summary>
       <table className="pro-table compact">
         <thead>
           <tr>
@@ -430,9 +437,6 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
         {d.tot ? `${d.tot.signals.toLocaleString("en-US")} signals · ${d.tot.iocMissed} missed (price ran away)` : ""}
         {d.lastSignal ? ` · last signal ${clock(d.lastSignal.t)} (${d.lastSignal.dir > 0 ? "buy" : "sell"} at ${d.lastSignal.px.toPrecision(6)}, spread ${f(d.lastSignal.spread, 2)} bps)` : " · no signal yet"}
       </div>
-      {!d.ready && d.gaps.length > 0 && d.mode !== "live" && <div className="muted hft-gaps">Before it is ready for live: {d.gaps.join(" · ")}</div>}
-      {d.trial && <TrialLine d={d} s={s} />}
-      <StrategyCharts id={d.id} />
       {d.recent.length > 0 && (
         <div className="hft-trades mono">
           {d.recent.map((t, i) => (
@@ -442,6 +446,7 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
           ))}
         </div>
       )}
+      </details>
     </div>
   );
 }

@@ -65,10 +65,10 @@ function book(ex, coin, bid, ask, bq = 9, aq = 1, still = false) {
 }
 
 describe('the HFT desk', () => {
-  it('opens its own feeds (book every 100 ms, 20 levels; the leader top-of-book) and records them', async () => {
+  it('opens its own feeds (book every 100 ms, the 5 levels it records; the leader top-of-book; one connection per exchange) and records them', async () => {
     const { desk, ex, dir, tick } = mkDesk();
     desk.start();
-    expect(ex.subs.get('hft:ETH').opts).toMatchObject({ bookMs: 100, depth: 20, noStats: true });
+    expect(ex.subs.get('hft:ETH').opts).toMatchObject({ bookMs: 100, depth: 5, noStats: true, share: 'hft' });
     expect(ex.subs.get('hftL:ETH')).toMatchObject({ ex: 'binance', symbol: 'ETH/USDT:USDT', opts: { topOnly: true } });
     // bitcoin is always watched (the pairs' bench)
     expect(ex.subs.has('hft:BTC')).toBe(true);
@@ -541,6 +541,32 @@ describe('the live trial, the phone buttons and the measured delay', () => {
     expect(desk.cfg.costs.latMs).toBe(250);
     expect(desk.state().latency).toMatchObject({ auto: false, used: 250 });
     await desk.stop();
+  });
+});
+
+describe('the charts while the live feed is down (v2.11.1)', () => {
+  it('fall back on the 1-minute prices and say why, instead of waiting for a live price', async () => {
+    const { desk, ex, now } = mkDesk();
+    desk.start();
+    deployRaw(desk);
+    const c = desk.coins.get('ETH');
+    // no live prices: the feed never opened
+    ex.subs.get('hft:ETH').emit({ kind: 'status', state: 'error', error: 'Connection timed out' });
+    const t = now();
+    c.m1 = Array.from({ length: 40 }, (_, i) => ({ time: t - (40 - i) * 60_000, open: 100, high: 101, low: 99, close: 100 + i / 10, volume: 1, buyVolume: 0.5 }));
+    const ch = desk.chart('c1', 30);
+    expect(ch.source).toBe('minute');
+    expect(ch.prices.length).toBeGreaterThanOrEqual(30);
+    expect(ch.prices.every((p) => p[0] <= t)).toBe(true);
+    expect(ch.feed).toEqual({ state: 'error', error: 'Connection timed out' });
+    await desk.stop();
+  });
+
+  it('the breeder reads no more of the tape than the computer can spare', async () => {
+    const { tapeBudget } = await import('./desk.mjs');
+    expect(tapeBudget(3.9e9)).toBe(Math.round(3.9e9 / 64));
+    expect(tapeBudget(64e9)).toBe(192e6);
+    expect(tapeBudget(1e9)).toBe(24e6);
   });
 });
 

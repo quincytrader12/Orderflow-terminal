@@ -17,6 +17,10 @@ const BOOK_DEPTH = 500;
 
 /** how long an exchange's market list may take, and one page of candles or funding (a whole answer, not just its start) */
 export const MARKETS_MS = 30_000;
+/** a market list loaded once serves every public connection and every live feed for this long */
+export const MARKETS_TTL = 6 * 3_600_000;
+/** Hyperliquid keeps a few lookups beside its market list; a connection given the list gets them too */
+const MARKET_OPTIONS = ['cachedCurrenciesById', 'spotCurrencyMapping', 'hip3TokensByName'];
 export const READ_MS = 30_000;
 
 /**
@@ -101,6 +105,11 @@ export class CcxtService {
     this.publicCache = new Map();
     this.privateCache = new Map();
     this.streams = new Map();
+    /** exchange (and test network) → { at, markets, currencies, options } and the load under way */
+    this.marketCache = new Map();
+    this.marketLoads = new Map();
+    /** live feeds sharing one connection per exchange: key → { ex, refs } */
+    this.sharedStreams = new Map();
     this.gate = new RateGate();
     /** every Hyperliquid request this app makes shares one budget (hlGate.mjs) */
     this.hl = opts.hlGate ?? hlGate;
@@ -113,7 +122,25 @@ export class CcxtService {
    * the exchange again.
    */
   async ready(ex, ms = this.marketsMs ?? MARKETS_MS) {
+    if (ex.markets && Object.keys(ex.markets).length && !ex.marketsLoading) return ex.markets;
+    // public connections and live feeds share one market list per exchange: a new connection (or a
+    // reconnection) asks for nothing — Hyperliquid's list alone is about a dozen heavy requests, and
+    // every feed asking for it again on a slow line is what kept feeds "connecting" for hours
     try {
+      if (ex.novusShared) {
+        const key = this.marketKey(ex);
+        if (this.giveMarkets(ex, key)) return ex.markets;
+        // every feed waiting at once shares the one load under way; one that runs out of time is
+        // dropped, and the next try (on a fresh connection) starts afresh
+        const load = this.sharedMarkets(ex, key);
+        try {
+          await deadline(load, ms, `${ex.name ?? ex.id ?? 'the exchange'} (its market list)`);
+        } catch (e) {
+          if (this.marketLoads.get(key) === load) this.marketLoads.delete(key);
+          throw e;
+        }
+        if (this.giveMarkets(ex, key)) return ex.markets;
+      }
       return await deadline(ex.loadMarkets(), ms, `${ex.name ?? ex.id ?? 'the exchange'} (its market list)`);
     } catch (e) {
       ex.marketsLoading = undefined;
@@ -121,6 +148,40 @@ export class CcxtService {
       this.forget(ex);
       throw e;
     }
+  }
+
+  marketKey(ex) {
+    return `${ex.id}|${ex.isSandboxModeEnabled ? 'test' : 'live'}`;
+  }
+
+  /** a connection given the shared market list (false: none loaded yet, or too old) */
+  giveMarkets(ex, key) {
+    const c = this.marketCache.get(key);
+    if (!c || Date.now() - c.at > MARKETS_TTL) return false;
+    if (ex.markets !== c.markets) {
+      ex.setMarkets(c.markets, c.currencies);
+      for (const [k, v] of Object.entries(c.options)) ex.options[k] = v;
+    }
+    return true;
+  }
+
+  /** one load of an exchange's market list at a time, kept when it arrives */
+  sharedMarkets(ex, key) {
+    let p = this.marketLoads.get(key);
+    if (p) return p;
+    p = Promise.resolve()
+      .then(() => ex.loadMarkets(true))
+      .then(() => {
+        const options = {};
+        for (const k of MARKET_OPTIONS) if (ex.options?.[k] !== undefined) options[k] = ex.options[k];
+        this.marketCache.set(key, { at: Date.now(), markets: ex.markets, currencies: ex.currencies, options });
+      })
+      .finally(() => {
+        if (this.marketLoads.get(key) === p) this.marketLoads.delete(key);
+      });
+    p.catch(() => undefined);
+    this.marketLoads.set(key, p);
+    return p;
   }
 
   /** a read-only request (candles, funding, prices) within a time limit; a stalled connection is dropped */
@@ -151,6 +212,7 @@ export class CcxtService {
       const Cls = pro ? this.lib.pro[id] : this.lib[id];
       if (!Cls) throw new Error(`unknown exchange ${id}`);
       ex = guardHyperliquid(new Cls({ enableRateLimit: true }), this.hl);
+      ex.novusShared = true;
       this.publicCache.set(key, ex);
     }
     return ex;
@@ -350,10 +412,21 @@ export class CcxtService {
           const pro = Boolean(this.lib.pro[exchangeId]);
           const Cls = pro ? this.lib.pro[exchangeId] : this.lib[exchangeId];
           if (!Cls) throw Object.assign(new Error(`unknown exchange ${exchangeId}`), { final: true });
-          ex = guardHyperliquid(new Cls({ enableRateLimit: true, newUpdates: true }), this.hl);
-          // testnet bots must read testnet prices, not the live market
-          if (opts.sandbox) ex.setSandboxMode(true);
+          // `share`: one connection for every feed with the same key (the HFT desk: one per exchange, not one per coin)
+          const sh = opts.share ? this.sharedStreams.get(`${exchangeId}|${opts.share}|${opts.sandbox ? 'test' : 'live'}`) : null;
+          if (sh) {
+            ex = sh.ex;
+            sh.refs.add(sid);
+          } else {
+            // a slow line gets longer to open a connection (the default 10 s was timing out)
+            ex = guardHyperliquid(new Cls({ enableRateLimit: true, newUpdates: true, timeout: 30_000 }), this.hl);
+            ex.novusShared = true;
+            // testnet bots must read testnet prices, not the live market
+            if (opts.sandbox) ex.setSandboxMode(true);
+            if (opts.share) this.sharedStreams.set(`${exchangeId}|${opts.share}|${opts.sandbox ? 'test' : 'live'}`, { ex, refs: new Set([sid]) });
+          }
           state.ex = ex;
+          state.shareKey = opts.share ? `${exchangeId}|${opts.share}|${opts.sandbox ? 'test' : 'live'}` : null;
           await this.ready(ex);
           if (!ex.markets[symbol]) throw Object.assign(new Error(`${symbol} not listed on ${ex.name}`), { final: true });
           break;
@@ -363,9 +436,7 @@ export class CcxtService {
           // a market that is not there will not appear by asking again
           if (e?.final) return void status('error', why);
           status('error', `${why} — trying again in ${Math.round(wait / 1000)} s`);
-          void Promise.resolve()
-            .then(() => ex?.close?.())
-            .catch(() => undefined);
+          this.dropStream(sid, state, ex);
           await sleep(wait);
           wait = Math.min(wait * 2, 60_000);
         }
@@ -540,7 +611,22 @@ export class CcxtService {
     if (!s) return;
     s.stop = true;
     this.streams.delete(sid);
-    void s.ex?.close?.().catch(() => undefined);
+    this.dropStream(sid, s, s.ex);
+  }
+
+  /** a feed's connection closed — a shared one only once no feed uses it */
+  dropStream(sid, state, ex) {
+    if (!ex) return;
+    const key = state?.shareKey;
+    const sh = key ? this.sharedStreams.get(key) : null;
+    if (sh && sh.ex === ex) {
+      sh.refs.delete(sid);
+      if (sh.refs.size) return;
+      this.sharedStreams.delete(key);
+    }
+    void Promise.resolve()
+      .then(() => ex.close?.())
+      .catch(() => undefined);
   }
 
   closeAll() {

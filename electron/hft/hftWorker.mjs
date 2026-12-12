@@ -1,6 +1,7 @@
 // The HFT breeder's thread: rounds of strategies bred and put through the gauntlet on each coin's
 // newest tape in turn, away from the desktop process. It reads the tape from disk (the desk writes
 // it) and reports each round; the desk keeps the results.
+import { freemem } from 'node:os';
 import { parentPort } from 'node:worker_threads';
 import { loadTape } from './sim.mjs';
 import { breedRound, retest, stageRank } from './gauntlet.mjs';
@@ -35,10 +36,16 @@ async function loop() {
         continue;
       }
       const coin = coins[k++ % coins.length];
+      // the computer is short of memory: the breeder waits (it is the one part that can)
+      if (freemem() < (cfg.minFreeBytes ?? 350e6)) {
+        post({ type: 'note', coin, note: `waiting: the computer has ${Math.round(freemem() / 1e6)} MB of memory free — the breeder resumes when more is free` });
+        await sleep(60_000);
+        continue;
+      }
       const t0 = Date.now();
       let tape;
       try {
-        tape = loadTape(cfg.dir, coin, { since: Date.now() - (cfg.breedDays ?? 2) * DAY });
+        tape = loadTape(cfg.dir, coin, { since: Date.now() - (cfg.breedDays ?? 2) * DAY, maxBytes: cfg.tapeBytes ?? Infinity });
       } catch (err) {
         post({ type: 'note', coin, note: `could not read the ${coin} tape (${err?.message ?? err})` });
         await sleep(30_000);

@@ -102,6 +102,10 @@ try {
   expect(/Before it is ready for live/.test(dep), 'what it still needs before it is ready for live');
   await page.locator('[data-hft-dep]').first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${OUT}hft-deployed.png` });
+  // blocks side by side, three to a row where the panel is wide enough (not one long column)
+  const cols = await page.locator('.hft-deployed').evaluate((el) => ({ n: getComputedStyle(el).gridTemplateColumns.split(' ').length, w: el.clientWidth }));
+  expect(cols.n === (cols.w >= 3 * 320 + 28 ? 3 : cols.w >= 2 * 320 + 14 ? 2 : 1), `the strategies sit in rows of up to three (${cols.n} across in ${cols.w} px)`);
+  await page.locator('.hft-deployed').screenshot({ path: `${OUT}hft-deployed-grid.png` });
   const st = await page.evaluate(() => window.novus.hft.state());
   expect(st.armed === false && st.deployed.length >= 1 && st.deployed.every((d) => d.mode === 'paper' && d.auto), `on paper, not armed: no real order can go out (${st.deployed.length} on paper)`);
   // the risk gate: the stacking limit, what HFT holds (orders on their way count), the delay measured to the exchange

@@ -2,7 +2,7 @@
 // leader ticks, with bitcoin's book merged in for the pair strategies), through the same TickState
 // and Runner the live desk uses. Many strategies ride one replay: the market is read once per event,
 // each strategy trades it on its own.
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { TickState } from './state.mjs';
 import { Runner, HFT_COSTS } from './runner.mjs';
@@ -14,15 +14,68 @@ import { BENCH, BOOK, Cursor, LEAD, listTapes, readM1, REC, TRADE } from './tape
 export const GAP_MS = 10_000;
 
 /** the coin's recorded days (buffers read from disk), and bitcoin's beside them for the pairs */
-export function loadTape(dir, coin, { bench = 'BTC', since = -Infinity, withBench = true } = {}) {
+export function loadTape(dir, coin, { bench = 'BTC', since = -Infinity, withBench = true, maxBytes = Infinity } = {}) {
   const all = listTapes(dir);
-  const days = (all[coin] ?? []).filter((d) => d.start >= since - 86_400_000).map((d) => ({ start: d.start, buf: readFileSync(d.path) }));
+  // the newest first, until the memory allowed is used: a computer with little memory breeds on the
+  // newest hours only (a tape day can run to a hundred megabytes; reading days of it every round
+  // filled the memory of a small computer and slowed everything on it)
+  const want = (all[coin] ?? []).filter((d) => d.start >= since - 86_400_000);
+  const days = [];
+  let left = maxBytes;
+  for (let i = want.length - 1; i >= 0 && left >= REC; i--) {
+    const d = want[i];
+    const buf = d.bytes <= left ? readFileSync(d.path) : readTail(d.path, d.bytes, left);
+    left -= buf.length;
+    days.unshift({ start: d.start, buf });
+  }
   const benchDays = new Map();
   if (withBench && coin !== bench)
-    for (const d of all[bench] ?? []) if (days.some((x) => x.start === d.start)) benchDays.set(d.start, readFileSync(d.path));
+    for (const d of all[bench] ?? []) {
+      const mine = days.find((x) => x.start === d.start);
+      if (!mine) continue;
+      // bitcoin's book over the same stretch of the day only
+      const from = mine.buf.length ? mine.buf.readUInt32LE(0) : 0;
+      benchDays.set(d.start, from > 0 ? readFrom(d.path, d.bytes, from) : readFileSync(d.path));
+    }
   const m1p = join(dir, coin, 'm1.bin');
   const m1 = existsSync(m1p) ? readM1(readFileSync(m1p)) : [];
   return { coin, days, benchDays, m1 };
+}
+
+/** the last `bytes` of a tape file, whole records */
+function readTail(path, size, bytes) {
+  const n = Math.floor(Math.min(size, bytes) / REC) * REC;
+  const start = Math.floor(size / REC) * REC - n;
+  const fd = openSync(path, 'r');
+  try {
+    const buf = Buffer.alloc(n);
+    readSync(fd, buf, 0, n, start);
+    return buf;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** a tape file from the first record at or after `ms` into its day (records are in time order) */
+function readFrom(path, size, ms) {
+  const n = Math.floor(size / REC);
+  const fd = openSync(path, 'r');
+  try {
+    const b4 = Buffer.alloc(4);
+    let lo = 0;
+    let hi = n;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      readSync(fd, b4, 0, 4, mid * REC);
+      if (b4.readUInt32LE(0) < ms) lo = mid + 1;
+      else hi = mid;
+    }
+    const buf = Buffer.alloc((n - lo) * REC);
+    if (buf.length) readSync(fd, buf, 0, buf.length, lo * REC);
+    return buf;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** how much of the tape is really recorded (pauses longer than GAP_MS left out), and where a share of it ends */

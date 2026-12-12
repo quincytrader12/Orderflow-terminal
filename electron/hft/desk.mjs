@@ -14,6 +14,7 @@
 // paper trades on the live feed are directly comparable to its test.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { totalmem } from 'node:os';
 import { TapeWriter, BOOK, LEAD, TRADE, listTapes, readM1 } from './tape.mjs';
 import { TickState } from './state.mjs';
 import { Runner, statsOf, lifeOf, HFT_COSTS } from './runner.mjs';
@@ -202,6 +203,12 @@ export class HftDesk {
     this.timers.push(setInterval(() => this.push(), 2000));
     this.timers.push(setInterval(() => this.review(), 30_000));
     this.timers.push(setInterval(() => void this.ping(), MIN));
+    // while a coin's live feed is down, its 1-minute prices are fetched now and then (the charts keep a price)
+    this.timers.push(
+      setInterval(() => {
+        for (const c of this.coins.values()) if (c.feed !== 'open' || this.now() - c.pxAt > 2 * MIN) void this.backfill(c);
+      }, 5 * MIN),
+    );
     setTimeout(() => this.running && void this.ping(), 5000).unref?.();
     this.syncRunners();
     if (this.cfg.breed) this.startBreeder();
@@ -234,8 +241,9 @@ export class HftDesk {
       /* none yet */
     }
     void this.backfill(c);
-    this.ccxt.subscribe(`hft:${coin}`, 'hyperliquid', hlSymbol(coin), (m) => this.onFeed(c, m), { bookMs: 100, depth: 20, noStats: true });
-    if (this.cfg.leader !== 'off') this.ccxt.subscribe(`hftL:${coin}`, this.cfg.leader, leadSymbol(coin), (m) => this.onLeadFeed(c, m), { topOnly: true });
+    // every coin on one connection per exchange (not one each), the top five levels (all the desk reads)
+    this.ccxt.subscribe(`hft:${coin}`, 'hyperliquid', hlSymbol(coin), (m) => this.onFeed(c, m), { bookMs: 100, depth: 5, noStats: true, share: 'hft' });
+    if (this.cfg.leader !== 'off') this.ccxt.subscribe(`hftL:${coin}`, this.cfg.leader, leadSymbol(coin), (m) => this.onLeadFeed(c, m), { topOnly: true, share: 'hftL' });
   }
 
   dropCoin(coin) {
@@ -247,7 +255,7 @@ export class HftDesk {
   /** a day of 1-minute candles from the exchange when the tape has none (the candle strategies need their history) */
   async backfill(c) {
     try {
-      if (c.m1.length && this.now() - c.m1[c.m1.length - 1].time < 30 * MIN) return;
+      if (c.m1.length && this.now() - c.m1[c.m1.length - 1].time < 10 * MIN) return;
       const bars = await this.ccxt.ohlcv('hyperliquid', hlSymbol(c.coin), '1m', 1500);
       const have = new Set(c.m1.map((b) => b.time));
       const closed = bars.filter((b) => b.time + MIN <= this.now() && !have.has(b.time));
@@ -762,12 +770,25 @@ export class HftDesk {
     const trades = (r?.trades ?? this.records[id]?.trades ?? []).filter((x) => x.t1 >= from).map((x) => ({ t0: x.t0, t1: x.t1, dir: x.dir, entry: x.entry, exit: x.exit, net: x.net, why: x.why }));
     const pos = r?.pos ? { dir: r.pos.dir, entry: r.pos.entry, at: r.pos.at, maker: !!r.pos.maker } : null;
     const rest = (r?.rest ?? []).map((x) => ({ dir: x.dir, px: x.px }));
+    // the live price a second; while it is not arriving, the 1-minute prices (recorded or fetched)
+    let prices = (c?.px ?? []).filter((x) => x[0] >= from);
+    let source = 'live';
+    if (prices.length < 10) {
+      const bars = [...(c?.m1 ?? []), ...(c?.bar ? [c.bar] : [])].filter((b) => b.time + MIN >= from);
+      const m1 = bars.map((b) => [Math.min(now, b.time + MIN), b.close]);
+      if (m1.length >= 2) {
+        prices = [...m1, ...prices].sort((a, b) => a[0] - b[0]);
+        source = 'minute';
+      }
+    }
     return {
       id,
       coin: d.coin,
       from,
       now,
-      prices: thin((c?.px ?? []).filter((x) => x[0] >= from), 900),
+      source,
+      feed: c ? { state: c.feed, error: c.errors } : { state: 'off', error: null },
+      prices: thin(prices, 900),
       trades,
       pos,
       rest,
@@ -892,7 +913,7 @@ export class HftDesk {
 
   // ----- the breeder -----
   workerCfg() {
-    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.cfg.pace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay };
+    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.cfg.pace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 350e6 };
   }
   startBreeder() {
     if (this.worker || !this.makeWorker) return;
@@ -1565,6 +1586,12 @@ export class HftDesk {
     }
   }
 }
+
+/**
+ * the tape the breeder may hold for one coin in a round (bitcoin's beside it takes as much again):
+ * a sixty-fourth of the computer's memory, between 24 and 192 MB — about 60 MB on a 4 GB computer
+ */
+export const tapeBudget = (mem = totalmem()) => Math.round(Math.min(192e6, Math.max(24e6, mem / 64)));
 
 /** at most n points, evenly spread (the last one kept) */
 const thin = (xs, n) => {
