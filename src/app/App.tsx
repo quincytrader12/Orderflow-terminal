@@ -29,7 +29,8 @@ export function useThemeAttr() {
   const theme = useSettings((s) => s.theme);
   const filter = useSettings((s) => s.filter);
   const glass = useSettings((s) => s.glass);
-  useLayoutEffect(() => applyTheme(theme, filter, glass), [theme, filter, glass]);
+  const brightness = useSettings((s) => s.brightness);
+  useLayoutEffect(() => applyTheme(theme, filter, glass, brightness), [theme, filter, glass, brightness]);
 }
 
 function Toasts() {

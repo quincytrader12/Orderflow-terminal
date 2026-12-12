@@ -133,6 +133,8 @@ export interface Settings {
   /** the classic look's theme, kept while the professional terminal is on */
   classicTheme: ThemeId;
   filter: FilterId;
+  /** the whole terminal's brightness, percent (100: as the theme is) */
+  brightness: number;
   glass: GlassLevel;
   soundEnabled: boolean;
   /** USD thresholds for tape size tiers */
@@ -195,6 +197,7 @@ const initial: Settings = {
   workspace: 'markets',
   classicTheme: 'void',
   filter: 'none',
+  brightness: 100,
   glass: 'medium',
   soundEnabled: true,
   tierMid: 50_000,

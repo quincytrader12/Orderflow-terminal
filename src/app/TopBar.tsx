@@ -8,7 +8,7 @@ import { useSettings } from '../store/settings';
 import { Select, useHubVersion, useTicker } from '../ui/controls';
 import { VENUE_COLORS } from '../ui/theme';
 import { BotIcon, ConnectIcon, LockIcon } from '../ui/ChromeIcons';
-import { FilterSelect, ThemeSwatches } from '../ui/ThemeControls';
+import { LightingButton, ThemeSwatches } from '../ui/ThemeControls';
 import { desktop, type CcxtExchangeInfo } from '../desktop/bridge';
 import { useAmtLive } from '../desktop/amt';
 import { useBoot } from './boot';
@@ -394,11 +394,14 @@ export function TopBar({ onOpen, onFocusChart, onOpenPanel, alertCount, editing,
         </button>
       )}
       {pro ? (
-        <ProThemePicker />
+        <>
+          <ProThemePicker />
+          <LightingButton />
+        </>
       ) : (
         <>
           <ThemeSwatches />
-          <FilterSelect />
+          <LightingButton />
         </>
       )}
       {ui === 'classic' && (

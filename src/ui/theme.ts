@@ -3,7 +3,7 @@ import { useSettings } from '../store/settings';
 export type ThemeId = 'void' | 'solana' | 'gold' | 'arctic' | 'crimson' | 'synthwave' | 'grey' | 'white' | 'black' | 'neon-green' | 'neon-orange' | ProThemeId;
 /** the professional terminal's themes: flat, dense, high-contrast */
 export type ProThemeId = 'pro-amber' | 'pro-lseg' | 'pro-eikon' | 'pro-graphite' | 'pro-paper';
-export type FilterId = 'none' | 'vivid' | 'soft' | 'mono' | 'warm' | 'cool' | 'night' | 'crt';
+export type FilterId = 'none' | 'daylight' | 'contrast' | 'vivid' | 'soft' | 'dim' | 'night' | 'lowblue' | 'warm' | 'cool' | 'mono' | 'crt';
 export type GlassLevel = 'off' | 'light' | 'medium' | 'heavy';
 
 type RGB = [number, number, number];
@@ -855,16 +855,32 @@ export const isProTheme = (id: string): id is ProThemeId => (PRO_THEME_IDS as st
 /** the classic (glass) themes */
 export const THEME_IDS = (Object.keys(THEMES) as ThemeId[]).filter((id) => !isProTheme(id));
 
-export const FILTERS: { id: FilterId; name: string; css: string }[] = [
-  { id: 'none', name: 'None', css: 'none' },
-  { id: 'vivid', name: 'Vivid', css: 'saturate(1.4) contrast(1.08)' },
-  { id: 'soft', name: 'Soft', css: 'contrast(0.9) saturate(0.85) brightness(1.04)' },
-  { id: 'mono', name: 'Mono', css: 'grayscale(1) contrast(1.05)' },
-  { id: 'warm', name: 'Warm', css: 'sepia(0.28) saturate(1.2) hue-rotate(-8deg)' },
-  { id: 'cool', name: 'Cool', css: 'saturate(1.1) hue-rotate(12deg) brightness(1.02)' },
-  { id: 'night', name: 'Night', css: 'brightness(0.72) contrast(1.06) saturate(0.9)' },
-  { id: 'crt', name: 'CRT', css: 'contrast(1.12) saturate(1.15) brightness(1.05)' },
+/** lighting modes for the whole terminal (on top of any theme), with what each is for */
+export const FILTERS: { id: FilterId; name: string; css: string; hint: string }[] = [
+  { id: 'none', name: 'Standard', css: 'none', hint: 'the theme as designed' },
+  { id: 'daylight', name: 'Daylight', css: 'brightness(1.14) contrast(1.1) saturate(1.05)', hint: 'a bright room or sunlight on the screen' },
+  { id: 'contrast', name: 'High contrast', css: 'contrast(1.3) saturate(1.1)', hint: 'crisper text and lines on a washed-out screen' },
+  { id: 'vivid', name: 'Vivid', css: 'saturate(1.4) contrast(1.08)', hint: 'stronger colours' },
+  { id: 'soft', name: 'Soft', css: 'contrast(0.9) saturate(0.85) brightness(1.04)', hint: 'gentler on the eyes over long sessions' },
+  { id: 'dim', name: 'Dim', css: 'brightness(0.86) contrast(1.03)', hint: 'a darker room' },
+  { id: 'night', name: 'Night', css: 'brightness(0.72) contrast(1.06) saturate(0.9)', hint: 'a dark room, late hours' },
+  { id: 'lowblue', name: 'Low blue', css: 'sepia(0.35) saturate(0.9) hue-rotate(-12deg) brightness(0.92)', hint: 'evening: less blue light' },
+  { id: 'warm', name: 'Warm', css: 'sepia(0.28) saturate(1.2) hue-rotate(-8deg)', hint: 'a warmer tint' },
+  { id: 'cool', name: 'Cool', css: 'saturate(1.1) hue-rotate(12deg) brightness(1.02)', hint: 'a cooler tint' },
+  { id: 'mono', name: 'Mono', css: 'grayscale(1) contrast(1.05)', hint: 'no colour' },
+  { id: 'crt', name: 'CRT', css: 'contrast(1.12) saturate(1.15) brightness(1.05)', hint: 'a punchy old-monitor look' },
 ];
+
+/** the brightness the whole terminal can be set to, percent */
+export const BRIGHTNESS = { min: 50, max: 150, step: 5, presets: [70, 85, 100, 115, 130] };
+
+/** the CSS filter for a lighting mode and a brightness (percent) */
+export function lightingCss(filter: FilterId, brightness = 100) {
+  const base = FILTERS.find((f) => f.id === filter)?.css ?? 'none';
+  const b = Math.min(BRIGHTNESS.max, Math.max(BRIGHTNESS.min, Number(brightness) || 100));
+  if (b === 100) return base;
+  return `${base === 'none' ? '' : `${base} `}brightness(${(b / 100).toFixed(2)})`;
+}
 
 /**
  * Glass levels. Cards sit over a static, pre-blurred backdrop, so translucency
@@ -888,7 +904,7 @@ export function palette(): Palette {
 }
 
 /** Push a theme's CSS variables onto the document root. */
-export function applyTheme(id: string, filter: FilterId, glass: GlassLevel) {
+export function applyTheme(id: string, filter: FilterId, glass: GlassLevel, brightness = 100) {
   const t = themeOf(id);
   const root = document.documentElement;
   for (const [k, v] of Object.entries(t.css)) root.style.setProperty(k, v);
@@ -896,7 +912,7 @@ export function applyTheme(id: string, filter: FilterId, glass: GlassLevel) {
   root.dataset.theme = t.id;
   root.dataset.filter = filter;
   root.dataset.glass = glass;
-  root.style.setProperty('--app-filter', FILTERS.find((f) => f.id === filter)?.css ?? 'none');
+  root.style.setProperty('--app-filter', lightingCss(filter, brightness));
   const level = GLASS_LEVELS.find((g) => g.id === glass) ?? GLASS_LEVELS[2];
   root.style.setProperty('--blur', `${level.blur}px`);
   root.style.setProperty('--card-backdrop', level.cardBlur ? `blur(${level.blur}px) saturate(170%)` : 'none');

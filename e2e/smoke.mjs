@@ -133,15 +133,31 @@ try {
     await page.screenshot({ path: `${OUT}theme-${theme}.png` });
     console.error(`theme ${theme}: ok`);
   }
-  for (const filter of ['vivid', 'soft', 'mono', 'warm', 'cool', 'night', 'crt']) {
+  for (const filter of ['daylight', 'contrast', 'vivid', 'soft', 'dim', 'night', 'lowblue', 'mono', 'warm', 'cool', 'crt']) {
     await page.goto(`${base}&theme=grey&filter=${filter}`);
     await page.waitForTimeout(1500);
     const f = await page.evaluate(() => getComputedStyle(document.querySelector('.app')).filter);
     if (f === 'none') errors.push(`filter ${filter} not applied`);
     await page.screenshot({ path: `${OUT}filter-${filter}.png` });
   }
+  // the round lighting button beside the theme: a lighting mode and the brightness, for the whole terminal
   await page.goto(`${base}&theme=grey&filter=none`);
   await page.waitForTimeout(1500);
+  await page.click('[data-lighting]');
+  await page.waitForSelector('[data-lighting-menu]', { timeout: 5000 });
+  const modes = await page.locator('[data-lighting-menu] [data-light]').count();
+  if (modes < 10) errors.push(`the lighting menu lists ${modes} modes`);
+  await page.click('[data-light="daylight"]');
+  await page.locator('[data-brightness]').fill('85');
+  await page.waitForTimeout(300);
+  await page.screenshot({ path: `${OUT}lighting-menu.png` });
+  const lit = await page.evaluate(() => getComputedStyle(document.querySelector('.app')).filter);
+  if (!/brightness\(1\.14\)/.test(lit) || !/brightness\(0\.85\)/.test(lit)) errors.push(`lighting not applied: ${lit}`);
+  await page.click('.light-reset');
+  const reset = await page.evaluate(() => getComputedStyle(document.querySelector('.app')).filter);
+  if (reset !== 'none') errors.push(`lighting reset left ${reset}`);
+  await page.keyboard.press('Escape');
+  console.error(`lighting: ${modes} modes, brightness and reset ok`);
   await page.click('button[title="Settings"]');
   await page.waitForTimeout(500);
   await page.screenshot({ path: `${OUT}settings-appearance.png` });

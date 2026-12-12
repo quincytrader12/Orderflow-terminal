@@ -7150,3 +7150,147 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 @container chart (max-width: 400px) {
   .hft-legend span:nth-child(3), .hft-legend span:nth-child(4), .hft-legend span:nth-child(5) { display: none; }
 }
+
+/* v2.11.1: the lighting button beside the theme — lighting modes and brightness for the whole terminal */
+.light-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.light-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+  color: var(--muted);
+  background: var(--panel2);
+  border: 1px solid var(--border2);
+  transition: color 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+.light-btn:hover,
+.light-btn.open {
+  color: var(--text);
+  border-color: var(--accent);
+}
+.light-btn.changed {
+  color: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft, transparent);
+}
+.light-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  width: 290px;
+  background: var(--panel);
+  border: 1px solid var(--border2);
+  border-radius: 8px;
+  padding: 10px;
+  box-shadow: 0 10px 32px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+  font-size: 11px;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.light-list {
+  display: grid;
+  gap: 1px;
+  max-height: min(60vh, 420px);
+  overflow-y: auto;
+}
+.light-item {
+  display: grid;
+  grid-template-columns: 16px 86px 1fr;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  padding: 5px 6px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.light-item:hover {
+  background: var(--panel2);
+}
+.light-item.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.light-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--accent) 0 45%, var(--buy) 45% 72%, var(--sell) 72%);
+  border: 1px solid var(--border2);
+}
+.light-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.light-hint {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.25;
+}
+.light-bright-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.light-bright-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+.light-bright-row b {
+  width: 38px;
+  text-align: right;
+}
+.light-presets {
+  display: flex;
+  gap: 4px;
+  margin-top: 6px;
+}
+.light-preset {
+  flex: 1;
+  height: 20px;
+  font-size: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel2);
+  color: var(--muted);
+  cursor: pointer;
+}
+.light-preset.on {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.light-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10px;
+}
+.light-reset {
+  height: 20px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border2);
+  background: var(--panel2);
+  color: var(--text);
+  cursor: pointer;
+}
+.light-reset:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
