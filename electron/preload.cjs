@@ -79,6 +79,7 @@ contextBridge.exposeInMainWorld('novus', {
     config: (patch) => call('hft:config', patch),
     deploy: (id) => call('hft:deploy', id),
     undeploy: (id) => call('hft:undeploy', id),
+    paperTop: (n) => call('hft:paperTop', n),
     toggle: (id, on) => call('hft:toggle', id, on),
     mode: (id, mode) => call('hft:mode', id, mode),
     arm: (on, secretId) => call('hft:arm', on, secretId),

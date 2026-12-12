@@ -821,6 +821,56 @@ export const PAPERS: Record<string, Paper> = {
     venue: 'Review of Financial Studies 25(5)',
     finding: 'VPIN, the order imbalance over equal-volume buckets, measures how toxic the flow is to market makers; it rose sharply before the 2010 flash crash.',
   },
+  // ----- the HFT desk, v2.11.1 families -----
+  nagel12: {
+    id: 'nagel12',
+    cite: 'Nagel (2012)',
+    title: 'Evaporating liquidity',
+    venue: 'Review of Financial Studies 25(7)',
+    finding: 'Short-term reversal returns are pay for providing liquidity: they rise when liquidity is scarce and volatility high, like the expected return of a market maker.',
+  },
+  bgpw04: {
+    id: 'bgpw04',
+    cite: 'Bouchaud, Gefen, Potters & Wyart (2004)',
+    title: 'Fluctuations and response in financial markets: the subtle nature of "random" price changes',
+    venue: 'Quantitative Finance 4(2)',
+    finding: 'A trade\'s impact on the price is mostly temporary and decays; prices stay close to a random walk only because order flow itself is long-lived.',
+  },
+  crs05: {
+    id: 'crs05',
+    cite: 'Chordia, Roll & Subrahmanyam (2005)',
+    title: 'Evidence on the speed of convergence to market efficiency',
+    venue: 'Journal of Financial Economics 76(2)',
+    finding: 'Order imbalances predict returns over the next minutes but not much beyond: the market takes a few minutes to absorb one-sided flow.',
+  },
+  bhr14: {
+    id: 'bhr14',
+    cite: 'Brogaard, Hendershott & Riordan (2014)',
+    title: 'High-frequency trading and price discovery',
+    venue: 'Review of Financial Studies 27(8)',
+    finding: 'High-frequency traders trade in the direction of lasting price changes and against temporary pricing errors, and their marketable orders forecast prices over seconds.',
+  },
+  chw09: {
+    id: 'chw09',
+    cite: 'Cao, Hansch & Wang (2009)',
+    title: 'The information content of an open limit-order book',
+    venue: 'Journal of Futures Markets 29(1)',
+    finding: 'The limit orders behind the best prices carry about a fifth of price discovery; imbalances deeper in the book predict short-term returns.',
+  },
+  cjr14: {
+    id: 'cjr14',
+    cite: 'Cartea, Jaimungal & Ricci (2014)',
+    title: 'Buy low, sell high: a high frequency trading perspective',
+    venue: 'SIAM Journal on Financial Mathematics 5(1)',
+    finding: 'A market maker who lets its quotes react to bursts of order flow and to adverse selection earns more than one who quotes symmetrically.',
+  },
+  glft13: {
+    id: 'glft13',
+    cite: 'Guéant, Lehalle & Fernandez-Tapia (2013)',
+    title: 'Dealing with the inventory risk: a solution to the market making problem',
+    venue: 'Mathematics and Financial Economics 7(4)',
+    finding: 'The optimal quotes of a market maker widen with volatility and risk aversion and lean against inventory, with closed-form approximations.',
+  },
 };
 
 export const paper = (id: string): Paper => PAPERS[id];

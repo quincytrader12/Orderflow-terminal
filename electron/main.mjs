@@ -1018,6 +1018,7 @@ function registerIpc() {
   handle('hft:config', (_e, patch) => desk().setConfig(patch ?? {}));
   handle('hft:deploy', (_e, id) => desk().deploy(String(id)));
   handle('hft:undeploy', (_e, id) => desk().undeploy(String(id)));
+  handle('hft:paperTop', (_e, n) => desk().paperTop(Number(n) || 12));
   handle('hft:toggle', (_e, id, on) => desk().toggle(String(id), Boolean(on)));
   handle('hft:mode', (_e, id, mode) => desk().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
   handle('hft:arm', (_e, on, secretId) => desk().arm(Boolean(on), secretId ? String(secretId) : ''));

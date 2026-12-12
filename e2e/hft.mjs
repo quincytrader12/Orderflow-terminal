@@ -81,14 +81,18 @@ try {
   await page.waitForFunction(() => document.querySelectorAll('[data-hft-cands] tbody tr').length > 0, null, { timeout: 90_000 });
   const rows = await page.locator('[data-hft-cands] tbody tr').count();
   expect(rows > 0, `the breeder found ${rows} strategies on the tape`);
-  const first = await page.locator('[data-hft-cands] tbody tr').first().innerText();
-  expect(/lead|Lead/.test(first), `the best one trades the leader’s lead (${first.replace(/\s+/g, ' ').slice(0, 120)})`);
+  // the edge planted in the test tape (the leader moves first) is among what it finds — with 15 families,
+  // another (a reversal, a trend) may rank above it on this synthetic tape
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-hft-cands] tbody tr')].some((r) => /\bLead/.test(r.textContent)), null, { timeout: 120_000 }).catch(() => undefined);
+  const leadRow = page.locator('[data-hft-cands] tbody tr', { hasText: /\bLead/ }).first();
+  const lead = (await leadRow.count()) ? await leadRow.innerText() : '';
+  expect(/\bLead/.test(lead), `it finds the leader’s lead planted in the tape (${lead.replace(/\s+/g, ' ').slice(0, 120)})`);
   await page.screenshot({ path: `${OUT}hft-desk.png` });
-  await page.locator('[data-hft-cands] tbody tr').first().click();
+  await leadRow.click();
   await page.waitForSelector('[data-hft-detail]', { timeout: 5000 });
   const detail = await page.locator('[data-hft-detail]').innerText();
   expect(/Win rate/i.test(detail) && /Sharpe/i.test(detail) && /drawdown/i.test(detail), 'its numbers like any other strategy: win rate, Sharpe, drawdown');
-  expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck/.test(detail), 'with the papers it is built on');
+  expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck|Nagel|Bouchaud|Chordia|Brogaard|Cao|Cartea|Guéant|Easley/.test(detail), 'with the papers it is built on');
   await page.screenshot({ path: `${OUT}hft-detail.png` });
   // good strategies go on paper by themselves: nobody has to be there to deploy them
   await page.waitForSelector('[data-hft-dep]', { timeout: 60_000 });
@@ -102,16 +106,42 @@ try {
   expect(/Before it is ready for live/.test(dep), 'what it still needs before it is ready for live');
   await page.locator('[data-hft-dep]').first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${OUT}hft-deployed.png` });
-  // blocks side by side, three to a row where the panel is wide enough (not one long column)
+  // chart windows side by side, four across like a multi-chart screen (fewer only in a narrow panel)
   const cols = await page.locator('.hft-deployed').evaluate((el) => ({ n: getComputedStyle(el).gridTemplateColumns.split(' ').length, w: el.clientWidth }));
-  expect(cols.n === (cols.w >= 3 * 320 + 28 ? 3 : cols.w >= 2 * 320 + 14 ? 2 : 1), `the strategies sit in rows of up to three (${cols.n} across in ${cols.w} px)`);
-  await page.locator('.hft-deployed').screenshot({ path: `${OUT}hft-deployed-grid.png` });
+  expect(cols.n === (cols.w >= 4 * 250 + 30 ? 4 : Math.max(1, Math.floor((cols.w + 10) / 260))), `the strategies sit in horizontal rows of four chart windows (${cols.n} across in ${cols.w} px)`);
+  // each a chart window: candles on a grid, an equity pane, a data panel
+  const win = await page.locator('[data-hft-dep]').first().evaluate((el) => ({ title: !!el.querySelector('.hft-win-title'), status: !!el.querySelector('.hft-win-status'), side: !!el.querySelector('[data-hft-record]') }));
+  expect(win.title && win.status && win.side, 'each strategy is a chart window: title bar, chart, data panel, status bar');
+  // its colours are the theme's: a new theme accent repaints the window at once (and is put back)
+  const repaint = await page.evaluate(() => {
+    const root = document.documentElement;
+    const was = root.style.getPropertyValue('--accent');
+    const coin = document.querySelector('[data-hft-dep] .hft-win-coin');
+    root.style.setProperty('--accent', 'rgb(1, 2, 3)');
+    const now = getComputedStyle(coin).color;
+    root.style.setProperty('--accent', was);
+    return now;
+  });
+  expect(repaint === 'rgb(1, 2, 3)', `the windows follow the terminal's theme colours (${repaint})`);
+  // the whole book in one strip, and the top 12 on paper at one click
+  const book = (await page.locator('[data-hft-book]').innerText()).toLowerCase();
+  expect(['strategies', 'trades', 'win rate', 'net', 'ready for live'].every((w) => book.includes(w)), 'one strip for the whole book: strategies, trades, win rate, net, ready for live');
+  const before = (await page.evaluate(() => window.novus.hft.state())).deployed.length;
+  await page.locator('[data-hft-top]').click();
+  await page.waitForFunction((n) => window.novus.hft.state().then((s) => s.deployed.length >= n), Math.min(12, before + 1), { timeout: 10_000 }).catch(() => undefined);
+  const after = await page.evaluate(() => window.novus.hft.state());
+  const order = ['bred', 'trained', 'holdout', 'pace', 'steady', 'costs', 'random', 'nudge', 'proof'];
+  const found = after.breeder.cands.filter((c) => order.indexOf(c.stage) >= order.indexOf(after.cfg.autoStage)).length;
+  expect(after.deployed.length >= Math.min(12, found) && after.deployed.every((d) => d.mode === 'paper') && after.armed === false, `“Load top 12 on paper”: ${after.deployed.length} on paper (of ${found} proven), none live`);
+  await page.waitForTimeout(3500);
+  await page.locator('.hft-deployed').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${OUT}hft-deployed-grid.png` });
   const st = await page.evaluate(() => window.novus.hft.state());
   expect(st.armed === false && st.deployed.length >= 1 && st.deployed.every((d) => d.mode === 'paper' && d.auto), `on paper, not armed: no real order can go out (${st.deployed.length} on paper)`);
   // the risk gate: the stacking limit, what HFT holds (orders on their way count), the delay measured to the exchange
   const gate = await page.locator('[data-hft-gate]').innerText();
   expect(/Stacking/.test(gate) && /HFT holds/.test(gate) && /Delay to Hyperliquid/.test(gate) && /assume/.test(gate), 'the risk gate shows the stacking limit, what HFT holds and the delay the tests assume');
-  expect(st.latency && Number.isFinite(st.latency.used) && st.exposure && st.trialRules?.judge > 0 && st.gate.cfg.sameDir >= 1, `the desk reports its delay (${st.latency?.used} ms assumed), exposure and trial rules`);
+  expect(st.latency && Number.isFinite(st.latency.used) && st.exposure && st.trialRules?.judge > 0 && st.gate.cfg.sameDir >= 0 && st.gate.cfg.perMin >= 300, `the desk reports its delay (${st.latency?.used} ms assumed), exposure and trial rules`);
   const ch = await page.evaluate((id) => window.novus.hft.chart(id, 15), st.deployed[0].id);
   expect(Array.isArray(ch.prices) && Array.isArray(ch.trades) && ch.life.trades === 0, 'the chart data comes from the desk (no live feed here: no prices yet)');
   step('back to the candle strategies');

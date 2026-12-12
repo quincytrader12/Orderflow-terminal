@@ -250,6 +250,62 @@ describe('the families', () => {
   });
 });
 
+describe('the v2.11.1 families read the tick as their papers say', () => {
+  // a stand-in for the tick state: only the numbers the families read
+  const st = (o = {}) => ({ sigmaBps: 1, vpin: 0.5, imb1: 0, imb5: 0, microBps: 0, spreadBps: 1, gapBps: 0, mid: 100, bid: 99.99, ask: 100.01, retBps: () => 0, flowImb: () => 0, ofiZ: () => 0, leadRetBps: () => 0, leadAge: () => 100, ...o });
+  const F = FAMILIES;
+  it('overshoot reversal fades a move far beyond the volatility, pushed by takers', () => {
+    const p = { w: 0, z: 2, taker: 1, f: 0.5 };
+    expect(F.revert.wish(st({ retBps: () => 10, flowImb: () => 0.8 }), p, 0)).toBe(-1);
+    expect(F.revert.wish(st({ retBps: () => 10, flowImb: () => 0.1 }), p, 0)).toBe(0);
+    expect(F.revert.wish(st({ retBps: () => 2 }), p, 0)).toBe(0);
+  });
+  it('micro trend goes with a move the last seconds and the flow agree with', () => {
+    const p = { w: 1, z: 1.5, r: 1, fl: 1 };
+    expect(F.tsmom.wish(st({ retBps: (ms) => (ms === 3000 ? -2 : -20), flowImb: () => -0.4 }), p, 0)).toBe(-1);
+    expect(F.tsmom.wish(st({ retBps: (ms) => (ms === 3000 ? 2 : -20), flowImb: () => -0.4 }), p, 0)).toBe(0);
+  });
+  it('toxic flow follows one-sided flow only when VPIN is high', () => {
+    const p = { v: 0.6, f: 0.5, h: 1, ofi: 0 };
+    expect(F.toxic.wish(st({ vpin: 0.7, flowImb: () => 0.7 }), p, 0)).toBe(1);
+    expect(F.toxic.wish(st({ vpin: 0.4, flowImb: () => 0.7 }), p, 0)).toBe(0);
+  });
+  it('deep-book pressure trades toward the thin side unless the best queue is strongly against it', () => {
+    const p = { th: 0.4, x: 0.2, ofi: 0 };
+    expect(F.depth.wish(st({ imb5: -0.6, imb1: 0 }), p, 0)).toBe(-1);
+    expect(F.depth.wish(st({ imb5: -0.6, imb1: 0.5 }), p, 0)).toBe(0);
+  });
+  it('impact fade trades against an extreme imbalance that already moved the price', () => {
+    const p = { h: 0, k: 3, m: 2 };
+    expect(F.ofirev.wish(st({ ofiZ: () => 4, retBps: () => 3 }), p, 0)).toBe(-1);
+    expect(F.ofirev.wish(st({ ofiZ: () => 4, retBps: () => 0.5 }), p, 0)).toBe(0);
+  });
+  it('lone move trades back a move the leader did not make, and gets out once they line up', () => {
+    const p = { w: 1, m: 2, q: 0.3, close: 0.3 };
+    expect(F.lone.wish(st({ retBps: () => 4, leadRetBps: () => 0.2, gapBps: -3 }), p, 0)).toBe(-1);
+    expect(F.lone.wish(st({ retBps: () => 4, leadRetBps: () => 3, gapBps: -1 }), p, 0)).toBe(0);
+    expect(F.lone.wish(st({ retBps: () => 4, leadRetBps: () => 0, gapBps: -3, leadAge: () => 5000 }), p, 0)).toBe(0);
+    expect(F.lone.out(st({ gapBps: -0.2 }), p, -1)).toBe(true);
+    expect(F.lone.out(st({ gapBps: -3 }), p, -1)).toBe(false);
+  });
+  it('leader move + our flow joins the catch-up while the gap is still open', () => {
+    const p = { lag: 1, r: 2, k: 1, g: 1 };
+    expect(F.leadflow.wish(st({ leadRetBps: () => 3, gapBps: 2, ofiZ: () => 1.5 }), p, 0)).toBe(1);
+    expect(F.leadflow.wish(st({ leadRetBps: () => 3, gapBps: 0.2, ofiZ: () => 1.5 }), p, 0)).toBe(0);
+  });
+  it('flow-aware market making widens with volatility, leans with the flow and steps away from toxic flow', () => {
+    const p = { half: 1, vk: 1, lean: 1, vpin: 0.8 };
+    const calm = F.mmflow.quotes(st({ sigmaBps: 0 }), p);
+    const wild = F.mmflow.quotes(st({ sigmaBps: 3 }), p);
+    expect(wild.ask - wild.bid).toBeGreaterThan(calm.ask - calm.bid);
+    const up = F.mmflow.quotes(st({ ofiZ: () => 2 }), p);
+    // flow pushing up: the offer (the side that would be run over) steps further away
+    expect(up.ask).toBeGreaterThan(calm.ask);
+    expect(F.mmflow.quotes(st({ ofiZ: () => -2 }), p).bid).toBeLessThan(calm.bid);
+    expect(F.mmflow.quotes(st({ vpin: 0.9 }), p)).toBeNull();
+  });
+});
+
 describe('the replay and the gauntlet', () => {
   it('finds the leader–lag edge planted in the tape, and the rest of the gauntlet holds', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'hft-'));

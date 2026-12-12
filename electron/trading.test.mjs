@@ -212,6 +212,15 @@ describe('CcxtService trading', () => {
     const small = { ...order, size: 50, leverage: undefined };
     await svc.placeOrder(id, small);
     await expect(svc.placeOrder(id, small)).rejects.toThrow(/1 per minute/);
+    // the HFT desk's orders passed its own risk gate: the ticket's manual limits do not hold them back
+    await svc.placeOrder(id, small, { hft: true });
+    await svc.placeOrder(id, small, { hft: true });
+    svc.setLimits({ maxOrderUsd: 1 });
+    await svc.placeOrder(id, small, { hft: true });
+    await expect(svc.placeOrder(id, small)).rejects.toThrow(/above your cap/);
+    // a request from the window (the order ticket) cannot claim to be HFT: the flag is not part of the order
+    await expect(svc.placeOrder(id, { ...small, hft: true })).rejects.toThrow(/above your cap/);
+    svc.setLimits({ maxOrderUsd: 1000 });
     const before = svc.privateExchange(id);
     vault.save({ id, label: 'Test', kind: 'exchange', exchange: 'fakeex', fields: { apiKey: 'k2' } });
     expect(svc.privateExchange(id)).toBe(before);

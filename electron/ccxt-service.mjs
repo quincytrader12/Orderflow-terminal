@@ -938,7 +938,12 @@ export class CcxtService {
     }
   }
 
-  async placeOrder(secretId, req) {
+  /**
+   * opts.hft (the HFT desk only — never from the renderer): the order already passed the desk's own risk
+   * gate, so the ticket's manual limits (the $ cap and orders a minute) do not hold it back.
+   */
+  async placeOrder(secretId, req, opts = {}) {
+    const hft = opts?.hft === true;
     const row = { action: 'place', secretId, symbol: req?.symbol, side: req?.side, type: req?.type, status: 'rejected' };
     try {
       const s = this.tradingKey(secretId);
@@ -964,7 +969,7 @@ export class CcxtService {
         refPrice: price,
         quoteUsd,
         limits,
-        capExempt,
+        capExempt: capExempt || hft,
         amountToPrecision: (x) => Number(ex.amountToPrecision(req.symbol, x)),
         priceToPrecision: (x) => Number(ex.priceToPrecision(req.symbol, x)),
       });
@@ -977,7 +982,7 @@ export class CcxtService {
       }
       Object.assign(row, { amount: o.amount, price: o.price, triggerPrice: o.params.triggerPrice, notionalUsd: o.notionalUsd });
       // orders that only reduce risk are never held back by the rate limit
-      if (!o.params.reduceOnly && !capExempt) this.gate.take(limits.maxOrdersPerMinute);
+      if (!o.params.reduceOnly && !capExempt && !hft) this.gate.take(limits.maxOrdersPerMinute);
       if (req.leverage) await this.applyLeverage(ex, req.leverage, market);
       row.status = 'error';
       const res = await ex.createOrder(o.symbol, o.type, o.side, o.amount, o.price, o.params);

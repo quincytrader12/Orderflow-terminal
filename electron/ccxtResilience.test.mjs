@@ -6,6 +6,7 @@ import { CcxtService, deadline } from './ccxt-service.mjs';
 const HOUR = 3_600_000;
 const never = () => new Promise(() => {});
 
+// (the newest candle a minute into the current hour: the clock ticking during a test never asks for one more page)
 /** a fake exchange library; `script` decides, per connection (k) and attempt, what the exchange does */
 function fakeLib(script) {
   let made = 0;
@@ -31,7 +32,7 @@ function fakeLib(script) {
       return 3600;
     }
     fetchOHLCV(symbol, tf, since) {
-      return script.candles ? script.candles(this.k) : [[Date.now() - 2 * HOUR, 1, 2, 0.5, 1.5, 10], [Date.now() - HOUR, 1.5, 2, 1, 1.8, 12]];
+      return script.candles ? script.candles(this.k) : [[Date.now() - 2 * HOUR, 1, 2, 0.5, 1.5, 10], [Date.now() - HOUR + 60_000, 1.5, 2, 1, 1.8, 12]];
     }
     fetchTicker() {
       return { last: 1 };
@@ -115,7 +116,7 @@ describe('history from an exchange that stalls or fails', () => {
       }
       fetchOHLCV(symbol, tf, since, limit) {
         limits.push(limit);
-        return [[Date.now() - 2 * HOUR, 1, 2, 0.5, 1.5, 10], [Date.now() - HOUR, 1.5, 2, 1, 1.8, 12]];
+        return [[Date.now() - 2 * HOUR, 1, 2, 0.5, 1.5, 10], [Date.now() - HOUR + 60_000, 1.5, 2, 1, 1.8, 12]];
       }
     }
     const svc = new CcxtService({ list: () => [] }, { lib: { hyperliquid: Hl, fakex: f.lib.fakex, pro: {} } });

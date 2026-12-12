@@ -38,6 +38,13 @@ export const BIASES = ['none', 'emapull@1m', 'vwapband@1m', 'donchian@1m', 'macd
 const sgn = (x) => (x > 0 ? 1 : x < 0 ? -1 : 0);
 const HL_WORD = ['1 s', '3 s', '10 s', '30 s'];
 const LAG_MS = [250, 500, 1000, 2000];
+const REV_MS = [5000, 15_000, 60_000];
+const REV_WORD = ['5 s', '15 s', '1 minute'];
+// the mid is kept for 3 minutes: the longest window stays inside it
+const MOM_MS = [15_000, 60_000, 170_000];
+const MOM_WORD = ['15 s', '1 minute', '3 minutes'];
+const LONE_MS = [1000, 3000, 10_000];
+const LONE_WORD = ['1 s', '3 s', '10 s'];
 
 export const FAMILIES = {
   ofi: {
@@ -148,6 +155,144 @@ export const FAMILIES = {
       return { bid, ask };
     },
     rule: (p) => `quotes ${p.half.toFixed(1)} bps either side of the ${p.micro ? 'microprice' : 'mid'}, leaning ${p.skew.toFixed(1)} bps against inventory, pulled when VPIN > ${p.vpin.toFixed(2)}`,
+  },
+  // ----- v2.11.1: more research, the same tick features (no extra memory) -----
+  revert: {
+    name: 'Overshoot reversal (pay for liquidity)',
+    short: 'Revert',
+    papers: ['nagel12', 'bbd22', 'bgpw04'],
+    plain: 'A move far bigger than the coin’s volatility allows, pushed by impatient takers, is partly given back: whoever stands in the way is paid for the liquidity. Fade the overshoot.',
+    space: { w: [0, 2, 1], z: [1.5, 5, 0.1], taker: [0, 1, 1], f: [0.2, 0.9, 0.05] },
+    wish: (s, p, t) => {
+      const W = REV_MS[p.w];
+      const sig = s.sigmaBps;
+      if (!(sig > 0)) return 0;
+      const z = s.retBps(W, t) / (sig * Math.sqrt(W / 1000));
+      if (Math.abs(z) < p.z) return 0;
+      const d = sgn(z);
+      return p.taker && s.flowImb(1) * d < p.f ? 0 : -d;
+    },
+    rule: (p) => `the price moved ${p.z.toFixed(1)}× what its volatility allows over ${REV_WORD[p.w]}${p.taker ? `, ${(p.f * 100).toFixed(0)} % of it aggressive takers` : ''} — trade against the overshoot`,
+  },
+  tsmom: {
+    name: 'Micro trend (flow that keeps coming)',
+    short: 'Trend',
+    papers: ['crs05', 'bhr14', 'mop12'],
+    plain: 'Order imbalances carry on for minutes before the price has fully absorbed them. When the longer move and the last seconds point the same way, and the flow agrees, go with it.',
+    space: { w: [0, 2, 1], z: [1, 4, 0.1], r: [0, 4, 0.1], fl: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const W = MOM_MS[p.w];
+      const sig = s.sigmaBps;
+      if (!(sig > 0)) return 0;
+      const z = s.retBps(W, t) / (sig * Math.sqrt(W / 1000));
+      if (Math.abs(z) < p.z) return 0;
+      const d = sgn(z);
+      if (s.retBps(3000, t) * d < p.r) return 0;
+      return p.fl && s.flowImb(2) * d <= 0 ? 0 : d;
+    },
+    rule: (p) => `a ${p.z.toFixed(1)}σ move over ${MOM_WORD[p.w]} with the last 3 s ≥ ${p.r.toFixed(1)} bps the same way${p.fl ? ' and the trade flow agreeing' : ''} — go with it`,
+  },
+  toxic: {
+    name: 'Toxic flow (follow the informed)',
+    short: 'Toxic',
+    papers: ['elo12', 'cs04'],
+    plain: 'When VPIN says the flow is unusually one-sided, informed traders are at work and market makers back away. Trade in the direction of that flow before the price finishes moving.',
+    space: { v: [0.3, 0.95, 0.05], f: [0.3, 0.95, 0.05], h: [0, 2, 1], ofi: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const v = s.vpin;
+      if (!(v >= p.v)) return 0;
+      const f = s.flowImb(p.h);
+      if (Math.abs(f) < p.f) return 0;
+      const d = sgn(f);
+      return p.ofi && s.ofiZ(0, t) * d <= 0 ? 0 : d;
+    },
+    rule: (p) => `VPIN ≥ ${p.v.toFixed(2)} and ${(p.f * 100).toFixed(0)} % one-sided trade flow over ${HL_WORD[p.h]}${p.ofi ? ', the book flow agreeing' : ''} — follow the flow`,
+  },
+  depth: {
+    name: 'Deep-book pressure',
+    short: 'Depth',
+    papers: ['chw09', 'gb16'],
+    plain: 'The size waiting behind the best prices carries information too: a book much heavier on one side over its five best levels pushes the price toward the thin side, even before the best queue shows it.',
+    space: { th: [0.15, 0.9, 0.05], x: [0, 0.6, 0.05], ofi: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const q = s.imb5;
+      if (Math.abs(q) < p.th) return 0;
+      const d = sgn(q);
+      if (s.imb1 * d < -p.x) return 0;
+      return p.ofi && s.ofiZ(1, t) * d < 0 ? 0 : d;
+    },
+    rule: (p) => `the 5 best levels ${(p.th * 100).toFixed(0)} % heavier on one side, the best queue not against it by more than ${(p.x * 100).toFixed(0)} %${p.ofi ? ', book flow not against it' : ''}`,
+  },
+  ofirev: {
+    name: 'Impact overshoot fade',
+    short: 'Impact',
+    papers: ['bgpw04', 'cks14'],
+    plain: 'Most of a burst of order flow’s price impact is temporary. When an extreme imbalance has already pushed the price hard in seconds, part of that move comes back — fade it.',
+    space: { h: [0, 1, 1], k: [2.5, 6, 0.1], m: [0.5, 8, 0.1] },
+    wish: (s, p, t) => {
+      const z = s.ofiZ(p.h, t);
+      if (Math.abs(z) < p.k) return 0;
+      const d = sgn(z);
+      return s.retBps(3000, t) * d >= p.m ? -d : 0;
+    },
+    rule: (p) => `order-flow imbalance over ${HL_WORD[p.h]} beyond ${p.k.toFixed(1)}σ that already moved the price ≥ ${p.m.toFixed(1)} bps in 3 s — fade the temporary impact`,
+  },
+  lone: {
+    name: 'Lone move (the leader did not follow)',
+    short: 'Lone',
+    papers: ['hb95', 'bhr14'],
+    lead: true,
+    plain: 'New information shows up on the leading market first. A move on our market that the leader did not make is noise, not news — trade it back, and get out once the two line up again.',
+    space: { w: [0, 2, 1], m: [0.5, 8, 0.1], q: [0, 0.6, 0.05], close: [0, 0.8, 0.1] },
+    wish: (s, p, t) => {
+      if (s.leadAge(t) > 1500) return 0;
+      const W = LONE_MS[p.w];
+      const m = s.retBps(W, t);
+      if (Math.abs(m) < p.m) return 0;
+      if (Math.abs(s.leadRetBps(W, t)) > p.q * Math.abs(m)) return 0;
+      // the gap must agree: the leader is now on the far side of us
+      return s.gapBps * m < 0 ? -sgn(m) : 0;
+    },
+    out: (s, p, dir) => s.gapBps * dir <= p.close * p.m,
+    rule: (p) => `our price moved ≥ ${p.m.toFixed(1)} bps over ${LONE_WORD[p.w]} while the leader (Binance) moved under ${(p.q * 100).toFixed(0)} % of that — trade it back; out once the gap is under ${(p.close * 100).toFixed(0)} % of the move`,
+  },
+  leadflow: {
+    name: 'Leader move + our flow',
+    short: 'LeadFlow',
+    papers: ['hb95', 'ms20', 'cks14'],
+    lead: true,
+    plain: 'The leader has moved and the first takers on our market are already leaning the same way: the catch-up has started and has room to run. Join it before the gap closes.',
+    space: { lag: [0, 3, 1], r: [0.3, 8, 0.1], k: [0.5, 3, 0.1], g: [0, 4, 0.1] },
+    wish: (s, p, t) => {
+      if (s.leadAge(t) > 1500) return 0;
+      const lr = s.leadRetBps(LAG_MS[p.lag], t);
+      if (Math.abs(lr) < p.r) return 0;
+      const d = sgn(lr);
+      if (s.gapBps * d < p.g) return 0;
+      return s.ofiZ(0, t) * d >= p.k ? d : 0;
+    },
+    rule: (p) => `the leader (Binance) moved ≥ ${p.r.toFixed(1)} bps in ${LAG_MS[p.lag]} ms, still ${p.g.toFixed(1)} bps ahead of us, and our order flow ≥ ${p.k.toFixed(1)}σ the same way`,
+  },
+  mmflow: {
+    name: 'Flow-aware market making',
+    short: 'FlowMM',
+    papers: ['cjr14', 'glft13'],
+    mm: true,
+    plain: 'Quote both sides, but wider when the market is volatile and leaning toward where the order flow is pushing, so the side that would be run over is further away. Pull the quotes when the flow turns toxic.',
+    space: { half: [0.3, 6, 0.1], vk: [0, 2, 0.1], lean: [0, 2, 0.1], vpin: [0.3, 0.95, 0.05] },
+    wish: () => 0,
+    quotes: (s, p) => {
+      const v = s.vpin;
+      if (Number.isFinite(v) && v > p.vpin) return null;
+      const sig = s.sigmaBps > 0 ? s.sigmaBps : 0;
+      // Guéant, Lehalle & Fernandez-Tapia (2013): the spread widens with volatility
+      const half = p.half + p.vk * sig;
+      // Cartea, Jaimungal & Ricci (2014): the quotes lean with the order flow
+      const lean = Math.max(-3, Math.min(3, s.ofiZ(1))) * p.lean;
+      const fair = s.mid * (1 + lean / 1e4);
+      return { bid: Math.min(s.bid, fair * (1 - half / 1e4)), ask: Math.max(s.ask, fair * (1 + half / 1e4)) };
+    },
+    rule: (p) => `quotes ${p.half.toFixed(1)} bps + ${p.vk.toFixed(1)}× the volatility either side of the mid, leaning ${p.lean.toFixed(1)} bps per σ of order flow, pulled when VPIN > ${p.vpin.toFixed(2)}`,
   },
 };
 export const FAMILY_IDS = Object.keys(FAMILIES);

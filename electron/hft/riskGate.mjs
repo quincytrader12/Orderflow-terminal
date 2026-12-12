@@ -14,30 +14,35 @@
 // The kill switch: one call stops new orders, cancels what rests and closes every HFT position. It
 // also fires by itself when the day's loss limit is hit or orders keep failing.
 
+// 0 turns a cap off (all but the order size, the band, stale data and the failure count): v2.11.1 lets
+// the desk run its top 12 at full size without throttles standing in the way.
 export const GATE_DEFAULTS = {
   /** dollars in one order */
   orderUsd: 25,
-  /** dollars held on one coin / on every coin together */
-  coinUsd: 50,
-  grossUsd: 100,
-  /** new orders a minute */
-  perMin: 30,
+  /** dollars held on one coin / on every coin together: room for the top 12 at full size */
+  coinUsd: 150,
+  grossUsd: 300,
+  /** new orders a minute (market making sends many) */
+  perMin: 600,
   /** a limit price within this many bps of the mid (closing: three times this) */
   bandBps: 8,
   /** stop for the day once the HFT loss reaches this, dollars */
-  dayLossUsd: 10,
-  /** losing trades in a row → a pause */
-  streak: 6,
+  dayLossUsd: 50,
+  /** losing trades in a row → a pause (0: off — a run of losses is normal at hundreds of trades a day) */
+  streak: 0,
   pauseMin: 15,
   /** the book is older than this: stale */
   staleMs: 2000,
-  /** a spread wider than this: no new trade */
-  maxSpreadBps: 6,
+  /** a spread wider than this: no new trade (each strategy also has its own) */
+  maxSpreadBps: 20,
   /** orders that fail in a row before the kill switch fires */
   maxErrors: 5,
-  /** live HFT strategies holding (or entering) one coin in one direction at once — no stacking on one signal */
-  sameDir: 1,
+  /** live HFT strategies holding (or entering) one coin in one direction at once (0: off — the dollar caps bound it) */
+  sameDir: 0,
 };
+
+/** the defaults before v2.11.1: a saved setting still at one of these moves to the new default */
+export const GATE_OLD_DEFAULTS = { coinUsd: 50, grossUsd: 100, perMin: 30, dayLossUsd: 10, streak: 6, maxSpreadBps: 6, sameDir: 1 };
 
 const DAY = 86_400_000;
 
@@ -90,12 +95,12 @@ export class RiskGate {
       if (m.spreadBps > c.maxSpreadBps) return no('data', `spread ${m.spreadBps.toFixed(1)} bps — over ${c.maxSpreadBps}`);
       if (o.usd > c.orderUsd * 1.0001) return no('size', `$${o.usd.toFixed(2)} order — over the $${c.orderUsd} cap`);
       const after = (pos?.coinUsd ?? 0) + (o.side === 'buy' ? o.usd : -o.usd);
-      if (Math.abs(after) > c.coinUsd * 1.0001) return no('position', `$${Math.abs(after).toFixed(0)} on ${o.coin} after it — over the $${c.coinUsd} cap`);
-      if ((pos?.grossUsd ?? 0) + o.usd > c.grossUsd * 1.0001) return no('position', `$${((pos?.grossUsd ?? 0) + o.usd).toFixed(0)} held across coins after it — over the $${c.grossUsd} cap`);
-      if (this.dayPnl <= -c.dayLossUsd) return no('loss', `today's HFT result is $${this.dayPnl.toFixed(2)} — the $${c.dayLossUsd} day limit is reached`);
+      if (c.coinUsd > 0 && Math.abs(after) > c.coinUsd * 1.0001) return no('position', `$${Math.abs(after).toFixed(0)} on ${o.coin} after it — over the $${c.coinUsd} cap`);
+      if (c.grossUsd > 0 && (pos?.grossUsd ?? 0) + o.usd > c.grossUsd * 1.0001) return no('position', `$${((pos?.grossUsd ?? 0) + o.usd).toFixed(0)} held across coins after it — over the $${c.grossUsd} cap`);
+      if (c.dayLossUsd > 0 && this.dayPnl <= -c.dayLossUsd) return no('loss', `today's HFT result is $${this.dayPnl.toFixed(2)} — the $${c.dayLossUsd} day limit is reached`);
       if (t < this.pausedUntil) return no('loss', `${c.streak} losing trades in a row — paused until ${new Date(this.pausedUntil).toLocaleTimeString()}`);
       this.sent = this.sent.filter((x) => t - x < 60_000);
-      if (this.sent.length >= c.perMin) return no('rate', `${c.perMin} orders in the last minute — the cap`);
+      if (c.perMin > 0 && this.sent.length >= c.perMin) return no('rate', `${c.perMin} orders in the last minute — the cap`);
       this.sent.push(t);
     }
     this.passed++;
@@ -108,11 +113,11 @@ export class RiskGate {
     this.rollDay(t);
     this.dayPnl += usd;
     this.lossRun = usd < 0 ? this.lossRun + 1 : 0;
-    if (this.lossRun >= this.cfg.streak) {
+    if (this.cfg.streak > 0 && this.lossRun >= this.cfg.streak) {
       this.pausedUntil = t + this.cfg.pauseMin * 60_000;
       this.lossRun = 0;
     }
-    if (this.dayPnl <= -this.cfg.dayLossUsd && !this.killed) return { kill: `the day's HFT loss reached $${(-this.dayPnl).toFixed(2)}` };
+    if (this.cfg.dayLossUsd > 0 && this.dayPnl <= -this.cfg.dayLossUsd && !this.killed) return { kill: `the day's HFT loss reached $${(-this.dayPnl).toFixed(2)}` };
     return null;
   }
 

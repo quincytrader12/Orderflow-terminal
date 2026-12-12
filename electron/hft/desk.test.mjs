@@ -2,11 +2,11 @@
 // live feed on paper, real orders go out only when set to live AND armed, through the risk gate, and
 // the kill switch closes everything.
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HftDesk, liveCapable } from './desk.mjs';
-import { RiskGate } from './riskGate.mjs';
+import { GATE_DEFAULTS, RiskGate } from './riskGate.mjs';
 import { listTapes } from './tape.mjs';
 
 function fakeEx() {
@@ -420,6 +420,8 @@ describe('live resting orders (maker entries, resting targets, market making)', 
       { id: 'a', ...ALWAYS, p: { ...ALWAYS.p, hold: 30, tp: 50, sl: 50 } },
       { id: 'b', ...ALWAYS, p: { ...ALWAYS.p, hold: 30, tp: 50, sl: 50 } },
     ]);
+    // the stacking cap is off by default (0): set to one
+    desk.setConfig({ gate: { sameDir: 1 } });
     for (let i = 0; i < 10; i++) await step();
     const ins = ['a', 'b'].filter((id) => desk.runners.get(id).state === 'in');
     expect(ins.length).toBe(1);
@@ -553,12 +555,17 @@ describe('the charts while the live feed is down (v2.11.1)', () => {
     // no live prices: the feed never opened
     ex.subs.get('hft:ETH').emit({ kind: 'status', state: 'error', error: 'Connection timed out' });
     const t = now();
-    c.m1 = Array.from({ length: 40 }, (_, i) => ({ time: t - (40 - i) * 60_000, open: 100, high: 101, low: 99, close: 100 + i / 10, volume: 1, buyVolume: 0.5 }));
+    c.m1 = Array.from({ length: 40 }, (_, i) => ({ time: t - (40 - i) * 60_000, open: 100 + i / 10 - 0.05, high: 100 + i / 10 + 0.5, low: 100 + i / 10 - 0.5, close: 100 + i / 10, volume: 1, buyVolume: 0.5 }));
     const ch = desk.chart('c1', 30);
     expect(ch.source).toBe('minute');
     expect(ch.prices.length).toBeGreaterThanOrEqual(30);
     expect(ch.prices.every((p) => p[0] <= t)).toBe(true);
     expect(ch.feed).toEqual({ state: 'error', error: 'Connection timed out' });
+    // its candles are the exchange's own 1-minute candles
+    expect(ch.barMs).toBe(60_000);
+    expect(ch.bars.length).toBeGreaterThanOrEqual(30);
+    expect(ch.bars[0]).toHaveLength(5);
+    expect(ch.bars.every(([, o, h, l, c]) => h >= Math.max(o, c) && l <= Math.min(o, c))).toBe(true);
     await desk.stop();
   });
 
@@ -594,10 +601,106 @@ describe('the risk gate', () => {
     // closing always passes (a wide band, no size or loss gate)
     expect(g.check({ coin: 'ETH', side: 'sell', usd: 500, price: 99.85, closing: true }, m, {}).ok).toBe(true);
   });
+
+  it('a cap set to 0 is off: no orders-a-minute cap, no position caps, no losing-run pause, no day stop', () => {
+    let t = 0;
+    const g = new RiskGate({ orderUsd: 25, coinUsd: 0, grossUsd: 0, perMin: 0, dayLossUsd: 0, streak: 0 }, { now: () => t });
+    for (let i = 0; i < 2000; i++) expect(g.check({ coin: 'ETH', side: 'buy', usd: 25, price: 100.05 }, m, { coinUsd: 1e6, grossUsd: 1e6 }).ok).toBe(true);
+    for (let i = 0; i < 50; i++) expect(g.result(-5)).toBe(null);
+    expect(g.check({ coin: 'ETH', side: 'buy', usd: 25, price: 100.05 }, m, {}).ok).toBe(true);
+    // what stays: the order size, the band and stale data
+    expect(g.check({ coin: 'ETH', side: 'buy', usd: 30, price: 100.05 }, m, {}).gate).toBe('size');
+    expect(g.check({ coin: 'ETH', side: 'buy', usd: 20, price: 101 }, m, {}).gate).toBe('band');
+    expect(g.check({ coin: 'ETH', side: 'buy', usd: 20, price: 100.05 }, { ...m, bookAge: 5000 }, {}).gate).toBe('data');
+  });
+
+  it('room for the top 12 by default, and saved settings still at the old defaults move to the new ones', () => {
+    expect(GATE_DEFAULTS.grossUsd).toBeGreaterThanOrEqual(12 * GATE_DEFAULTS.orderUsd);
+    expect(GATE_DEFAULTS.perMin).toBeGreaterThanOrEqual(300);
+    expect(GATE_DEFAULTS.streak).toBe(0);
+    const { dir } = mkDesk();
+    writeFileSync(join(dir, 'desk.json'), JSON.stringify({ v: 1, cfg: { gate: { perMin: 30, coinUsd: 50, grossUsd: 100, dayLossUsd: 25, streak: 6, sameDir: 1 } } }));
+    const d2 = new HftDesk({ ccxt: fakeEx(), dir, now: () => 0, makeWorker: null });
+    expect(d2.cfg.gate).toMatchObject({ perMin: GATE_DEFAULTS.perMin, coinUsd: GATE_DEFAULTS.coinUsd, grossUsd: GATE_DEFAULTS.grossUsd, streak: 0, sameDir: 0 });
+    // one you set yourself stays
+    expect(d2.cfg.gate.dayLossUsd).toBe(25);
+  });
 });
 
 describe('the desk on its own: good strategies go on paper, the ready ones are offered', () => {
   const cand = (id, stage, extra = {}) => ({ id, fam: 'qimb', coin: 'ETH', p: { ...ALWAYS.p, tp: 20, sl: 30, hold: 30 }, name: `S ${id}`, rule: 'r', stage, oos: { trades: 80, perDay: 120, avgNet: 4, winRate: 0.6, t: 3, pf: 1.5 }, ...extra });
+
+  it('loads the top 12 on paper at one click: only proven ones, the best first, varied, never one you removed, never live', async () => {
+    const { desk } = mkDesk();
+    desk.start();
+    desk.cfg.autoPaper = false;
+    const fams = ['qimb', 'ofi', 'depth', 'revert', 'toxic'];
+    desk.breed.ETH = {
+      tried: 100,
+      // 16 proven (k0…k15, the best first), then 4 that did not get far enough through the gauntlet
+      cands: Array.from({ length: 20 }, (_, i) => cand(`k${i}`, i < 2 ? 'proof' : i < 16 ? 'nudge' : 'random', { fam: fams[i % 5], oos: { trades: 80, perDay: 120, avgNet: 4, winRate: 0.6, t: 12 - i * 0.5, pf: 1.5 } })),
+    };
+    desk.retired.push('k0');
+    expect(() => new (desk.constructor)({ ccxt: desk.ccxt, dir: desk.dir, now: desk.now, makeWorker: null }).paperTop(12)).toThrow(/no strategy has passed the gauntlet/);
+    desk.deploy('k3');
+    const st = desk.paperTop(12);
+    const ids = st.deployed.map((d) => d.id);
+    // the top 12: yours (k3, in the top) and 11 of the desk's own
+    expect(ids).toHaveLength(12);
+    expect(st.deployed.filter((d) => d.auto)).toHaveLength(11);
+    expect(ids).not.toContain('k0');
+    expect(ids).toContain('k1');
+    expect(ids).toContain('k3');
+    for (const weak of ['k16', 'k17', 'k18', 'k19']) expect(ids).not.toContain(weak);
+    expect(st.deployed.every((d) => d.mode === 'paper')).toBe(true);
+    expect(desk.armed).toBe(false);
+    expect(desk.cfg.autoMax).toBe(12);
+    // again: nothing more to add
+    expect(desk.paperTop(12).deployed).toHaveLength(12);
+    expect(desk.autoPaper()).toEqual([]);
+    expect(desk.notes.some((n) => /top 12 are already on paper/.test(n.text))).toBe(true);
+    await desk.stop();
+  });
+
+  it('keeps only the fittest: a newcomer swaps in only when clearly stronger than the weakest, after its grace time, one at a time', async () => {
+    const { desk, tick } = mkDesk();
+    desk.start();
+    desk.cfg.autoMax = 3;
+    const t = (v, avg = 4) => ({ trades: 80, perDay: 120, avgNet: avg, winRate: 0.6, t: v, pf: 1.5 });
+    desk.breed.ETH = { tried: 100, cands: [cand('a', 'nudge', { oos: t(6) }), cand('b', 'nudge', { fam: 'ofi', oos: t(5) }), cand('c', 'nudge', { fam: 'depth', oos: t(3) })] };
+    expect(desk.autoPaper().map((x) => x.id)).toEqual(['a', 'b', 'c']);
+    // a slightly better one: not enough to take a place (3 × 1.25 + 0.5 = 4.25)
+    desk.breed.ETH.cands.push(cand('d', 'nudge', { fam: 'toxic', oos: t(4) }));
+    tick(3 * 3_600_000);
+    expect(desk.swapWeakest()).toBeNull();
+    // clearly stronger, but less per trade: no
+    desk.breed.ETH.cands.push(cand('e', 'nudge', { fam: 'revert', oos: t(9, 2) }));
+    expect(desk.swapWeakest()).toBeNull();
+    // clearly stronger, not as far through the gauntlet: no
+    desk.breed.ETH.cands.push(cand('f', 'random', { fam: 'tsmom', oos: t(9) }));
+    expect(desk.swapWeakest()).toBeNull();
+    // clearly stronger and proven: it takes the weakest's place
+    desk.breed.ETH.cands.push(cand('g', 'proof', { fam: 'lone', oos: t(8) }));
+    const sw = desk.swapWeakest();
+    expect(sw?.in.id).toBe('g');
+    expect(sw?.out.id).toBe('c');
+    expect(desk.deployed.map((d) => d.id).sort()).toEqual(['a', 'b', 'g']);
+    expect(desk.retired).toContain('c');
+    expect(desk.notes.some((n) => /swapped in/.test(n.text))).toBe(true);
+    // one at a time: a pause before the next swap
+    desk.breed.ETH.cands.push(cand('h', 'proof', { fam: 'mmflow', oos: t(20) }));
+    expect(desk.swapWeakest()).toBeNull();
+    tick(11 * 60_000);
+    // the newcomer g is still in its grace time; the weakest past it (b) goes
+    expect(desk.swapWeakest()?.out.id).toBe('b');
+    // one ready for live keeps its place
+    tick(11 * 60_000);
+    desk.deployed.find((d) => d.id === 'a').readyAt = desk.now();
+    desk.breed.ETH.cands.push(cand('i', 'proof', { fam: 'leadflow', oos: t(30) }));
+    expect(desk.swapWeakest()).toBeNull();
+    expect(desk.deployed.every((d) => d.mode === 'paper')).toBe(true);
+    await desk.stop();
+  });
 
   it('puts strategies that passed the gauntlet far enough on paper by itself — a few of each kind, up to the limit, never one you removed', () => {
     const { desk } = mkDesk();
@@ -684,6 +787,11 @@ describe('the desk on its own: good strategies go on paper, the ready ones are o
     drive(desk, ex, tick, 400);
     const ch = desk.chart('w', 30);
     expect(ch.prices.length).toBeGreaterThan(100);
+    // sixty 30-second candles from the live price, each a true high and low
+    expect(ch.barMs).toBe(30_000);
+    expect(ch.bars.length).toBeGreaterThan(5);
+    expect(ch.bars.length).toBeLessThanOrEqual(61);
+    expect(ch.bars.every(([t, o, h, l, c]) => t % 30_000 === 0 && h >= Math.max(o, c) && l <= Math.min(o, c))).toBe(true);
     expect(ch.prices.length).toBeLessThanOrEqual(900);
     expect(ch.trades.length).toBeGreaterThan(0);
     expect(ch.trades.every((x) => x.t1 >= ch.from)).toBe(true);

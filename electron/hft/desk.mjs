@@ -19,7 +19,7 @@ import { TapeWriter, BOOK, LEAD, TRADE, listTapes, readM1 } from './tape.mjs';
 import { TickState } from './state.mjs';
 import { Runner, statsOf, lifeOf, HFT_COSTS } from './runner.mjs';
 import { FAMILIES, describe } from './families.mjs';
-import { RiskGate, GATE_DEFAULTS } from './riskGate.mjs';
+import { RiskGate, GATE_DEFAULTS, GATE_OLD_DEFAULTS } from './riskGate.mjs';
 import { HFT_MIN_PER_DAY, HFT_STAGES, stageRank } from './gauntlet.mjs';
 import { hostSeries, biasLookup } from './bias.mjs';
 import { PAPERS } from '../../src/lab/papers.ts';
@@ -45,7 +45,7 @@ export const DESK_DEFAULTS = {
   /** strategies that pass the gauntlet to this stage go on paper by themselves (never live) */
   autoPaper: true,
   autoStage: 'nudge',
-  /** at most this many strategies the desk put on paper itself, at once */
+  /** the desk's places: the top 12 strategies on paper (yours count too) */
   autoMax: 12,
 };
 
@@ -59,6 +59,13 @@ export const READY = { trades: 100, hours: 24, t: 2, pf: 1.2 };
 export const RETIRE_TRADES = 60;
 /** at most this many of one family on one coin put on paper by the desk at once (variety) */
 const AUTO_PER_KIND = 3;
+/** the desk's places on paper: the top 12 */
+export const TOP_N = DESK_DEFAULTS.autoMax;
+/**
+ * A swap needs a challenger clearly stronger than the weakest of the top: test t ≥ its strength × 1.25 + 0.5,
+ * after the weakest has had 2 hours on the live feed, at most one swap every 10 minutes.
+ */
+export const SWAP = { ratio: 1.25, plus: 0.5, graceMs: 2 * 3_600_000, coolMs: 10 * 60_000 };
 /** price samples kept for the charts: one a second, an hour */
 const PX_KEEP = 3600;
 /** points kept on each equity curve (older ones thinned) */
@@ -79,6 +86,8 @@ const OFFER_TTL = 7 * 86_400_000;
 const MISS = /could not immediately match|would have immediately matched|post.?only/i;
 /** the app's own order limit (ccxt-service), not the exchange refusing */
 const RATE_CAP = /order rate limit/i;
+/** HFT orders pass the desk's own risk gate, not the order ticket's manual limits (⚙): no $ cap, no orders-a-minute cap */
+const HFT_ORDER = { hft: true };
 /** a resting order the market touched is read back at most this often; untouched, now and then */
 const TOUCH_MS = 1000;
 const RECHECK_MS = 10_000;
@@ -121,6 +130,11 @@ export class HftDesk {
     if (!existsSync(this.tapeDir)) mkdirSync(this.tapeDir, { recursive: true });
     const saved = this.load();
     this.cfg = { ...DESK_DEFAULTS, ...(saved.cfg ?? {}), costs: { ...HFT_COSTS, ...(saved.cfg?.costs ?? {}) }, gate: { ...GATE_DEFAULTS, ...(saved.cfg?.gate ?? {}) } };
+    // v2.11.1: a gate setting still at the old default moves to the new one (yours stay as you set them)
+    if (!(this.cfg.gateV >= 2)) {
+      for (const [k, v] of Object.entries(GATE_OLD_DEFAULTS)) if (this.cfg.gate[k] === v) this.cfg.gate[k] = GATE_DEFAULTS[k];
+      this.cfg.gateV = 2;
+    }
     this.deployed = saved.deployed ?? [];
     this.breed = saved.breed ?? {};
     this.records = saved.records ?? {};
@@ -511,6 +525,114 @@ export class HftDesk {
     return this.state();
   }
 
+  /** the desk's candidates that passed the gauntlet as far as auto-paper asks, best first */
+  proven() {
+    const bar = stageRank(this.cfg.autoStage);
+    const coins = new Set(this.feedCoins());
+    return Object.values(this.breed)
+      .flatMap((b) => b.cands ?? [])
+      .filter((x) => stageRank(x.stage) >= bar && !x.stale && coins.has(x.coin) && !this.retired.includes(x.id))
+      .sort((a, b) => stageRank(b.stage) - stageRank(a.stage) || (b.oos?.t ?? 0) - (a.oos?.t ?? 0));
+  }
+
+  /**
+   * The top `n` (12): the best strategies the gauntlet has proven, all on paper at once (paper only,
+   * never live) — ranked as the desk ranks them, furthest through the gauntlet then the strongest test,
+   * no more than three of one kind on one coin while others are there to choose. Only proven ones take
+   * a place: an empty place waits for one. The desk's own that are no longer in the top make room
+   * (not yours, not one ready for live, not one in a trade). From then on the desk keeps its top `n`.
+   */
+  paperTop(n = TOP_N) {
+    n = Math.max(1, Math.min(30, Math.round(Number(n) || TOP_N)));
+    const pool = this.proven();
+    if (!pool.length) throw new Error(`no strategy has passed the gauntlet to “${HFT_STAGES[stageRank(this.cfg.autoStage)]?.name ?? this.cfg.autoStage}” yet — the breeder keeps going, and the places stay free until one does`);
+    const kind = (x) => `${x.coin}|${x.fam}`;
+    const top = [];
+    const perKind = {};
+    for (const x of pool) {
+      if (top.length >= n) break;
+      if ((perKind[kind(x)] ?? 0) >= AUTO_PER_KIND) continue;
+      perKind[kind(x)] = (perKind[kind(x)] ?? 0) + 1;
+      top.push(x);
+    }
+    // too few kinds to keep it varied: the next best fill the rest
+    for (const x of pool) if (top.length < n && !top.includes(x)) top.push(x);
+    const inTop = new Set(top.map((x) => x.id));
+    const out = this.deployed.filter((d) => d.auto && !inTop.has(d.id) && this.swappable(d));
+    for (const d of out) this.dropDeployed(d.id);
+    const have = new Set(this.deployed.map((d) => d.id));
+    const added = top.filter((x) => !have.has(x.id));
+    for (const x of added) this.addDeployed(x, true);
+    this.cfg.autoMax = n;
+    this.fullSaid = false;
+    const short = top.length < n ? ` — only ${top.length} have passed the gauntlet so far; the other ${n - top.length} places wait for proven ones` : '';
+    const moved = out.length ? `, ${out.length} weaker made room` : '';
+    this.say(added.length ? `the top ${n} on paper: ${added.length} put on paper now${top.length - added.length ? `, ${top.length - added.length} already there` : ''}${moved}${short}` : `the top ${n} are already on paper${moved}${short}`);
+    this.save();
+    return this.state();
+  }
+
+  /** one of the desk's own on paper that may give up its place now: not ready for live, not live, not in a trade */
+  swappable(d) {
+    if (d.mode !== 'paper' || d.readyAt || d.trial) return false;
+    const r = this.runners.get(d.id);
+    return !r || (!r.live && r.state === 'flat' && !r.rest.length);
+  }
+
+  /** how strong a strategy on paper is: its test t, scaled by what the live feed has shown once it has 30 trades */
+  fitOf(d, life) {
+    const t = d.test?.t ?? 0;
+    if (!(life?.trades >= 30)) return t;
+    const lt = Number.isFinite(life.t) ? Math.max(-2, Math.min(2, life.t)) : 0;
+    return t * (1 + 0.25 * lt);
+  }
+
+  dropDeployed(id) {
+    this.deployed = this.deployed.filter((x) => x.id !== id);
+    this.runners.delete(id);
+    delete this.records[id];
+    delete this.curves[id];
+  }
+
+  /**
+   * Survival of the fittest, without churn: when the desk's places are full, its weakest strategy on
+   * paper (after its grace time) gives up its place only to a challenger that is clearly stronger —
+   * at least as far through the gauntlet, a test t well above the incumbent's strength, and no less
+   * per trade. One swap at a time, then a pause. The one swapped out does not come back.
+   */
+  swapWeakest(now = this.now()) {
+    if (!this.cfg.autoPaper || !(this.cfg.autoMax > 0)) return null;
+    const own = this.deployed.filter((d) => d.auto);
+    if (this.deployed.length < this.cfg.autoMax) return null;
+    if (now - (this.lastSwap ?? -Infinity) < SWAP.coolMs) return null;
+    const have = new Set(this.deployed.map((d) => d.id));
+    const pool = this.proven().filter((x) => !have.has(x.id));
+    if (!pool.length) return null;
+    const kind = (x) => `${x.coin}|${x.fam}`;
+    const inc = own
+      .filter((d) => this.swappable(d) && now - d.at >= SWAP.graceMs)
+      .map((d) => ({ d, fit: this.fitOf(d, this.lifeOfDeployed(d, now)) }))
+      .sort((a, b) => a.fit - b.fit);
+    for (const { d, fit } of inc) {
+      const x = pool.find(
+        (x) =>
+          stageRank(x.stage) >= stageRank(d.stage) &&
+          (x.oos?.t ?? 0) >= fit * SWAP.ratio + SWAP.plus &&
+          (x.oos?.avgNet ?? 0) >= (d.test?.avgNet ?? 0) &&
+          own.filter((o) => o.id !== d.id && kind(o) === kind(x)).length < AUTO_PER_KIND,
+      );
+      if (!x) continue;
+      this.dropDeployed(d.id);
+      this.retire(d.id);
+      this.addDeployed(x, true);
+      this.lastSwap = now;
+      this.swaps = (this.swaps ?? 0) + 1;
+      this.say(`swapped in: “${x.name}” (test t ${(x.oos?.t ?? 0).toFixed(1)}, ${(x.oos?.avgNet ?? 0).toFixed(2)} bps a trade) takes the place of “${d.name}” (strength ${fit.toFixed(1)} with its live record) — clearly stronger, so the top ${this.cfg.autoMax} stay the fittest`);
+      return { in: x, out: d };
+    }
+    return null;
+  }
+
   addDeployed(cand, auto) {
     this.deployed.push({ id: cand.id, fam: cand.fam, coin: cand.coin, p: cand.p, name: cand.name, rule: cand.rule, stage: cand.stage, test: cand.oos, mode: 'paper', on: true, at: this.now(), auto: !!auto });
     delete this.curves[cand.id];
@@ -550,7 +672,8 @@ export class HftDesk {
     const kind = (x) => `${x.coin}|${x.fam}`;
     const perKind = {};
     for (const d of this.deployed) if (d.auto) perKind[kind(d)] = (perKind[kind(d)] ?? 0) + 1;
-    let room = this.cfg.autoMax - this.deployed.filter((d) => d.auto).length;
+    // the places count every strategy on the desk, yours and its own: the top 12 is 12 windows
+    let room = this.cfg.autoMax - this.deployed.length;
     const pool = Object.values(this.breed)
       .flatMap((b) => b.cands ?? [])
       .filter((x) => stageRank(x.stage) >= bar && !x.stale && coins.has(x.coin) && !have.has(x.id) && !this.retired.includes(x.id))
@@ -558,7 +681,7 @@ export class HftDesk {
     const added = [];
     for (const x of pool) {
       if (room <= 0) {
-        if (!this.fullSaid) this.say(`${pool.length - added.length} more strategies passed the gauntlet, but the desk already runs ${this.cfg.autoMax} of its own on paper (the limit in HFT settings) — they wait for a place`);
+        if (!this.fullSaid) this.say(`${pool.length - added.length} more strategies passed the gauntlet, but the desk's ${this.cfg.autoMax} places are full (the limit in HFT settings) — they wait for a place, or swap in once one is clearly stronger than the weakest`);
         this.fullSaid = true;
         break;
       }
@@ -637,6 +760,7 @@ export class HftDesk {
     }
     if (this.reviewTrials(now)) changed = true;
     if (changed) this.syncRunners();
+    if (this.swapWeakest(now)) changed = true;
     if (this.autoPaper().length || changed) this.save();
   }
 
@@ -781,12 +905,31 @@ export class HftDesk {
         source = 'minute';
       }
     }
+    // candles: sixty to the window (5 m → 5 s candles … 60 m → 1 m), from the price a second; while
+    // the feed is down, the exchange's own 1-minute candles
+    const barMs = Math.max(1000, Math.round(((now - from) / 60) / 1000) * 1000);
+    let bars = [];
+    if (source === 'minute') {
+      bars = [...(c?.m1 ?? []), ...(c?.bar ? [c.bar] : [])].filter((b) => b.time + MIN > from && b.time <= now).map((b) => [b.time, b.open, b.high, b.low, b.close]);
+    } else {
+      for (const [t, v] of prices) {
+        const k = Math.floor(t / barMs) * barMs;
+        const last = bars[bars.length - 1];
+        if (last && last[0] === k) {
+          if (v > last[2]) last[2] = v;
+          if (v < last[3]) last[3] = v;
+          last[4] = v;
+        } else bars.push([k, last ? last[4] : v, Math.max(v, last ? last[4] : v), Math.min(v, last ? last[4] : v), v]);
+      }
+    }
     return {
       id,
       coin: d.coin,
       from,
       now,
       source,
+      bars,
+      barMs: source === 'minute' ? MIN : barMs,
       feed: c ? { state: c.feed, error: c.errors } : { state: 'off', error: null },
       prices: thin(prices, 900),
       trades,
@@ -1025,7 +1168,7 @@ export class HftDesk {
       return false;
     }
     const cap = this.cfg.gate.sameDir ?? GATE_DEFAULTS.sameDir;
-    if (!FAMILIES[r.fam]?.mm && this.sameWay(r, dir) >= cap) {
+    if (cap > 0 && !FAMILIES[r.fam]?.mm && this.sameWay(r, dir) >= cap) {
       this.gate.blocked.stack++;
       this.sayQuiet(`${r.coin}: ${cap} live HFT strateg${cap === 1 ? 'y is' : 'ies are'} already ${dir > 0 ? 'long' : 'short'} here — no stacking on the same signal`);
       return false;
@@ -1080,7 +1223,7 @@ export class HftDesk {
     let res;
     try {
       const t0 = performance.now();
-      res = await this.ccxt.placeOrder(this.secretId, { symbol: hlSymbol(r.coin), side: dir > 0 ? 'buy' : 'sell', type: 'limit', tif: 'IOC', price: limit, sizeMode: 'base', size: usd / px, refPx: m.mid });
+      res = await this.ccxt.placeOrder(this.secretId, { symbol: hlSymbol(r.coin), side: dir > 0 ? 'buy' : 'sell', type: 'limit', tif: 'IOC', price: limit, sizeMode: 'base', size: usd / px, refPx: m.mid }, HFT_ORDER);
       this.noteLat('order', performance.now() - t0);
       this.gate.orderOk();
     } catch (err) {
@@ -1128,7 +1271,7 @@ export class HftDesk {
         this.pending.set(e.key, { coin: r.coin, dir: e.dir, usd });
         try {
           const t0 = performance.now();
-          const res = await this.ccxt.placeOrder(this.secretId, { symbol: hlSymbol(r.coin), side: e.dir > 0 ? 'buy' : 'sell', type: 'limit', postOnly: true, price: e.px, sizeMode: 'base', size, refPx: m.mid });
+          const res = await this.ccxt.placeOrder(this.secretId, { symbol: hlSymbol(r.coin), side: e.dir > 0 ? 'buy' : 'sell', type: 'limit', postOnly: true, price: e.px, sizeMode: 'base', size, refPx: m.mid }, HFT_ORDER);
           this.noteLat('order', performance.now() - t0);
           this.gate.orderOk();
           r.tot.liveOrders = (r.tot.liveOrders ?? 0) + 1;
@@ -1293,7 +1436,7 @@ export class HftDesk {
     if (!g.ok) return;
     r.liveTp = { placing: true };
     try {
-      const res = await this.ccxt.placeOrder(this.secretId, { symbol: hlSymbol(r.coin), side, type: 'limit', postOnly: true, price: q.target, sizeMode: 'base', size: r.liveQty, reduceOnly: true, refPx: m.mid });
+      const res = await this.ccxt.placeOrder(this.secretId, { symbol: hlSymbol(r.coin), side, type: 'limit', postOnly: true, price: q.target, sizeMode: 'base', size: r.liveQty, reduceOnly: true, refPx: m.mid }, HFT_ORDER);
       this.gate.orderOk();
       r.liveTp = res?.id ? { oid: res.id, qty: r.liveQty, px: q.target, filled: 0, at: this.now(), checked: null, touched: false } : null;
     } catch (err) {
@@ -1384,7 +1527,7 @@ export class HftDesk {
           if (g.ok) {
             let res = null;
             try {
-              res = await this.ccxt.placeOrder(this.secretId, { symbol: sym, side, type: 'limit', tif: 'IOC', price: limit, sizeMode: 'base', size: left, reduceOnly: true, refPx: m.mid });
+              res = await this.ccxt.placeOrder(this.secretId, { symbol: sym, side, type: 'limit', tif: 'IOC', price: limit, sizeMode: 'base', size: left, reduceOnly: true, refPx: m.mid }, HFT_ORDER);
             } catch (err) {
               if (!MISS.test(String(err?.message ?? err))) throw err;
             }
@@ -1394,7 +1537,7 @@ export class HftDesk {
           }
         }
         if (left > qty * 1e-6) {
-          const res = await this.ccxt.placeOrder(this.secretId, { symbol: sym, side, type: 'market', sizeMode: 'base', size: left, reduceOnly: true });
+          const res = await this.ccxt.placeOrder(this.secretId, { symbol: sym, side, type: 'market', sizeMode: 'base', size: left, reduceOnly: true }, HFT_ORDER);
           const f = Number(res?.filled ?? left);
           parts.push({ qty: f, px: Number(res.average ?? res.price ?? m.mid), maker: false });
           left -= f;

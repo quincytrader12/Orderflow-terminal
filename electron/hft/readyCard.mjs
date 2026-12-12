@@ -33,7 +33,7 @@ export function readyText({ d, life, recent, gate, family, papers = [], trialUsd
     ),
     fine(
       esc(
-        `Every live order passes the risk gate: at most $${gate?.orderUsd} an order, $${gate?.coinUsd} a coin, $${gate?.grossUsd} in all, ${gate?.perMin} orders a minute, and the desk stops for the day at a $${gate?.dayLossUsd} loss. Paper fills are modelled (the delay${Number.isFinite(latMs) ? ` of ${latMs} ms` : ''}, the price band, the fees): live fills can be worse.${papers.length ? ` Built on: ${papers.join('; ')}.` : ''}`,
+        `Every live order passes the desk's risk gate: $${gate?.orderUsd} an order${gate?.coinUsd > 0 ? `, $${gate.coinUsd} a coin` : ''}${gate?.grossUsd > 0 ? `, $${gate.grossUsd} in all` : ''}${gate?.perMin > 0 ? `, ${gate.perMin} orders a minute` : ''}${gate?.dayLossUsd > 0 ? `, and the desk stops for the day at a $${gate.dayLossUsd} loss` : ''}. Paper fills are modelled (the delay${Number.isFinite(latMs) ? ` of ${latMs} ms` : ''}, the price band, the fees): live fills can be worse.${papers.length ? ` Built on: ${papers.join('; ')}.` : ''}`,
       ),
     ),
   ]);

@@ -847,6 +847,9 @@ export interface HftChart {
   from: number;
   now: number;
   prices: [number, number][];
+  /** candles: [start, open, high, low, close], `barMs` apart */
+  bars?: [number, number, number, number, number][];
+  barMs?: number;
   trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string }[];
   pos: { dir: number; entry: number; at: number; maker: boolean } | null;
   rest: { dir: number; px: number }[];
@@ -1017,6 +1020,8 @@ export interface NovusApi {
     config(patch: Partial<Omit<HftCfg, 'costs' | 'gate'>> & { costs?: Partial<HftCfg['costs']>; gate?: Partial<HftGateCfg> }): Promise<HftView>;
     deploy(id: string): Promise<HftView>;
     undeploy(id: string): Promise<HftView>;
+    /** the best n strategies found, all on paper at once */
+    paperTop(n: number): Promise<HftView>;
     toggle(id: string, on: boolean): Promise<HftView>;
     mode(id: string, mode: 'paper' | 'live'): Promise<HftView>;
     arm(on: boolean, secretId?: string): Promise<HftView>;
