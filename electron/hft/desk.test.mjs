@@ -164,10 +164,383 @@ describe('the HFT desk', () => {
     await desk.stop();
   });
 
-  it('resting-order strategies stay on paper', () => {
-    expect(liveCapable({ fam: 'mm', p: {} })).toBe(false);
-    expect(liveCapable({ fam: 'ofi', p: { maker: 1 } })).toBe(false);
-    expect(liveCapable({ fam: 'ofi', p: { maker: 0 } })).toBe(true);
+  it('every family can trade live (taken entries as IOC limits, resting ones as post-only orders)', () => {
+    expect(liveCapable({ fam: 'mm', p: {} })).toBe(true);
+    expect(liveCapable({ fam: 'ofi', p: { maker: 1 } })).toBe(true);
+    expect(liveCapable({ fam: 'nope', p: {} })).toBe(false);
+  });
+});
+
+/** an exchange whose orders rest: post-only orders wait until the test fills them; cancels, part fills, read-backs */
+function restingEx() {
+  const ex = fakeEx();
+  ex.book = new Map();
+  let n = 0;
+  ex.missIoc = false;
+  ex.placeOrder = async function (secretId, req) {
+    ex.orders.push({ secretId, ...req });
+    if (req.postOnly) {
+      const id = `o${++n}`;
+      ex.book.set(id, { id, req, status: 'open', filled: 0, average: null });
+      return { id, status: 'open', filled: 0, amount: req.size, price: req.price };
+    }
+    if (ex.missIoc && req.tif === 'IOC' && !req.reduceOnly) throw new Error('hyperliquid {"status":"ok","response":{"type":"order","data":{"statuses":[{"error":"Order could not immediately match against any resting orders. asset=1"}]}}}');
+    return { id: `t${++n}`, filled: req.size, average: req.price ?? 100, price: req.price ?? 100, amount: req.size };
+  };
+  ex.orderStatus = async (secretId, id) => {
+    const o = ex.book.get(id);
+    return { status: o.status, filled: o.filled, amount: o.req.size, average: o.average };
+  };
+  ex.cancelOrder = async (secretId, id) => {
+    const o = ex.book.get(id);
+    if (o.status !== 'open') throw new Error('Order was never placed, already canceled, or filled');
+    o.status = 'canceled';
+    return true;
+  };
+  /** the exchange fills a resting order (a share of it) */
+  ex.fillRest = (id, share = 1) => {
+    const o = ex.book.get(id);
+    o.filled = o.req.size * share;
+    o.average = o.req.price;
+    if (share >= 1) o.status = 'closed';
+  };
+  ex.rest = () => [...ex.book.values()].filter((o) => o.status === 'open');
+  return ex;
+}
+
+const settle = async () => {
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+};
+
+function mkLive(spec, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'desk-'));
+  dirs.push(dir);
+  let t = Date.UTC(2026, 11, 3, 10);
+  const ex = restingEx();
+  const desk = new HftDesk({ ccxt: ex, dir, now: () => t, makeWorker: null, secretOf: () => 'key1', ...extra });
+  desk.cfg.coins = ['ETH'];
+  desk.cfg.breed = false;
+  desk.start();
+  const cands = (Array.isArray(spec) ? spec : [spec]).map((x, i) => ({ id: x.id ?? `c${i + 1}`, fam: x.fam, coin: 'ETH', p: x.p, name: `Live ${i + 1}`, rule: 'r', stage: 'proof', oos: { trades: 50, perDay: 100 } }));
+  desk.breed.ETH = { tried: 1, cands };
+  for (const c of cands) {
+    desk.deploy(c.id);
+    desk.setMode(c.id, 'live');
+  }
+  desk.arm(true);
+  const tick = (ms) => (t += ms);
+  /** a book (and an optional trade) a step, letting the live orders' promises run */
+  const step = async (bid = 100, ask = 100.01, ms = 100, trade = null) => {
+    tick(ms);
+    book(ex, 'ETH', bid, ask);
+    if (trade) ex.subs.get('hft:ETH').emit({ kind: 'trades', trades: [trade] });
+    await settle();
+  };
+  return { desk, ex, tick, step, now: () => t };
+}
+
+const MAKER = { fam: 'qimb', p: { ...ALWAYS.p, maker: 1, ttl: 3, hold: 2, tp: 30, sl: 30 } };
+
+describe('live resting orders (maker entries, resting targets, market making)', () => {
+  it('a maker entry rests as a real post-only order at the best price; filled, it is the position — at the maker fee', async () => {
+    const { desk, ex, step } = mkLive(MAKER);
+    await step();
+    await step();
+    const placed = ex.orders.filter((o) => o.postOnly);
+    expect(placed.length).toBe(1);
+    expect(placed[0]).toMatchObject({ secretId: 'key1', symbol: 'ETH/USDC:USDC', side: 'buy', type: 'limit', price: 100, sizeMode: 'base' });
+    expect(placed[0].tif).toBeUndefined();
+    // on trial: a smaller order (40 % of $25, at least $11)
+    expect(placed[0].size * 100.005).toBeCloseTo(11, 6);
+    // resting, it counts as held: a second strategy could not stack past the caps
+    expect(desk.exposure('ETH', 'buy').coinUsd).toBeCloseTo(11, 6);
+    const r = desk.runners.get('c1');
+    expect(r.state).toBe('flat');
+    expect(r.rest.length).toBe(1);
+    // no fill yet: a trade elsewhere does not read it back
+    const before = ex.orders.length;
+    ex.fillRest('o1');
+    // a sell trade at its price: read back, filled → in
+    await step(100, 100.01, 100, { p: 100, q: 5, s: 'sell', t: 0 });
+    await settle();
+    expect(r.state).toBe('in');
+    expect(r.pos.maker).toBe(true);
+    expect(r.liveQty).toBeCloseTo(placed[0].size, 12);
+    expect(desk.livePos.ETH.qty).toBeCloseTo(placed[0].size, 12);
+    expect(desk.pending.size).toBe(0);
+    expect(ex.orders.length).toBe(before);
+    // its time is up: out (taken), the trade marked live, paid the maker fee in
+    for (let i = 0; i < 25 && r.state !== 'flat'; i++) await step();
+    expect(r.state).toBe('flat');
+    const tr = r.trades[r.trades.length - 1];
+    expect(tr).toMatchObject({ live: true, makerIn: true, makerOut: false, why: 'time' });
+    expect(tr.net).toBeCloseTo(tr.gross - 1.5 - 4.5, 9);
+    expect(ex.orders[ex.orders.length - 1].reduceOnly).toBe(true);
+    expect(Math.abs(desk.livePos.ETH.qty)).toBeLessThan(1e-12);
+    await desk.stop();
+  });
+
+  it('a resting entry not filled in its time is cancelled — and a part fill read back then is the position', async () => {
+    const { desk, ex, step } = mkLive(MAKER);
+    await step();
+    await step();
+    expect(ex.rest().length).toBe(1);
+    // nobody trades at its price: at the end of its time it is cancelled
+    for (let i = 0; i < 35; i++) await step();
+    await settle();
+    expect(ex.book.get('o1').status).toBe('canceled');
+    const r = desk.runners.get('c1');
+    expect(r.state).toBe('flat');
+    expect(r.tot.iocMissed).toBe(0);
+    // the next one: 40 % filled, then its time runs out → in with 40 %
+    for (let i = 0; i < 20 && ex.rest().length === 0; i++) await step();
+    const id = ex.rest()[0].id;
+    ex.fillRest(id, 0.4);
+    for (let i = 0; i < 40 && r.state === 'flat'; i++) await step();
+    await settle();
+    expect(ex.book.get(id).status).toBe('canceled');
+    expect(r.state).toBe('in');
+    expect(r.liveQty).toBeCloseTo(ex.book.get(id).req.size * 0.4, 12);
+    await desk.stop();
+  });
+
+  it('a resting target: placed reduce-only post-only at the target; filled, the trade ends there as a maker; a stop first cancels it', async () => {
+    const spec = { fam: 'qimb', p: { ...ALWAYS.p, maker: 0, tpMaker: 1, tp: 10, sl: 10, hold: 30 } };
+    const { desk, ex, step } = mkLive(spec);
+    await step();
+    await step();
+    const r = desk.runners.get('c1');
+    expect(r.state).toBe('in');
+    const tp = ex.orders.find((o) => o.postOnly && o.reduceOnly);
+    expect(tp).toMatchObject({ side: 'sell', type: 'limit' });
+    expect(tp.price).toBeCloseTo(r.pos.target, 9);
+    // the price reaches the target: the resting order is filled (not taken at the bid)
+    ex.fillRest(ex.rest()[0].id);
+    await step(100.1, 100.12, 1100, { p: r.pos.target, q: 3, s: 'buy', t: 0 });
+    await settle();
+    let tr = r.trades[r.trades.length - 1];
+    expect(tr).toMatchObject({ why: 'target', makerOut: true, live: true });
+    expect(tr.net).toBeCloseTo(tr.gross - 4.5 - 1.5, 9);
+    // the next: the stop comes first — the target is cancelled, then the position is taken out
+    for (let i = 0; i < 30 && r.state !== 'in'; i++) await step(100.1, 100.12);
+    expect(r.state).toBe('in');
+    const open = ex.rest();
+    expect(open.length).toBe(1);
+    for (let i = 0; i < 10 && r.state !== 'flat'; i++) await step(99.9, 99.92);
+    await settle();
+    expect(ex.book.get(open[0].id).status).toBe('canceled');
+    tr = r.trades[r.trades.length - 1];
+    expect(tr.why).toBe('stop');
+    expect(tr.makerOut).toBe(false);
+    await desk.stop();
+  });
+
+  it('market making: both quotes rest; the first fill cancels the other; both filled is a finished round trip', async () => {
+    const spec = { fam: 'mm', p: { ...ALWAYS.p, half: 0.5, skew: 0, vpin: 0.99, micro: 0, ttl: 5, hold: 30, tp: 20, sl: 20 } };
+    const { desk, ex, step } = mkLive(spec);
+    await step();
+    await step();
+    const q = ex.rest();
+    expect(q.map((o) => o.req.side).sort()).toEqual(['buy', 'sell']);
+    const r = desk.runners.get('c1');
+    // both filled before one could be cancelled: one round trip, flat again
+    ex.fillRest(q[0].id);
+    ex.fillRest(q[1].id);
+    await step(100, 100.01, 100, { p: 99.99, q: 5, s: 'sell', t: 0 });
+    await settle();
+    const tr = r.trades[r.trades.length - 1];
+    expect(tr).toMatchObject({ why: 'both sides', makerIn: true, makerOut: true });
+    expect(tr.gross).toBeGreaterThan(0);
+    expect(Math.abs(desk.livePos.ETH.qty)).toBeLessThan(1e-12);
+    // only one filled: the other is cancelled, the position is the filled side with a resting target
+    for (let i = 0; i < 20 && ex.rest().length < 2; i++) await step();
+    const q2 = ex.rest();
+    const buy = q2.find((o) => o.req.side === 'buy');
+    ex.fillRest(buy.id);
+    await step(100, 100.01, 100, { p: buy.req.price, q: 5, s: 'sell', t: 0 });
+    await settle();
+    expect(r.state).toBe('in');
+    expect(r.pos.dir).toBe(1);
+    expect(ex.book.get(q2.find((o) => o.req.side === 'sell').id).status).toBe('canceled');
+    expect(ex.rest().some((o) => o.req.reduceOnly && o.req.side === 'sell')).toBe(true);
+    await desk.stop();
+  });
+
+  it('disarming cancels resting orders; the kill switch cancels them and closes what filled', async () => {
+    const { desk, ex, step } = mkLive(MAKER);
+    await step();
+    await step();
+    expect(ex.rest().length).toBe(1);
+    desk.arm(false);
+    await settle();
+    expect(ex.rest().length).toBe(0);
+    await step();
+    expect(desk.runners.get('c1').live).toBe(null);
+    desk.arm(true);
+    for (let i = 0; i < 30 && !ex.rest().length; i++) await step();
+    const id = ex.rest()[0].id;
+    ex.fillRest(id, 0.5);
+    await desk.kill();
+    await settle();
+    const r = desk.runners.get('c1');
+    expect(ex.book.get(id).status).toBe('canceled');
+    expect(r.state).toBe('flat');
+    expect(r.trades[r.trades.length - 1].why).toBe('kill');
+    expect(ex.orders[ex.orders.length - 1].reduceOnly).toBe(true);
+    await desk.stop();
+  });
+
+  it('a missed IOC, a post-only order that would cross, or the app’s order limit never count towards the kill switch', async () => {
+    const { desk, ex, step } = mkLive(ALWAYS);
+    ex.missIoc = true;
+    for (let i = 0; i < 30; i++) await step(100, 100.01, 1000);
+    expect(ex.orders.length).toBeGreaterThan(desk.gate.cfg.maxErrors);
+    expect(desk.gate.killed).toBe(null);
+    expect(desk.gate.errors).toBe(0);
+    expect(desk.runners.get('c1').tot.iocMissed).toBeGreaterThan(5);
+    // the app's own limit: a block, not a failure
+    ex.missIoc = false;
+    ex.placeOrder = async () => {
+      throw new Error('order rate limit: 10 per minute (change it in the ticket’s ⚙ limits)');
+    };
+    for (let i = 0; i < 20; i++) await step(100, 100.01, 1000);
+    expect(desk.gate.killed).toBe(null);
+    expect(desk.gate.blocked.rate).toBeGreaterThan(0);
+    // a real failure still counts
+    ex.placeOrder = async () => {
+      throw new Error('Insufficient margin to place order');
+    };
+    for (let i = 0; i < 40 && !desk.gate.killed; i++) await step(100, 100.01, 1000);
+    expect(desk.gate.killed?.why).toMatch(/failed in a row/);
+    await desk.stop();
+  });
+
+  it('no stacking: two live strategies on the same signal — only one goes in (the combined limit)', async () => {
+    const { desk, ex, step } = mkLive([
+      { id: 'a', ...ALWAYS, p: { ...ALWAYS.p, hold: 30, tp: 50, sl: 50 } },
+      { id: 'b', ...ALWAYS, p: { ...ALWAYS.p, hold: 30, tp: 50, sl: 50 } },
+    ]);
+    for (let i = 0; i < 10; i++) await step();
+    const ins = ['a', 'b'].filter((id) => desk.runners.get(id).state === 'in');
+    expect(ins.length).toBe(1);
+    expect(desk.gate.blocked.stack).toBeGreaterThan(0);
+    expect(ex.orders.filter((o) => !o.reduceOnly).length).toBe(1);
+    // two allowed: both
+    desk.setConfig({ gate: { sameDir: 2 } });
+    for (let i = 0; i < 5; i++) await step(100, 100.01, 1000);
+    expect(['a', 'b'].filter((id) => desk.runners.get(id).state === 'in').length).toBe(2);
+    await desk.stop();
+  });
+});
+
+describe('the live trial, the phone buttons and the measured delay', () => {
+  const mkTrade = (t0, net, extra = {}) => ({ t0, t1: t0 + 1000, dir: 1, entry: 100, exit: 100, gross: net + 9, net, why: 'time', ...extra });
+
+  it('set live: a trial at the smaller size beside a paper twin; clearly worse than the twin → paused, back to paper, with buttons', async () => {
+    const trials = [];
+    const { desk, now } = mkLive(ALWAYS, { onTrial: (x) => trials.push(x) });
+    const d = desk.deployed[0];
+    expect(d.trial.from).toBe(now());
+    expect(desk.twins.has('c1')).toBe(true);
+    expect(desk.liveUsd('c1')).toBe(11);
+    const r = desk.runners.get('c1');
+    const tw = desk.twins.get('c1');
+    for (let i = 0; i < 25; i++) {
+      r.trades.push(mkTrade(now() + i * 1000, -3, { live: true, slip: 0.4 }));
+      tw.trades.push(mkTrade(now() + i * 1000, 2 + (i % 3)));
+    }
+    desk.review();
+    expect(d.mode).toBe('paper');
+    expect(d.trial.paused.why).toMatch(/paper twin made/);
+    expect(trials.length).toBe(1);
+    expect(trials[0].kind).toBe('paused');
+    expect(trials[0].keyboard.flat().map((b) => b.callback_data.split(':')[2])).toEqual(['l', 'k', 'x']);
+    const { trialText } = await import('./readyCard.mjs');
+    expect(trialText(trials[0])).toMatch(/trial paused/i);
+    // the phone: try live again → a new trial
+    const tok = trials[0].keyboard[0][0].callback_data;
+    const html = desk.tap(tok);
+    expect(html).toMatch(/Set to live/);
+    expect(html).toMatch(/armed/);
+    expect(d.mode).toBe('live');
+    expect(d.trial.paused).toBeUndefined();
+    // each button works once
+    expect(desk.tap(tok)).toMatch(/Already answered/);
+    expect(desk.tap('hf:000000000000:l')).toMatch(/lapsed/);
+    await desk.stop();
+  });
+
+  it('a trial that holds up against its twin graduates to full size', async () => {
+    const trials = [];
+    const { desk, now } = mkLive(ALWAYS, { onTrial: (x) => trials.push(x) });
+    const r = desk.runners.get('c1');
+    const tw = desk.twins.get('c1');
+    for (let i = 0; i < 32; i++) {
+      r.trades.push(mkTrade(now() + i * 1000, 2 + (i % 4), { live: true, slip: 0.3 }));
+      tw.trades.push(mkTrade(now() + i * 1000, 2.5 + (i % 4)));
+    }
+    desk.review();
+    const d = desk.deployed[0];
+    expect(d.mode).toBe('live');
+    expect(d.trial.done).toBe(now());
+    expect(trials.map((x) => x.kind)).toEqual(['graduated']);
+    expect(desk.liveUsd('c1')).toBe(25);
+    expect(desk.twins.has('c1')).toBe(false);
+    expect(desk.state().deployed[0].trial.usd).toBe(25);
+    await desk.stop();
+  });
+
+  it('the ready message’s buttons: set live (checked again at the tap), keep on paper, retire', async () => {
+    const { desk } = mkLive(ALWAYS);
+    desk.arm(false);
+    const d = desk.deployed[0];
+    desk.setMode('c1', 'paper');
+    // not ready any more at the moment of the tap: not set live
+    const k1 = desk.offerKeys(d, 'ready');
+    expect(desk.tap(k1[0][0].callback_data)).toMatch(/no longer ready/);
+    expect(d.mode).toBe('paper');
+    // keep on paper
+    const k2 = desk.offerKeys(d, 'ready');
+    expect(desk.tap(k2[1][0].callback_data)).toMatch(/Kept on paper/);
+    // retire
+    const k3 = desk.offerKeys(d, 'ready');
+    expect(desk.tap(k3[2][0].callback_data)).toMatch(/Retired/);
+    expect(desk.deployed.length).toBe(0);
+    expect(desk.retired).toContain('c1');
+    // the offers stay short enough for Telegram (64 bytes of callback data)
+    expect(k3.flat().every((b) => Buffer.byteLength(b.callback_data) <= 64)).toBe(true);
+    await desk.stop();
+  });
+
+  it('the measured delay: the tests and paper trades follow it (real orders first), until you type your own', async () => {
+    const { desk, ex, tick } = mkLive(ALWAYS);
+    desk.arm(false);
+    let ms = 600;
+    ex.ping = async () => ({ ms, time: 0 });
+    for (let i = 0; i < 6; i++) await desk.ping();
+    expect(desk.latency()).toMatchObject({ from: 'ping', nPing: 6 });
+    expect(desk.cfg.costs.latMs).toBe(600);
+    expect(desk.runners.get('c1').c.latMs).toBe(600);
+    expect(desk.notes.some((n) => /delay to Hyperliquid measures 600 ms/.test(n.text))).toBe(true);
+    // a small change is not followed; a big one is, at most every ten minutes
+    ms = 650;
+    for (let i = 0; i < 6; i++) await desk.ping();
+    expect(desk.cfg.costs.latMs).toBe(600);
+    ms = 300;
+    for (let i = 0; i < 60; i++) await desk.ping();
+    expect(desk.cfg.costs.latMs).toBe(600);
+    tick(11 * 60_000);
+    await desk.ping();
+    expect(desk.cfg.costs.latMs).toBe(300);
+    // your own number stays
+    desk.setConfig({ costs: { latMs: 250 } });
+    expect(desk.cfg.latAuto).toBe(false);
+    tick(11 * 60_000);
+    ms = 900;
+    for (let i = 0; i < 60; i++) await desk.ping();
+    expect(desk.cfg.costs.latMs).toBe(250);
+    expect(desk.state().latency).toMatchObject({ auto: false, used: 250 });
+    await desk.stop();
   });
 });
 
@@ -195,4 +568,137 @@ describe('the risk gate', () => {
     // closing always passes (a wide band, no size or loss gate)
     expect(g.check({ coin: 'ETH', side: 'sell', usd: 500, price: 99.85, closing: true }, m, {}).ok).toBe(true);
   });
+});
+
+describe('the desk on its own: good strategies go on paper, the ready ones are offered', () => {
+  const cand = (id, stage, extra = {}) => ({ id, fam: 'qimb', coin: 'ETH', p: { ...ALWAYS.p, tp: 20, sl: 30, hold: 30 }, name: `S ${id}`, rule: 'r', stage, oos: { trades: 80, perDay: 120, avgNet: 4, winRate: 0.6, t: 3, pf: 1.5 }, ...extra });
+
+  it('puts strategies that passed the gauntlet far enough on paper by itself — a few of each kind, up to the limit, never one you removed', () => {
+    const { desk } = mkDesk();
+    desk.start();
+    desk.cfg.autoMax = 4;
+    desk.breed.ETH = {
+      tried: 100,
+      cands: [
+        cand('a', 'proof'),
+        cand('b', 'nudge'),
+        cand('c', 'nudge'),
+        cand('d', 'nudge'), // a fourth of the same kind on the same coin: waits
+        cand('e', 'random'), // not far enough
+        cand('f', 'proof', { stale: true }), // no longer holds up on the newest tape
+        cand('g', 'nudge', { fam: 'ofi', p: { ...ALWAYS.p, k: 1, z: 2 } }),
+      ],
+    };
+    const added = desk.autoPaper().map((x) => x.id);
+    expect(added).toEqual(['a', 'b', 'c', 'g']);
+    expect(desk.deployed.every((d) => d.auto && d.mode === 'paper')).toBe(true);
+    // full: nothing more
+    desk.breed.ETH.cands.push(cand('h', 'proof', { fam: 'burst' }));
+    expect(desk.autoPaper()).toEqual([]);
+    // removed by you: never put back on paper by the desk
+    desk.undeploy('a');
+    expect(desk.autoPaper().map((x) => x.id)).toEqual(['h']);
+    expect(desk.deployed.map((d) => d.id)).not.toContain('a');
+    // off in the settings: nothing
+    desk.setConfig({ autoPaper: false });
+    desk.undeploy('h');
+    expect(desk.autoPaper()).toEqual([]);
+    void desk.stop();
+  });
+
+  /** a market that rises 2–3 bps a step: a long-only strategy wins most of its trades */
+  function drive(desk, ex, tick, steps, drift = 1) {
+    let mid = desk.coins.get('ETH').st.mid || 100;
+    for (let i = 0; i < steps; i++) {
+      tick(500);
+      mid *= 1 + (drift * (2 + (i % 3) * 0.5)) / 1e4;
+      book(ex, 'ETH', mid * (1 - 0.4e-4), mid * (1 + 0.4e-4));
+    }
+  }
+
+  it('a strategy whose paper record proves it is offered for live once — Telegram — and stays on paper', async () => {
+    const ready = [];
+    const { desk, ex, tick } = mkDesk({ onReady: (info) => ready.push(info) });
+    desk.start();
+    desk.breed.ETH = { tried: 10, cands: [cand('w', 'proof')] };
+    desk.autoPaper();
+    book(ex, 'ETH', 99.996, 100.004);
+    let guard = 0;
+    while ((desk.runners.get('w')?.tot.n ?? 0) < 110 && guard++ < 20) drive(desk, ex, tick, 500);
+    const life = desk.lifeOfDeployed(desk.deployed[0]);
+    expect(life.trades).toBeGreaterThanOrEqual(100);
+    expect(life.avgNet).toBeGreaterThan(0);
+    // not a day on the live feed yet: not ready
+    desk.review();
+    expect(ready).toEqual([]);
+    expect(desk.state().deployed[0].gaps.join()).toMatch(/hours on the live feed/);
+    tick(24 * 3_600_000);
+    drive(desk, ex, tick, 30);
+    desk.review();
+    expect(ready.length).toBe(1);
+    expect(ready[0].d.name).toBe('S w');
+    expect(ready[0].life.pf).toBeGreaterThan(1.2);
+    const s = desk.state().deployed[0];
+    expect(s.ready).toBe(true);
+    expect(s.mode).toBe('paper');
+    expect(desk.armed).toBe(false);
+    // once only
+    desk.review();
+    drive(desk, ex, tick, 30);
+    desk.review();
+    expect(ready.length).toBe(1);
+    // the message
+    const { readyText } = await import('./readyCard.mjs');
+    const html = readyText(ready[0]);
+    expect(html).toMatch(/ready for live/i);
+    expect(html).toMatch(/S w/);
+    expect(html).toMatch(/Nothing is live yet/);
+    expect(html).toMatch(/Profit factor/);
+    // the charts: the price, its trades, its position and its whole record
+    drive(desk, ex, tick, 400);
+    const ch = desk.chart('w', 30);
+    expect(ch.prices.length).toBeGreaterThan(100);
+    expect(ch.prices.length).toBeLessThanOrEqual(900);
+    expect(ch.trades.length).toBeGreaterThan(0);
+    expect(ch.trades.every((x) => x.t1 >= ch.from)).toBe(true);
+    // a point for every trade (far under the thinning limit)
+    expect(ch.curve.length).toBe(ch.life.trades);
+    expect(ch.curve[ch.curve.length - 1][1]).toBeCloseTo(ch.life.netBps, 6);
+    expect(ch.life.wins + ch.life.losses).toBe(ch.life.trades);
+    await desk.stop();
+  }, 30_000);
+
+  it('a strategy the desk put on paper that loses on the live feed is retired, and its place filled', async () => {
+    const { desk, ex, tick } = mkDesk();
+    desk.start();
+    desk.cfg.autoMax = 1;
+    desk.breed.ETH = { tried: 10, cands: [cand('l', 'proof', { p: { ...ALWAYS.p, tp: 20, sl: 6, hold: 30 } })] };
+    desk.autoPaper();
+    book(ex, 'ETH', 99.996, 100.004);
+    let guard = 0;
+    while ((desk.runners.get('l')?.tot.n ?? 0) < 70 && guard++ < 20) drive(desk, ex, tick, 300, -1);
+    desk.breed.ETH.cands.push(cand('next', 'nudge', { fam: 'ofi', p: { ...ALWAYS.p, k: 1, z: 2 } }));
+    desk.review();
+    expect(desk.deployed.map((d) => d.id)).toEqual(['next']);
+    expect(desk.retired).toContain('l');
+    expect(desk.notes.some((n) => /retired from paper/.test(n.text))).toBe(true);
+    // never put back
+    desk.cfg.autoMax = 5;
+    desk.autoPaper();
+    expect(desk.deployed.map((d) => d.id)).not.toContain('l');
+    await desk.stop();
+  }, 30_000);
+
+  it('a strategy you deployed yourself is never retired by the desk', async () => {
+    const { desk, ex, tick } = mkDesk();
+    desk.start();
+    desk.breed.ETH = { tried: 10, cands: [cand('m', 'proof', { p: { ...ALWAYS.p, tp: 20, sl: 6, hold: 30 } })] };
+    desk.deploy('m');
+    book(ex, 'ETH', 99.996, 100.004);
+    let guard = 0;
+    while ((desk.runners.get('m')?.tot.n ?? 0) < 70 && guard++ < 20) drive(desk, ex, tick, 300, -1);
+    desk.review();
+    expect(desk.deployed.map((d) => d.id)).toEqual(['m']);
+    await desk.stop();
+  }, 30_000);
 });

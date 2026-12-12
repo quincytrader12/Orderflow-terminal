@@ -90,12 +90,26 @@ try {
   expect(/Win rate/i.test(detail) && /Sharpe/i.test(detail) && /drawdown/i.test(detail), 'its numbers like any other strategy: win rate, Sharpe, drawdown');
   expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck/.test(detail), 'with the papers it is built on');
   await page.screenshot({ path: `${OUT}hft-detail.png` });
-  await page.click('[data-hft-detail] button:has-text("Deploy on paper")');
-  await page.waitForFunction(() => /Deployed · [1-9]/.test(document.querySelector('[data-hft]')?.textContent ?? ''), null, { timeout: 10_000 });
-  expect(true, 'deployed on paper from the screen');
+  // good strategies go on paper by themselves: nobody has to be there to deploy them
+  await page.waitForSelector('[data-hft-dep]', { timeout: 60_000 });
+  const dep = await page.locator('[data-hft-dep]').first().innerText();
+  expect(/found by the desk/.test(dep) && /paper/i.test(dep), `the best one went on paper by itself (${dep.split('\n')[0].slice(0, 80)})`);
+  expect(/Strategies that pass the gauntlet .* go on paper by themselves/.test(await page.locator('[data-hft-auto]').innerText()), 'the desk says what it puts on paper and when one is ready for live');
+  // its charts: the price with its trades, and its record next to it
+  await page.waitForSelector('[data-hft-dep] [data-hft-charts]', { timeout: 10_000 });
+  const rec = await page.locator('[data-hft-dep] [data-hft-record]').first().innerText();
+  expect(['profit factor', 'trades', 'win rate', 'won', 'lost'].every((w) => rec.toLowerCase().includes(w)), 'next to the price chart: profit factor, trades, win rate, wins and losses');
+  expect(/Before it is ready for live/.test(dep), 'what it still needs before it is ready for live');
+  await page.locator('[data-hft-dep]').first().scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${OUT}hft-deployed.png` });
   const st = await page.evaluate(() => window.novus.hft.state());
-  expect(st.armed === false && st.deployed.length === 1 && st.deployed[0].mode === 'paper', 'paper, not armed: no real order can go out');
+  expect(st.armed === false && st.deployed.length >= 1 && st.deployed.every((d) => d.mode === 'paper' && d.auto), `on paper, not armed: no real order can go out (${st.deployed.length} on paper)`);
+  // the risk gate: the stacking limit, what HFT holds (orders on their way count), the delay measured to the exchange
+  const gate = await page.locator('[data-hft-gate]').innerText();
+  expect(/Stacking/.test(gate) && /HFT holds/.test(gate) && /Delay to Hyperliquid/.test(gate) && /assume/.test(gate), 'the risk gate shows the stacking limit, what HFT holds and the delay the tests assume');
+  expect(st.latency && Number.isFinite(st.latency.used) && st.exposure && st.trialRules?.judge > 0 && st.gate.cfg.sameDir >= 1, `the desk reports its delay (${st.latency?.used} ms assumed), exposure and trial rules`);
+  const ch = await page.evaluate((id) => window.novus.hft.chart(id, 15), st.deployed[0].id);
+  expect(Array.isArray(ch.prices) && Array.isArray(ch.trades) && ch.life.trades === 0, 'the chart data comes from the desk (no live feed here: no prices yet)');
   step('back to the candle strategies');
   await page.click('[data-farm] [data-view] button:has-text("Candle strategies")');
   await page.waitForSelector('[data-stage]', { timeout: 10_000 });

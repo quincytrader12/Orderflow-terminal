@@ -5,8 +5,11 @@
 import { useEffect, useState } from "react";
 import { desktop, type HftCand, type HftDeployed, type HftStats, type HftView } from "../desktop/bridge";
 import { Popover } from "../ui/controls";
+import { StrategyCharts } from "./HftCharts";
 
 const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
+/** a t-statistic: past 99 it says nothing more (a near-constant result) */
+const tf = (x: number | null | undefined) => (x !== null && x !== undefined && Number.isFinite(x) && Math.abs(x) > 99 ? (x > 0 ? "> 99" : "< −99") : f(x, 1));
 const pc = (x: number | null | undefined, d = 0) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : `${(x * 100).toFixed(d)}%`);
 const gb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.round(b / 1e6)} MB`);
 const clock = (t: number) => {
@@ -84,7 +87,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
             onClick={() => {
               if (!anyLive) return setMsg("Set a deployed strategy to live first — arming only affects strategies set to live.");
               const names = s.deployed.filter((d) => d.mode === "live").map((d) => d.name).join(", ");
-              if (window.confirm(`Arm the HFT desk?\n\nReal orders will be sent on Hyperliquid for: ${names}.\n\nEvery order passes the risk gate: at most $${s.gate.cfg.orderUsd} an order, $${s.gate.cfg.coinUsd} a coin, $${s.gate.cfg.grossUsd} in all, ${s.gate.cfg.perMin} orders a minute, and it stops for the day at a $${s.gate.cfg.dayLossUsd} loss.`))
+              if (window.confirm(`Arm the HFT desk?\n\nReal orders will be sent on Hyperliquid for: ${names}.\n\nEvery order passes the risk gate: at most $${s.gate.cfg.orderUsd} an order, $${s.gate.cfg.coinUsd} a coin, $${s.gate.cfg.grossUsd} in all, ${s.gate.cfg.perMin} orders a minute, ${s.gate.cfg.sameDir ?? 1} strateg${(s.gate.cfg.sameDir ?? 1) === 1 ? "y" : "ies"} a coin in one direction, and it stops for the day at a $${s.gate.cfg.dayLossUsd} loss. A strategy new to live trades smaller orders on a trial beside a paper twin, and is paused by itself if live does clearly worse.`))
                 act(api.arm(true), "Armed. Real orders go out for the strategies set to live.");
             }}
           >
@@ -128,14 +131,24 @@ export function HftDesk({ explain }: { explain: boolean }) {
         <CandTable cands={cands} sel={sel} onSel={setSel} deployedIds={deployedIds} stageName={stageName} stageIdx={stageIdx} total={s.stages.length} />
       )}
       {pick && <CandDetail c={pick} s={s} busy={busy} deployed={deployedIds.has(pick.id)} onDeploy={() => act(api.deploy(pick.id), `Deployed on paper: ${pick.name}. It trades the live feed tick by tick — compare its paper numbers with its test below.`)} stageName={stageName} />}
-      <h4 className="hft-h">Deployed · {s.deployed.length}</h4>
+      <h4 className="hft-h">
+        Deployed · {s.deployed.length}
+        {s.deployed.some((d) => d.ready) && <span className="hft-badge ready"> {s.deployed.filter((d) => d.ready).length} ready for live</span>}
+      </h4>
+      <div className="muted hft-auto-line" data-hft-auto>
+        {s.cfg.autoPaper
+          ? `Strategies that pass the gauntlet to “${stageName(s.cfg.autoStage)}” go on paper by themselves (up to ${s.cfg.autoMax} at once; ${s.deployed.filter((d) => d.auto).length} now). One that loses money over ${s.retireTrades} live-feed trades is retired. Ready for live = ${s.ready.trades}+ trades over ${s.ready.hours}+ hours, in profit with t ≥ ${s.ready.t} and profit factor ≥ ${s.ready.pf} — you get a Telegram message; it never goes live by itself.`
+          : "Automatic paper trading is off (HFT settings): deploy strategies yourself from the list above."}
+      </div>
       {!s.deployed.length ? (
-        <div className="muted hft-empty">Nothing deployed. Pick a strategy above and deploy it: it starts on paper.</div>
+        <div className="muted hft-empty">Nothing on paper yet. Strategies that pass the gauntlet go on paper by themselves — or pick one above and deploy it.</div>
       ) : (
         <div className="hft-deployed">
-          {s.deployed.map((d) => (
-            <DeployedCard key={d.id} d={d} s={s} busy={busy} act={act} />
-          ))}
+          {[...s.deployed]
+            .sort((a, b) => Number(b.live) - Number(a.live) || Number(b.ready) - Number(a.ready) || (b.life?.netBps ?? 0) - (a.life?.netBps ?? 0))
+            .map((d) => (
+              <DeployedCard key={d.id} d={d} s={s} busy={busy} act={act} />
+            ))}
         </div>
       )}
       <h4 className="hft-h">Risk gate</h4>
@@ -263,7 +276,7 @@ function CandTable({ cands, sel, onSel, deployedIds, stageName, stageIdx, total 
             <td className={`mono ${tone(c.oos.avgNet)}`}>{f(c.oos.avgNet, 2)}</td>
             <td className="mono">{f(c.oos.pf, 2)}</td>
             <td className="mono">{f(c.oos.sharpe, 1)}</td>
-            <td className="mono">{f(c.oos.t, 1)}</td>
+            <td className="mono">{tf(c.oos.t)}</td>
             <td className="mono">{pc(c.oos.maxDD, 2)}</td>
             <td className={`mono ${tone(c.oos.retDay)}`}>{pc(c.oos.retDay, 2)}</td>
             <td className="mono">{f(c.oos.holdS, 1)}s</td>
@@ -283,7 +296,7 @@ function StatRows({ a, b, la, lb }: { a: HftStats; b: HftStats | null; la: strin
     ["Average trade before fees (bps)", (x) => f(x.avgGross, 2)],
     ["Profit factor", (x) => f(x.pf, 2)],
     ["Sharpe (a year)", (x) => f(x.sharpe, 2)],
-    ["t (per trade)", (x) => f(x.t, 2)],
+    ["t (per trade)", (x) => tf(x.t)],
     ["Deepest drawdown at 1×", (x) => pc(x.maxDD, 2)],
     ["Return a day at 1×", (x) => pc(x.retDay, 3)],
     ["Average hold", (x) => `${f(x.holdS, 1)} s`],
@@ -355,7 +368,15 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
       <div className="hft-detail-head">
         <b>{d.name}</b>
         <span className={`hft-badge ${d.live ? "live" : d.mode === "live" ? "wait" : ""}`}>{d.live ? "LIVE ORDERS" : d.mode === "live" ? (s.armed ? "live (next trade)" : "live — desk not armed") : "paper"}</span>
-        {d.proven && <span className="hft-badge proven">proven on the live feed</span>}
+        {d.ready && <span className="hft-badge ready">READY FOR LIVE</span>}
+        {d.auto && <span className="hft-badge auto" title="It passed the gauntlet and the desk put it on paper by itself">found by the desk</span>}
+        {d.mode === "live" && d.trial && !d.trial.done && (
+          <span className="hft-badge trial" title={`$${d.trial.usd} an order until it passes its trial`}>
+            TRIAL
+          </span>
+        )}
+        {d.live && d.resting > 0 && <span className="hft-badge rest">{d.resting} resting</span>}
+        {d.live && d.liveTp && <span className="hft-badge rest">target resting</span>}
         <span className="muted"> · {d.on ? d.state : "paused"}</span>
         <span className="grow" />
         <label className="check" title="Run it (paper or live)">
@@ -364,7 +385,7 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
         <select className="ctl" value={d.mode} disabled={busy} onChange={(e) => act(api.mode(d.id, e.target.value as "paper" | "live"), e.target.value === "live" ? "Set to live: it sends real orders only while the desk is armed." : "Back on paper.")}>
           <option value="paper">Paper</option>
           <option value="live" disabled={!d.liveCapable}>
-            Live{d.liveCapable ? "" : " (resting orders: paper only)"}
+            Live
           </option>
         </select>
         <button className="btn" disabled={busy} onClick={() => act(api.undeploy(d.id))}>
@@ -391,16 +412,16 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
             <td className="mono">{f(d.test.perDay, 0)}</td>
             <td className="mono">{pc(d.test.winRate)}</td>
             <td className="mono">{f(d.test.avgNet, 2)}</td>
-            <td className="mono">{f(d.test.t, 1)}</td>
+            <td className="mono">{tf(d.test.t)}</td>
             <td className="mono">{pc(d.test.retDay, 2)}</td>
           </tr>
           <tr>
-            <td>On the live feed</td>
+            <td>On the live feed (latest {st.trades})</td>
             <td className="mono">{st.trades}</td>
             <td className="mono">{f(st.perDay, 0)}</td>
             <td className="mono">{pc(st.winRate)}</td>
             <td className={`mono ${tone(st.avgNet)}`}>{f(st.avgNet, 2)}</td>
-            <td className="mono">{f(st.t, 1)}</td>
+            <td className="mono">{tf(st.t)}</td>
             <td className={`mono ${tone(st.retDay)}`}>{pc(st.retDay, 2)}</td>
           </tr>
         </tbody>
@@ -408,8 +429,10 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
       <div className="muted">
         {d.tot ? `${d.tot.signals.toLocaleString("en-US")} signals · ${d.tot.iocMissed} missed (price ran away)` : ""}
         {d.lastSignal ? ` · last signal ${clock(d.lastSignal.t)} (${d.lastSignal.dir > 0 ? "buy" : "sell"} at ${d.lastSignal.px.toPrecision(6)}, spread ${f(d.lastSignal.spread, 2)} bps)` : " · no signal yet"}
-        {!d.proven ? ` · proven on the live feed at ${s.provenTrades} trades in profit` : ""}
       </div>
+      {!d.ready && d.gaps.length > 0 && d.mode !== "live" && <div className="muted hft-gaps">Before it is ready for live: {d.gaps.join(" · ")}</div>}
+      {d.trial && <TrialLine d={d} s={s} />}
+      <StrategyCharts id={d.id} />
       {d.recent.length > 0 && (
         <div className="hft-trades mono">
           {d.recent.map((t, i) => (
@@ -423,9 +446,48 @@ function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: b
   );
 }
 
+/** a live strategy's trial: its live trades next to its paper twin's, the slippage, the size */
+function TrialLine({ d, s }: { d: HftDeployed; s: HftView }) {
+  const tr = d.trial!;
+  const L = tr.live;
+  const P = tr.paper;
+  const state = tr.paused ? `paused ${clock(tr.paused.at)} — ${tr.paused.why}` : tr.done ? `passed ${clock(tr.done)}: full size, $${tr.usd} an order` : `${L.trades} of ${tr.judge}–${tr.graduate} live trades · $${tr.usd} an order until it passes`;
+  return (
+    <div className={`hft-trial ${tr.paused ? "paused" : tr.done ? "done" : ""}`} data-hft-trial>
+      <b>Live trial</b> <span className="muted">{state}</span>
+      <div className="mono">
+        Live {L.trades} trades · <span className={tone(L.avgNet)}>{f(L.avgNet, 2)} bps</span> a trade · won {pc(L.winRate)} — paper twin {P.trades} · <span className={tone(P.avgNet)}>{f(P.avgNet, 2)} bps</span> · won {pc(P.winRate)}
+        {Number.isFinite(tr.slipBps) ? ` · slippage ${f(tr.slipBps, 1)} bps (tests assume ${f(tr.assumedSlip, 1)})` : ""}
+        {Number.isFinite(tr.fillRate) ? ` · ${pc(tr.fillRate)} of its orders filled` : ""}
+      </div>
+      {!tr.done && !tr.paused && (
+        <div className="muted">
+          Paused by itself (with a Telegram message) if, after {tr.judge} live trades, live loses and does {s.trialRules.worseBps} bps a trade worse than its twin, loses clearly, or slips more than {s.trialRules.slipX}× what the tests assume; full size once {tr.graduate} live trades are in profit and in line with the twin.
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** the delay to Hyperliquid, measured, and the one the tests use */
+function Latency({ s }: { s: HftView }) {
+  const L = s.latency;
+  if (!L) return null;
+  const ms = (x: number | null) => (x !== null && Number.isFinite(x) ? `${Math.round(x)} ms` : "—");
+  const follows = L.auto ? (L.from === "none" ? "(follows the measured delay once measured)" : `(follows the measured ${L.from === "orders" ? "orders" : "requests"})`) : "(your setting)";
+  return (
+    <div className="muted" data-hft-latency>
+      Delay to Hyperliquid: {L.nPing ? `requests ${ms(L.pingMs)} (75 % under ${ms(L.pingP75)}, ${L.nPing} timed)` : "not measured yet"}
+      {L.nOrder ? ` · real orders ${ms(L.orderMs)} (75 % under ${ms(L.orderP75)}, ${L.nOrder})` : ""}
+      {L.feedLagMs !== null ? ` · the book arrives ${ms(L.feedLagMs)} after the exchange stamps it` : ""} · the tests and paper trades assume <b>{L.used} ms</b> {follows}
+    </div>
+  );
+}
+
 function Gate({ s, explain }: { s: HftView; explain: boolean }) {
   const g = s.gate;
-  const names: Record<string, string> = { size: "Size", band: "Price band", position: "Position", rate: "Message rate", loss: "Loss limit", data: "Stale data / spread", killed: "Kill switch" };
+  const names: Record<string, string> = { size: "Size", band: "Price band", position: "Position", stack: "Stacking", rate: "Message rate", loss: "Loss limit", data: "Stale data / spread", killed: "Kill switch" };
+  const same = g.cfg.sameDir ?? 1;
   return (
     <div className="hft-gate" data-hft-gate>
       <div className="hft-gate-row">
@@ -442,10 +504,16 @@ function Gate({ s, explain }: { s: HftView; explain: boolean }) {
         </span>
       </div>
       <div className="muted">
-        Limits: ${g.cfg.orderUsd} an order · ${g.cfg.coinUsd} a coin · ${g.cfg.grossUsd} in all · {g.cfg.perMin} orders a minute ({g.perMinNow} now) · {g.cfg.bandBps} bps band · stop for the day at −${g.cfg.dayLossUsd} · pause after {g.cfg.streak} losses in a row · no order on a book older than {g.cfg.staleMs / 1000} s
+        Limits: ${g.cfg.orderUsd} an order · ${g.cfg.coinUsd} a coin · ${g.cfg.grossUsd} in all · {same} live strateg{same === 1 ? "y" : "ies"} a coin in one direction · {g.cfg.perMin} orders a minute ({g.perMinNow} now) · {g.cfg.bandBps} bps band · stop for the day at −${g.cfg.dayLossUsd} · pause after {g.cfg.streak} losses in a row · no order on a book older than {g.cfg.staleMs / 1000} s
         {g.pausedUntil > s.at ? ` · paused until ${new Date(g.pausedUntil).toLocaleTimeString()}` : ""}
       </div>
-      {explain && <p className="muted">Every live order passes every gate before it leaves this computer (blocked counts above). Closing a position is never blocked. The kill switch fires by itself at the day&apos;s loss limit or after {g.cfg.maxErrors} failed orders in a row.</p>}
+      {s.exposure && <Exposure s={s} />}
+      <Latency s={s} />
+      {explain && (
+        <p className="muted">
+          Every live order passes every gate before it leaves this computer (blocked counts above). Orders on their way or resting count as held, and only {same} live strateg{same === 1 ? "y" : "ies"} may hold one coin in one direction — several strategies taking the same signal cannot stack into one big position. Closing a position is never blocked. The kill switch fires by itself at the day&apos;s loss limit or after {g.cfg.maxErrors} failed orders in a row (an order that simply found no fill at its price is not a failure). The app&apos;s own order limit (the ticket&apos;s ⚙ limits) also applies to HFT orders — market making sends many.
+        </p>
+      )}
     </div>
   );
 }
@@ -463,6 +531,10 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
   const [gate, setGate] = useState({ ...c.gate });
   const [breed, setBreed] = useState(c.breed);
   const [minPerDay, setMinPerDay] = useState(String(c.minPerDay));
+  const [autoPaper, setAutoPaper] = useState(c.autoPaper);
+  const [autoStage, setAutoStage] = useState(c.autoStage);
+  const [autoMax, setAutoMax] = useState(String(c.autoMax));
+  const [latAuto, setLatAuto] = useState(c.latAuto !== false);
   const num = (v: string) => Number(v);
   const G = (k: keyof typeof gate, label: string) => (
     <label>
@@ -500,9 +572,29 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
           <span>Fewest trades a day to count as HFT</span>
           <input className="ctl mono" value={minPerDay} onChange={(e) => setMinPerDay(e.target.value)} style={{ width: 80 }} />
         </label>
+        <label className="check">
+          <input type="checkbox" checked={autoPaper} onChange={(e) => setAutoPaper(e.target.checked)} /> Put strategies that pass the gauntlet on paper by themselves
+        </label>
         <label>
-          <span>Latency to the exchange, ms (tested with this)</span>
-          <input className="ctl mono" value={lat} onChange={(e) => setLat(e.target.value)} style={{ width: 80 }} />
+          <span>…once they reach</span>
+          <select className="ctl" value={autoStage} onChange={(e) => setAutoStage(e.target.value)}>
+            {s.stages.slice(2).map((st) => (
+              <option key={st.id} value={st.id}>
+                {st.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          <span>…at most this many at once</span>
+          <input className="ctl mono" value={autoMax} onChange={(e) => setAutoMax(e.target.value)} style={{ width: 80 }} />
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={latAuto} onChange={(e) => setLatAuto(e.target.checked)} /> Test with the delay measured to Hyperliquid (now {c.costs.latMs} ms)
+        </label>
+        <label>
+          <span>…or this delay, ms</span>
+          <input className="ctl mono" value={lat} disabled={latAuto} onChange={(e) => setLat(e.target.value)} style={{ width: 80 }} />
         </label>
         <label>
           <span>Fees, bps: taker / maker</span>
@@ -519,6 +611,7 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
         {G("dayLossUsd", "Stop for the day at a loss of, $")}
         {G("streak", "Pause after this many losses in a row")}
         {G("maxSpreadBps", "Widest spread to trade, bps")}
+        {G("sameDir", "Live strategies on one coin in one direction")}
         <button
           className="btn"
           disabled={busy}
@@ -529,7 +622,11 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
               pace,
               breed,
               minPerDay: num(minPerDay),
-              costs: { latMs: num(lat), takerBps: num(taker), makerBps: num(maker) },
+              autoPaper,
+              autoStage,
+              autoMax: num(autoMax),
+              latAuto,
+              costs: { ...(latAuto ? {} : { latMs: num(lat) }), takerBps: num(taker), makerBps: num(maker) },
               gate,
             })
           }
@@ -538,5 +635,19 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
         </button>
       </div>
     </Popover>
+  );
+}
+
+/** what the HFT strategies hold now, by coin, and what is on its way or resting */
+function Exposure({ s }: { s: HftView }) {
+  const x = s.exposure;
+  const coins = Object.entries(x.byCoin).filter(([, v]) => Math.abs(v) > 0.005);
+  const usd = (v: number) => `${v < 0 ? "−" : ""}$${Math.abs(v).toFixed(2)}`;
+  return (
+    <div className="muted" data-hft-exposure>
+      HFT holds {usd(x.heldUsd)} across coins of ${s.gate.cfg.grossUsd}
+      {coins.map(([k, v]) => ` · ${k} ${v >= 0 ? "+" : ""}${usd(v)}`).join("")}
+      {x.pendingUsd > 0 ? ` · ${usd(x.pendingUsd)} in orders on their way or resting (counted as held)` : ""}
+    </div>
   );
 }

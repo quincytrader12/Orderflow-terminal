@@ -10,6 +10,7 @@ import { BotManager } from './amt/bots.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
 import { FlowRecorder } from './cswarm/flowRecorder.mjs';
 import { HftDesk } from './hft/desk.mjs';
+import { readyText, trialText, tapText } from './hft/readyCard.mjs';
 import { LabService } from './lab/lab.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
 import { Db, isLocked, openWithRetry } from './db.mjs';
@@ -1021,6 +1022,7 @@ function registerIpc() {
   handle('hft:mode', (_e, id, mode) => desk().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
   handle('hft:arm', (_e, on, secretId) => desk().arm(Boolean(on), secretId ? String(secretId) : ''));
   handle('hft:kill', () => desk().kill());
+  handle('hft:chart', (_e, id, minutes) => desk().chart(String(id), Number(minutes) || 30));
   handle('hft:resetKill', () => desk().resetKill());
   handle('cswarm:state', () => cswarm.state());
   handle('cswarm:start', async () => {
@@ -1540,7 +1542,7 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     commands = new TelegramCommands(s.fields.token, chat, () => ({ ...tgStatus, wallet: walletReply() }), fetch, (e) => console.warn('telegram', e?.message ?? e), {
       answerBasics: () => basicsOn,
       command: async (cmd) => (cmd === '/log' || cmd === '/logs' ? [logReply(logFile())] : cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
-      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : approvals.tap(data)),
+      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : String(data).startsWith('hf:') ? (hft ? hft.tap(data) : tapText('lapsed')) : approvals.tap(data)),
     });
     void commands.run();
   };
@@ -2102,6 +2104,20 @@ app.whenReady().then(async () => {
       }
       // the HFT desk: its own tick feeds and tape, the breeder thread, the deployed strategies on paper —
       // started once the app has settled; real orders only when you arm it
+      // an HFT message to the phone, with its buttons (the bot's command poller answers them); plain when that fails
+      const hftPhone = async (html, keyboard, what) => {
+        if (!care) return false;
+        try {
+          const s = vault.reveal(care.cfg.secretId);
+          if (keyboard?.length && s.kind === 'telegram' && s.fields.token && s.fields.chatId) {
+            await tgSendKeyboard(s.fields.token, s.fields.chatId, html, keyboard);
+            return true;
+          }
+        } catch (err) {
+          log('warn', `HFT message with buttons failed, sent plain (${err?.message ?? err})`);
+        }
+        return care.send(html, what);
+      };
       if (process.env.NOVUS_NO_HFT !== '1')
         setTimeout(() => {
           try {
@@ -2116,6 +2132,16 @@ app.whenReady().then(async () => {
               swarmHolds: (coin) => cswarm?.mode === 'live' && !!cswarm.openOn(coin),
               secretOf: () => cswarm?.secretId ?? '',
               // live HFT trades go to the trade journal (paper ones would be thousands a day: they stay on the desk)
+              // a strategy whose paper record proved it ready for live: a Telegram message (once per strategy)
+              onReady: async (info) => {
+                const sent = await hftPhone(readyText(info), info.keyboard, 'HFT ready-for-live');
+                log('info', `HFT desk: "${info.d.name}" is ready for live${sent ? ' — sent to Telegram' : ' — no Telegram bot to tell (set one up on the Telegram panel)'}`);
+              },
+              // a live trial paused (with buttons) or passed
+              onTrial: async (info) => {
+                const sent = await hftPhone(trialText(info), info.keyboard, `HFT trial ${info.kind}`);
+                log('info', `HFT desk: live trial of "${info.d.name}" ${info.kind}${sent ? ' — sent to Telegram' : ''}`);
+              },
               onTrade: (tr) => {
                 if (!tr.live) return;
                 journal.record(fromSwarm({ id: `hft-${tr.id}-${tr.t1}`, labId: `hft:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, setup: 'HFT desk', why: tr.name }, { labName: `HFT · ${tr.name}`, venue: venueOf(cswarm?.secretId) }));

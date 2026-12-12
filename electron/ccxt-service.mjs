@@ -310,6 +310,16 @@ export class CcxtService {
     }));
   }
 
+  /** One small timed request to a venue (its server clock): the round trip in ms — the HFT desk's delay. */
+  async ping(id) {
+    const ex = this.publicExchange(id);
+    await this.ready(ex);
+    if (!ex.has.fetchTime) throw new Error(`${id} has no time request`);
+    const t0 = performance.now();
+    const time = await ex.fetchTime();
+    return { ms: performance.now() - t0, time };
+  }
+
   async ticker(id, symbol) {
     const ex = this.publicExchange(id);
     await this.ready(ex);

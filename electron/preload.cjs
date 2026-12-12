@@ -84,6 +84,7 @@ contextBridge.exposeInMainWorld('novus', {
     arm: (on, secretId) => call('hft:arm', on, secretId),
     kill: () => call('hft:kill'),
     resetKill: () => call('hft:resetKill'),
+    chart: (id, minutes) => call('hft:chart', id, minutes),
     onState: (fn) => listen(hftListeners, fn),
   },
   lab: {

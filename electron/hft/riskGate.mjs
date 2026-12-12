@@ -35,6 +35,8 @@ export const GATE_DEFAULTS = {
   maxSpreadBps: 6,
   /** orders that fail in a row before the kill switch fires */
   maxErrors: 5,
+  /** live HFT strategies holding (or entering) one coin in one direction at once — no stacking on one signal */
+  sameDir: 1,
 };
 
 const DAY = 86_400_000;
@@ -44,7 +46,7 @@ export class RiskGate {
     this.cfg = { ...GATE_DEFAULTS, ...cfg };
     this.now = now;
     this.sent = [];
-    this.blocked = { size: 0, band: 0, position: 0, rate: 0, loss: 0, data: 0, killed: 0 };
+    this.blocked = { size: 0, band: 0, position: 0, stack: 0, rate: 0, loss: 0, data: 0, killed: 0 };
     this.passed = 0;
     this.day = Math.floor(now() / DAY);
     this.dayPnl = 0;

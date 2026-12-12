@@ -23,7 +23,10 @@ export class Runner {
    * @param o.fam   family id   @param o.p   settings   @param o.coin
    * @param o.costs HFT_COSTS-shaped
    * @param o.bias  (t) => +1 | −1 | 0: the candle strategy's direction now (only read when p.bias is set)
-   * @param o.live  optional executor { enter(runner, dir, px, t), exit(runner, why, t) } — real orders
+   * @param o.live  optional executor — real orders:
+   *                  enter(runner, dir, px, t)   a taken entry (the executor reports open() or liveMissed())
+   *                  rest(runner, orders, t)     resting entries [{dir, px, until}] (it reports restFilled() or restGone())
+   *                  exit(runner, why, t)        out of the position (it reports close())
    * @param o.keep  keep at most this many closed trades (live; the totals keep counting)
    */
   constructor({ fam, p, coin = '', costs = HFT_COSTS, bias = null, live = null, keep = Infinity, id = '' }) {
@@ -44,7 +47,9 @@ export class Runner {
     this.order = null;
     this.pos = null;
     this.trades = [];
-    this.tot = { n: 0, wins: 0, net: 0, gross: 0, makerIn: 0, restTried: 0, restFilled: 0, iocMissed: 0, signals: 0 };
+    // up / dn / ss: the sum of the winning trades, of the losing ones (as a positive number) and of the
+    // squared results — the profit factor and the t of every trade, not only the ones kept
+    this.tot = { n: 0, wins: 0, net: 0, gross: 0, up: 0, dn: 0, ss: 0, makerIn: 0, restTried: 0, restFilled: 0, iocMissed: 0, signals: 0 };
     this.lastSignal = null;
   }
 
@@ -83,21 +88,24 @@ export class Runner {
       ])
         if (this.biasOk(t, dir)) this.rest.push({ dir, px, from: t + this.c.latMs, until: t + this.c.latMs + ttl, queue: null });
       this.tot.restTried += this.rest.length ? 1 : 0;
+      if (this.live && this.rest.length) this.live.rest(this, this.rest, t);
       return;
     }
     const d = this.F.wish(s, p, t);
     if (!d || !this.biasOk(t, d)) return;
     this.tot.signals++;
     this.lastSignal = { t, dir: d, px: s.mid, spread: s.spreadBps };
+    if (p.maker) {
+      this.rest.push({ dir: d, px: d > 0 ? s.bid : s.ask, from: t + this.c.latMs, until: t + this.c.latMs + Math.max(1, p.ttl) * 1000, queue: null });
+      this.tot.restTried++;
+      // live: a real post-only order at the same price, for the same time
+      if (this.live) this.live.rest(this, this.rest, t);
+      return;
+    }
     if (this.live) {
       this.state = 'pendIn';
       this.order = { dir: d, live: true, sent: t };
       this.live.enter(this, d, d > 0 ? s.ask : s.bid, t);
-      return;
-    }
-    if (p.maker) {
-      this.rest.push({ dir: d, px: d > 0 ? s.bid : s.ask, from: t + this.c.latMs, until: t + this.c.latMs + Math.max(1, p.ttl) * 1000, queue: null });
-      this.tot.restTried++;
       return;
     }
     this.state = 'pendIn';
@@ -106,6 +114,8 @@ export class Runner {
 
   /** resting entries: wait for the queue, a trade through, or the time to run out */
   resting(s, t, ev) {
+    // live: the exchange fills (or not) the real orders — the executor reports restFilled() / restGone()
+    if (this.live) return;
     for (const r of this.rest) {
       if (t < r.from) continue;
       if (r.queue === null) {
@@ -153,6 +163,19 @@ export class Runner {
     this.open(o.dir, px * (1 + (o.dir * this.c.slipBps) / 1e4), t, false, s);
   }
 
+  /** the live executor: a resting entry was filled (at the exchange's average price) */
+  restFilled(dir, px, t) {
+    this.rest = [];
+    this.tot.restFilled++;
+    return this.open(dir, px, t, true, null);
+  }
+
+  /** the live executor: the resting entries ran out of time (or were refused) without a fill */
+  restGone(t) {
+    this.rest = [];
+    if (!this.F.mm) this.coolUntil = Math.max(this.coolUntil, t + 1000);
+  }
+
   /** a filled entry (paper, or the live executor's report) */
   open(dir, px, t, maker, s) {
     this.state = 'in';
@@ -186,7 +209,8 @@ export class Runner {
     let why = null;
     if ((exitPx - q.stop) * q.dir <= 0) why = 'stop';
     else if (!(p.tpMaker || this.F.mm) && (exitPx - q.target) * q.dir >= 0) why = 'target';
-    else if (this.live && (p.tpMaker || this.F.mm) && (exitPx - q.target) * q.dir >= 0) why = 'target';
+    // live with a resting target: the exchange fills it (the executor reports); without one (refused), taken
+    else if (this.live && (p.tpMaker || this.F.mm) && !this.liveTp && (exitPx - q.target) * q.dir >= 0) why = 'target';
     else if (t - q.at >= p.hold * 1000) why = 'time';
     else if (s.bookAge(t) > 5000) why = 'data';
     else if (this.F.out && this.F.out(s, p, q.dir)) why = 'signal';
@@ -204,13 +228,21 @@ export class Runner {
     this.close(px, t, o.why, false);
   }
 
-  /** a closed trade (paper, or the live executor's report) */
-  close(px, t, why, maker) {
+  /**
+   * a closed trade (paper, or the live executor's report). `outFee`: the exit's fee in bps when it was
+   * part resting, part taken (live); otherwise the maker or taker fee.
+   */
+  close(px, t, why, maker, outFee = null) {
     const q = this.pos;
     const gross = ((px - q.entry) / q.entry) * q.dir * 1e4;
-    const fees = (q.maker ? this.c.makerBps : this.c.takerBps) + (maker ? this.c.makerBps : this.c.takerBps);
+    const fees = (q.maker ? this.c.makerBps : this.c.takerBps) + (Number.isFinite(outFee) ? outFee : maker ? this.c.makerBps : this.c.takerBps);
     const net = gross - fees;
     const tr = { t0: q.at, t1: t, dir: q.dir, entry: q.entry, exit: px, gross, net, why, makerIn: q.maker, makerOut: maker };
+    // a live trade: marked, with the entry's slippage against the price that triggered it
+    if (this.live) {
+      tr.live = true;
+      if (Number.isFinite(q.slip)) tr.slip = q.slip;
+    }
     this.trades.push(tr);
     if (this.trades.length > this.keep) this.trades.splice(0, this.trades.length - this.keep);
     const T = this.tot;
@@ -218,6 +250,9 @@ export class Runner {
     if (net > 0) T.wins++;
     T.net += net;
     T.gross += gross;
+    if (net > 0) T.up = (T.up ?? 0) + net;
+    else T.dn = (T.dn ?? 0) - net;
+    T.ss = (T.ss ?? 0) + net * net;
     this.state = 'flat';
     this.pos = null;
     this.order = null;
@@ -235,7 +270,8 @@ export class Runner {
 
   /** a gap in the data: a paper position is closed at the last price, any resting order is gone */
   gap(s, t) {
-    this.rest = [];
+    // (live resting orders are the executor's: it cancels them)
+    if (!this.live) this.rest = [];
     if (this.state === 'pendIn' && !this.live) {
       this.state = 'flat';
       this.order = null;
@@ -325,4 +361,30 @@ export function statsOf(trades, from = -Infinity, to = Infinity, spanMs = null) 
     makerIn: mk / n,
   });
   return out;
+}
+
+/**
+ * A strategy's whole record from its running totals (every trade since it was deployed, not only
+ * the ones kept): trades, wins, losses, win rate, net, average, profit factor and t.
+ */
+export function lifeOf(tot, fromT = NaN, now = NaN) {
+  const n = tot?.n ?? 0;
+  const wins = tot?.wins ?? 0;
+  const net = tot?.net ?? 0;
+  const mean = n ? net / n : NaN;
+  const v = n > 1 ? ((tot.ss ?? 0) - n * mean * mean) / (n - 1) : NaN;
+  const sd = v > 0 ? Math.sqrt(v) : NaN;
+  const days = Number.isFinite(fromT) && Number.isFinite(now) ? Math.max(1 / 24, (now - fromT) / 86_400_000) : NaN;
+  return {
+    trades: n,
+    wins,
+    losses: n - wins,
+    winRate: n ? wins / n : NaN,
+    netBps: net,
+    avgNet: mean,
+    pf: (tot?.dn ?? 0) > 0 ? (tot.up ?? 0) / tot.dn : (tot?.up ?? 0) > 0 ? Infinity : NaN,
+    t: sd > 0 ? (mean / sd) * Math.sqrt(n) : NaN,
+    perDay: n && days > 0 ? n / days : NaN,
+    days,
+  };
 }

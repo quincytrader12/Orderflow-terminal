@@ -762,6 +762,37 @@ export interface HftTrade {
   why: string;
   makerIn: boolean;
   makerOut: boolean;
+  /** a live trade (real orders), and its entry's slippage in bps */
+  live?: boolean;
+  slip?: number;
+}
+/** a live strategy's trial: its live trades next to its paper twin's over the same time */
+export interface HftTrial {
+  from: number;
+  usd: number;
+  done: number | null;
+  paused: { at: number; why: string } | null;
+  live: { trades: number; avgNet: number; winRate: number; t: number; sumNet: number; pf: number };
+  paper: { trades: number; avgNet: number; winRate: number; t: number; sumNet: number; pf: number };
+  slipBps: number;
+  slips: number;
+  assumedSlip: number;
+  fillRate: number;
+  judge: number;
+  graduate: number;
+}
+export interface HftLatency {
+  pingMs: number;
+  pingP75: number;
+  orderMs: number;
+  orderP75: number;
+  nPing: number;
+  nOrder: number;
+  from: 'orders' | 'ping' | 'none';
+  measured: number;
+  used: number;
+  auto: boolean;
+  feedLagMs: number | null;
 }
 export interface HftDeployed {
   id: string;
@@ -780,9 +811,48 @@ export interface HftDeployed {
   live: boolean;
   tot: { n: number; wins: number; net: number; signals: number; iocMissed: number; restTried: number; restFilled: number } | null;
   stats: HftStats;
-  proven: boolean;
+  /** every trade since it was deployed */
+  life: HftLife;
+  /** its paper record proved it ready for live */
+  ready: boolean;
+  /** what it still needs to be ready for live */
+  gaps: string[];
+  /** put on paper by the desk itself (it passed the gauntlet) */
+  auto?: boolean;
+  readyAt?: number | null;
   recent: HftTrade[];
   lastSignal: { t: number; dir: number; px: number; spread: number } | null;
+  /** its live trial (null: never set live) */
+  trial: HftTrial | null;
+  /** live orders resting on the exchange now, and whether its target rests there */
+  resting: number;
+  liveTp: boolean;
+}
+export interface HftLife {
+  trades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  netBps: number;
+  avgNet: number;
+  pf: number;
+  t: number;
+  perDay: number;
+  days: number;
+}
+/** what a deployed strategy's charts show */
+export interface HftChart {
+  id: string;
+  coin: string;
+  from: number;
+  now: number;
+  prices: [number, number][];
+  trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string }[];
+  pos: { dir: number; entry: number; at: number; maker: boolean } | null;
+  rest: { dir: number; px: number }[];
+  curve: [number, number][];
+  life: HftLife;
+  orderUsd: number;
 }
 export interface HftCoinView {
   feed: string;
@@ -807,6 +877,8 @@ export interface HftGateCfg {
   staleMs: number;
   maxSpreadBps: number;
   maxErrors: number;
+  /** live strategies holding one coin in one direction at once */
+  sameDir: number;
 }
 export interface HftCfg {
   on: boolean;
@@ -818,6 +890,11 @@ export interface HftCfg {
   minPerDay: number;
   costs: { takerBps: number; makerBps: number; slipBps: number; latMs: number; bandBps: number };
   gate: HftGateCfg;
+  autoPaper: boolean;
+  autoStage: string;
+  autoMax: number;
+  /** the delay the tests assume follows the measured one */
+  latAuto?: boolean;
 }
 export interface HftView {
   on: boolean;
@@ -834,7 +911,12 @@ export interface HftView {
   notes: { t: number; text: string; kind: string }[];
   stages: { id: string; name: string; plain: string }[];
   families: Record<string, { name: string; short: string; plain: string; papers: string[] }>;
-  provenTrades: number;
+  ready: { trades: number; hours: number; t: number; pf: number };
+  retireTrades: number;
+  /** what the HFT strategies hold now, and what is on its way or resting */
+  exposure: { coinUsd: number; grossUsd: number; heldUsd: number; pendingUsd: number; byCoin: Record<string, number> };
+  latency: HftLatency;
+  trialRules: { share: number; minUsd: number; judge: number; graduate: number; giveUp: number; worseBps: number; slipX: number };
   at: number;
 }
 
@@ -937,6 +1019,7 @@ export interface NovusApi {
     arm(on: boolean, secretId?: string): Promise<HftView>;
     kill(): Promise<HftView>;
     resetKill(): Promise<HftView>;
+    chart(id: string, minutes?: number): Promise<HftChart>;
     onState(fn: (s: HftView) => void): () => void;
   };
   lab: {

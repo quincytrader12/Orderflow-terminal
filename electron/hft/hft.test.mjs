@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BOOK, Cursor, LEAD, listTapes, readM1, TapeWriter, TRADE, m1Buf } from './tape.mjs';
 import { TickState } from './state.mjs';
-import { Runner, statsOf } from './runner.mjs';
+import { Runner, statsOf, lifeOf } from './runner.mjs';
 import { FAMILIES, FAMILY_IDS, describe as words, mutateParams, nudgeParams, randomParams } from './families.mjs';
 import { coverage, loadTape, replay } from './sim.mjs';
 import { breedRound, familiesFor, firstStages, randomBeat, rngOf, stageRank } from './gauntlet.mjs';
@@ -284,5 +284,31 @@ describe('the replay and the gauntlet', () => {
     const fs = firstStages(xs, cov, 7 * 86_400_000);
     expect(fs.stage).toBe('holdout');
     expect(fs.why).toMatch(/trades a day/);
+  });
+});
+
+describe('a strategy\'s whole record from its running totals', () => {
+  it('matches the trade-by-trade numbers, and keeps counting after old trades are dropped', () => {
+    const all = new Runner({ fam: 'qimb', p: { tp: 5, sl: 5, hold: 10, cool: 0, maxSpread: 9, maker: 0, tpMaker: 0, ttl: 1, flip: 0, bias: 'none' } });
+    const few = new Runner({ fam: 'qimb', p: all.p, keep: 10 });
+    const r = rngOf(5);
+    for (let i = 0; i < 200; i++) {
+      const px = 100 * (1 + (r() * 30 - 12) / 1e4);
+      for (const x of [all, few]) {
+        x.pos = { dir: 1, entry: 100, at: i * 1000, maker: false };
+        x.close(px, i * 1000 + 500, 'time', false);
+      }
+    }
+    const s = statsOf(all.trades);
+    for (const x of [all, few]) {
+      const L = lifeOf(x.tot);
+      expect(L.trades).toBe(200);
+      expect(L.wins + L.losses).toBe(200);
+      expect(L.winRate).toBeCloseTo(s.winRate, 9);
+      expect(L.avgNet).toBeCloseTo(s.avgNet, 9);
+      expect(L.pf).toBeCloseTo(s.pf, 9);
+      expect(L.t).toBeCloseTo(s.t, 6);
+    }
+    expect(few.trades.length).toBe(10);
   });
 });
