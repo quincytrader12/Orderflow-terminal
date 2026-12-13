@@ -126,6 +126,21 @@ describe('the tape', () => {
 });
 
 describe('the tick state', () => {
+  it('reads the recent range (before the last second) against the mid now', () => {
+    const s = new TickState();
+    // 20 s between 99.99/100.01 and 100.03/100.05 (mid 100 … 100.04), then a jump to mid 100.10
+    for (let t = 0; t <= 20_000; t += 200) {
+      const m = t % 2000 < 1000 ? 100 : 100.04;
+      s.onBook(t, m - 0.01, m + 0.01, 5, 5);
+    }
+    s.onBook(21_500, 100.09, 100.11, 5, 5);
+    const r = s.rangeBps(15_000, 21_500);
+    expect(r[0]).toBeCloseTo(((100.04 - 100.1) / 100.1) * 1e4, 3);
+    expect(r[1]).toBeCloseTo(((100.1 - 100) / 100.1) * 1e4, 3);
+    expect(s.rangeBps(15_000, 21_500)).toBe(r);
+    expect(new TickState().rangeBps(5000, 0)).toBeNull();
+  });
+
   it('reads order-flow imbalance the way Cont, Kukanov & Stoikov define it', () => {
     const s = new TickState();
     s.onBook(0, 100, 101, 5, 5);
@@ -303,6 +318,48 @@ describe('the v2.11.1 families read the tick as their papers say', () => {
     expect(up.ask).toBeGreaterThan(calm.ask);
     expect(F.mmflow.quotes(st({ ofiZ: () => -2 }), p).bid).toBeLessThan(calm.bid);
     expect(F.mmflow.quotes(st({ vpin: 0.9 }), p)).toBeNull();
+  });
+  it('queue depletion trades through the side whose best queue is nearly gone', () => {
+    const p = { q: 0.2, o: 3, ofi: 0 };
+    expect(F.deplete.wish(st({ depth: 10, aq1: 1, bq1: 9 }), p, 0)).toBe(1);
+    expect(F.deplete.wish(st({ depth: 10, bq1: 1, aq1: 9 }), p, 0)).toBe(-1);
+    expect(F.deplete.wish(st({ depth: 10, aq1: 5, bq1: 9 }), p, 0)).toBe(0);
+    expect(F.deplete.wish(st({ depth: 10, aq1: 1, bq1: 2 }), p, 0)).toBe(0);
+  });
+  it('quiet-range breakout goes with a break out of a narrow range, with the flow', () => {
+    const p = { w: 1, c: 1.5, x: 0.5, fl: 1 };
+    // range 15 s: the mid is 1 bp above the old high, 4 bps above the low → width 3 bps, quiet enough (1.5 × 1 × √15 ≈ 5.8)
+    expect(F.rangebreak.wish(st({ rangeBps: () => [-1, 4], flowImb: () => 0.4 }), p, 0)).toBe(1);
+    expect(F.rangebreak.wish(st({ rangeBps: () => [-1, 4], flowImb: () => -0.4 }), p, 0)).toBe(0);
+    expect(F.rangebreak.wish(st({ rangeBps: () => [4, -1], flowImb: () => -0.4 }), p, 0)).toBe(-1);
+    // a wide range is not quiet
+    expect(F.rangebreak.wish(st({ rangeBps: () => [-1, 20], flowImb: () => 0.4 }), p, 0)).toBe(0);
+    expect(F.rangebreak.wish(st({ rangeBps: () => null }), p, 0)).toBe(0);
+  });
+  it('trend pullback rejoins a run after a dip, once the takers turn back', () => {
+    const p = { w: 1, z: 1.5, pb: 1, turn: 1 };
+    expect(F.pullback.wish(st({ retBps: (ms) => (ms === 3000 ? -2 : 20), flowImb: () => 0.3 }), p, 0)).toBe(1);
+    expect(F.pullback.wish(st({ retBps: (ms) => (ms === 3000 ? 1 : 20), flowImb: () => 0.3 }), p, 0)).toBe(0);
+    expect(F.pullback.wish(st({ retBps: (ms) => (ms === 3000 ? -2 : 20), flowImb: () => -0.3 }), p, 0)).toBe(0);
+  });
+  it('exhaustion fade trades against a one-sided push whose takers stopped and price stalled', () => {
+    const p = { m: 5, f: 0.5, st: 1 };
+    const flow = (a, b) => (h) => (h === 2 ? a : b);
+    expect(F.exhaust.wish(st({ retBps: (ms) => (ms === 1000 ? 0 : 10), flowImb: flow(0.8, -0.1) }), p, 0)).toBe(-1);
+    expect(F.exhaust.wish(st({ retBps: (ms) => (ms === 1000 ? 0 : 10), flowImb: flow(0.8, 0.5) }), p, 0)).toBe(0);
+    expect(F.exhaust.wish(st({ retBps: (ms) => (ms === 1000 ? 1 : 10), flowImb: flow(0.8, -0.1) }), p, 0)).toBe(0);
+    expect(F.exhaust.wish(st({ retBps: () => 2, flowImb: flow(0.8, -0.1) }), p, 0)).toBe(0);
+  });
+  it('microprice market making quotes around the microprice and drops the side about to be run over', () => {
+    const p = { half: 1, skew: 0, tip: 0.6, vpin: 0.8 };
+    const both = F.mmmicro.quotes(st({}), p, 0);
+    expect(both.bid > 0 && both.ask > 0).toBe(true);
+    const up = F.mmmicro.quotes(st({ imb1: 0.8, microBps: 0.5 }), p, 0);
+    expect(up.bid > 0).toBe(true);
+    expect(Number.isNaN(up.ask)).toBe(true);
+    const down = F.mmmicro.quotes(st({ imb1: -0.8, microBps: -0.5 }), p, 0);
+    expect(Number.isNaN(down.bid)).toBe(true);
+    expect(F.mmmicro.quotes(st({ vpin: 0.9 }), p, 0)).toBeNull();
   });
 });
 

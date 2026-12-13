@@ -808,3 +808,33 @@ describe('v2.8: the starter army on paper', () => {
     expect(posted).toHaveLength(1);
   });
 });
+
+describe('the edge finder gives way to the HFT desk', () => {
+  it('pauses without forgetting you want it, comes back, and waits at launch while HFT only is set', async () => {
+    const now = Date.UTC(2026, 10, 6, 12);
+    const ccxt = { history: vi.fn(async (_id, sym, _tf, since) => trendWalk(3000, now, sym.startsWith('BTC') ? 3 : 4).filter((b) => b.time >= since)), fundingHistory: vi.fn(async () => []) };
+    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
+    const lab = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => inlineFarmWorker(), now: () => now });
+    await lab.farmStart({ coins: ['BTC', 'ETH'], styles: ['intraday'] });
+    const paused = await lab.farmYield('only 500 MB of memory free');
+    expect(paused).toMatchObject({ running: false, wanted: true, yielded: { why: 'only 500 MB of memory free' } });
+    expect(paused.note).toMatch(/Paused for the HFT desk/);
+    const back = await lab.farmResume();
+    expect(back).toMatchObject({ running: true, wanted: true, yielded: null });
+    await lab.farmStop();
+    // stopped by you: resume does nothing
+    expect(await lab.farmResume()).toMatchObject({ running: false, wanted: false });
+    // HFT only at launch: it waits, paused for the desk, rather than starting
+    const lab2 = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => inlineFarmWorker(), now: () => now });
+    await lab2.farmStart({ coins: ['BTC'], styles: ['intraday'] });
+    await lab2.farmYield('x');
+    lab2.farmYielded = null;
+    lab2.autoHold = () => 'HFT only is set';
+    lab2.farmAuto(0);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(lab2.farmState()).toMatchObject({ running: false, wanted: true, yielded: { why: 'HFT only is set' } });
+    lab2.autoHold = () => null;
+    expect((await lab2.farmResume()).running).toBe(true);
+    await lab2.farmStop();
+  }, 60_000);
+});

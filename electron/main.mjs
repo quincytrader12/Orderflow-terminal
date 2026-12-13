@@ -10,6 +10,7 @@ import { BotManager } from './amt/bots.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
 import { FlowRecorder } from './cswarm/flowRecorder.mjs';
 import { HftDesk } from './hft/desk.mjs';
+import { DEFAULT_PRIORITY, priorityStep } from './hft/priority.mjs';
 import { readyText, trialText, tapText } from './hft/readyCard.mjs';
 import { LabService } from './lab/lab.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
@@ -330,6 +331,15 @@ let lab;
 let flowRec = null;
 /** the HFT desk (electron/hft): tick feeds, the tape, the breeder, live paper and — when you arm it — live orders */
 let hft = null;
+/** the HFT desk's priority (who gets the computer) — read from its save until the desk has started */
+function deskPriority() {
+  if (hft) return hft.cfg.priority;
+  try {
+    return JSON.parse(readFileSync(join(app.getPath('userData'), 'hft', 'desk.json'), 'utf8'))?.cfg?.priority ?? DEFAULT_PRIORITY;
+  } catch {
+    return DEFAULT_PRIORITY;
+  }
+}
 let screens = null;
 let services = null;
 /** every finished trade, kept for good (care/journal.mjs) */
@@ -993,8 +1003,18 @@ function registerIpc() {
   handle('lab:test', (_e, spec, patch) => lab.test(spec, patch ?? {}));
   handle('lab:optimize', (_e, specs, patch) => lab.optimize(specs, patch ?? {}));
   handle('lab:farm-state', () => lab.farmState());
-  handle('lab:farm-start', (_e, patch) => lab.farmStart(patch ?? {}));
-  handle('lab:farm-stop', () => lab.farmStop(true));
+  handle('lab:farm-start', async (_e, patch) => {
+    // HFT only: the desk has the computer — the edge finder waits until the priority changes
+    if (deskPriority() === 'hftOnly' && hft?.running && hft.cfg.on !== false) throw new Error('HFT only is set on the HFT desk: change its priority to HFT first or Share to run the edge finder');
+    const r = await lab.farmStart(patch ?? {});
+    hft?.refreshPace();
+    return r;
+  });
+  handle('lab:farm-stop', async () => {
+    const r = await lab.farmStop(true);
+    hft?.refreshPace();
+    return r;
+  });
   handle('lab:farm-pin', (_e, id, on) => lab.farmPin(String(id), Boolean(on)));
   handle('lab:farm-account', (_e, usd, zar) => lab.farmAccount(usd, zar));
   handle('lab:army-deploy', (_e, authority) => deployArmy(authority === 'council' ? 'council' : 'tested'));
@@ -1021,6 +1041,7 @@ function registerIpc() {
   handle('hft:paperTop', (_e, n) => desk().paperTop(Number(n) || 12));
   handle('hft:toggle', (_e, id, on) => desk().toggle(String(id), Boolean(on)));
   handle('hft:mode', (_e, id, mode) => desk().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
+  handle('hft:modes', (_e, ids, mode) => desk().setModes(Array.isArray(ids) ? ids.map(String) : [], mode === 'live' ? 'live' : 'paper'));
   handle('hft:arm', (_e, on, secretId) => desk().arm(Boolean(on), secretId ? String(secretId) : ''));
   handle('hft:kill', () => desk().kill());
   handle('hft:chart', (_e, id, minutes) => desk().chart(String(id), Number(minutes) || 30));
@@ -2087,14 +2108,19 @@ app.whenReady().then(async () => {
         }
       }
       // the edge finder carries on by itself a while after the terminal opens (unless it was stopped)
-      if (process.env.NOVUS_NO_FARM !== '1') lab.farmAuto(90_000);
+      if (process.env.NOVUS_NO_FARM !== '1') {
+        // HFT only (the HFT desk's priority): the edge finder does not start with the terminal
+        lab.autoHold = () => (deskPriority() === 'hftOnly' ? 'HFT only is set' : null);
+        lab.farmAuto(90_000);
+      }
       // the 10-second order flow is recorded for the edge finder's coins whether or not the swarm runs
       // (the swarm records its own coins while it streams them); started once the app has settled
       if (process.env.NOVUS_NO_FLOWREC !== '1') {
         flowRec = new FlowRecorder({
           ccxt: ccxtSvc,
           save: (coin, bars) => db.recordFlowBars(coin, bars),
-          coins: () => (lab.farmCfg?.styles?.includes('flow10') ? lab.farmCfg.coins : []),
+          // only for an edge finder that is wanted: stopped (e.g. to give the HFT desk the computer), nothing is recorded for it
+          coins: () => (lab.farmWanted && !lab.farmYielded && lab.farmCfg?.styles?.includes('flow10') ? lab.farmCfg.coins : []),
           covered: () => (cswarm.running ? [...cswarm.coins.keys()] : []),
           log,
         });
@@ -2123,6 +2149,7 @@ app.whenReady().then(async () => {
         setTimeout(() => {
           try {
             hft = new HftDesk({
+              farmBusy: () => !!(lab?.farmW || lab?.farmStarting),
               ccxt: ccxtSvc,
               dir: join(app.getPath('userData'), 'hft'),
               emit: (ch, payload) => {
@@ -2149,6 +2176,29 @@ app.whenReady().then(async () => {
               },
             });
             hft.start();
+            // HFT first: the edge finder gives way when the computer runs short of memory (priority.mjs)
+            const prio = setInterval(() => {
+              try {
+                if (!hft || !lab) return;
+                hft.refreshPace();
+                const y = lab.farmYielded;
+                const free = freemem();
+                const step = priorityStep({ mode: hft.cfg.priority, deskOn: hft.cfg.on !== false, free, farmOn: !!(lab.farmW || lab.farmStarting), yielded: !!y, wanted: lab.farmWanted, since: y ? Date.now() - y.at : 0 });
+                if (step === 'yield') {
+                  const why = hft.cfg.priority === 'hftOnly' ? 'HFT only is set' : `only ${Math.round(free / 1e6)} MB of memory free`;
+                  log('info', `edge finder paused for the HFT desk (${why})`);
+                  hft.say(`the edge finder paused to give the desk the computer (${why}) — ${hft.cfg.priority === 'hftOnly' ? 'it stays off while HFT only is set' : 'it comes back by itself when there is room'}`);
+                  void lab.farmYield(why).catch((e) => log('warn', 'edge finder pause failed', e));
+                } else if (step === 'resume') {
+                  log('info', `edge finder back after its pause for the HFT desk (${Math.round(free / 1e6)} MB free)`);
+                  hft.say(`the edge finder is back (${Math.round(free / 1e6)} MB of memory free)`);
+                  void lab.farmResume().catch((e) => log('warn', 'edge finder resume failed', e));
+                }
+              } catch (e) {
+                log('warn', 'HFT priority check failed', e);
+              }
+            }, 30_000);
+            prio.unref?.();
           } catch (e) {
             log('warn', 'HFT desk failed to start', e);
           }

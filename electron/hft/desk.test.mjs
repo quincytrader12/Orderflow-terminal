@@ -836,3 +836,83 @@ describe('the desk on its own: good strategies go on paper, the ready ones are o
     await desk.stop();
   }, 30_000);
 });
+
+describe('the desk priority setting', () => {
+  it('defaults to HFT only, takes the three settings, ignores anything else, and is saved', () => {
+    const { desk, dir } = mkDesk();
+    expect(desk.cfg.priority).toBe('hftOnly');
+    desk.setConfig({ priority: 'hft' });
+    expect(desk.cfg.priority).toBe('hft');
+    desk.setConfig({ priority: 'hftOnly' });
+    expect(desk.cfg.priority).toBe('hftOnly');
+    desk.setConfig({ priority: 'everything' });
+    expect(desk.cfg.priority).toBe('hftOnly');
+    desk.setConfig({ priority: 'share' });
+    expect(desk.cfg.priority).toBe('share');
+    desk.save?.(true);
+    const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
+    expect(again.cfg.priority).toBe('share');
+    void desk.stop();
+    void again.stop();
+  });
+});
+
+describe('several strategies live at once', () => {
+  it('sets the picked ones live on a trial (never armed by it), skips unknown ones, and puts them back on paper', () => {
+    const { desk } = mkDesk();
+    desk.breed.ETH = { tried: 2, cands: [
+      { id: 'a', fam: ALWAYS.fam, coin: 'ETH', p: ALWAYS.p, name: 'A', rule: 'r', stage: 'proof', oos: { trades: 50, perDay: 100 } },
+      { id: 'b', fam: ALWAYS.fam, coin: 'ETH', p: ALWAYS.p, name: 'B', rule: 'r', stage: 'proof', oos: { trades: 50, perDay: 100 } },
+    ] };
+    desk.deploy('a');
+    desk.deploy('b');
+    desk.toggle('b', false);
+    const r = desk.setModes(['a', 'b', 'a', 'zz'], 'live');
+    expect(r.set).toEqual(['A', 'B']);
+    expect(r.skipped).toEqual([{ id: 'zz', why: 'not on the desk' }]);
+    expect(desk.deployed.every((d) => d.mode === 'live' && d.on && d.trial)).toBe(true);
+    expect(desk.armed).toBe(false);
+    expect(r.state.notes.some((n) => /set live \(2\)/.test(n.text) && /arm the desk/.test(n.text))).toBe(true);
+    const back = desk.setModes(['a', 'b'], 'paper');
+    expect(back.set).toEqual(['A', 'B']);
+    expect(desk.deployed.every((d) => d.mode === 'paper')).toBe(true);
+    expect(desk.setModes('nonsense', 'live')).toMatchObject({ set: [], skipped: [] });
+    void desk.stop();
+  });
+});
+
+describe('the breeder pace', () => {
+  it('auto: a whole core while the edge finder is not running, gentle while it is; the old gentle default moves to auto', () => {
+    let busy = false;
+    let cores = 8;
+    const { desk, dir } = mkDesk({ farmBusy: () => busy, cores: () => cores });
+    expect(desk.cfg.pace).toBe('auto');
+    expect(desk.breedPace()).toBe('full');
+    // a 4-core laptop: three quarters of a core, the rest for the windows and the feeds
+    cores = 4;
+    expect(desk.breedPace()).toBe('balanced');
+    cores = 2;
+    expect(desk.breedPace()).toBe('gentle');
+    cores = 8;
+    const sent = [];
+    desk.worker = { postMessage: (m) => sent.push(m) };
+    desk.refreshPace();
+    busy = true;
+    expect(desk.refreshPace()).toBe('gentle');
+    expect(sent.at(-1)).toMatchObject({ type: 'config', cfg: { pace: 'gentle' } });
+    const n = sent.length;
+    desk.refreshPace();
+    expect(sent.length).toBe(n);
+    desk.worker = null;
+    desk.setConfig({ pace: 'balanced' });
+    expect(desk.breedPace()).toBe('balanced');
+    // a save from before (pace gentle, the old default) comes back as auto
+    desk.cfg.pace = 'gentle';
+    delete desk.cfg.paceV;
+    desk.save();
+    const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
+    expect(again.cfg.pace).toBe('auto');
+    void desk.stop();
+    void again.stop();
+  });
+});

@@ -793,6 +793,27 @@ export const PAPERS: Record<string, Paper> = {
     venue: 'Journal of Finance 50(4)',
     finding: 'When one asset trades in several markets, most new information shows up first in one of them (its information share); the others follow.',
   },
+  cdl13: {
+    id: 'cdl13',
+    cite: 'Cont & de Larrard (2013)',
+    title: 'Price dynamics in a Markovian limit order market',
+    venue: 'SIAM Journal on Financial Mathematics 4(1)',
+    finding: 'The direction of the next price move is set by the sizes of the queues at the best bid and ask: when one queue is depleted relative to the other, the price is far more likely to move through it.',
+  },
+  hlr15: {
+    id: 'hlr15',
+    cite: 'Huang, Lehalle & Rosenbaum (2015)',
+    title: 'Simulating and analyzing order book data: the queue-reactive model',
+    venue: 'Journal of the American Statistical Association 110(509)',
+    finding: 'Order arrivals and cancellations at each level depend on that queue’s size; a queue near depletion behaves differently, and modelling that reproduces how prices move tick by tick.',
+  },
+  blo92: {
+    id: 'blo92',
+    cite: 'Brock, Lakonishok & LeBaron (1992)',
+    title: 'Simple technical trading rules and the stochastic properties of stock returns',
+    venue: 'Journal of Finance 47(5)',
+    finding: 'Trading-range breakout rules (buy a break above the recent high, sell a break below the low) earned returns that standard random-walk and GARCH models could not explain.',
+  },
   bmm15: {
     id: 'bmm15',
     cite: 'Bacry, Mastromatteo & Muzy (2015)',

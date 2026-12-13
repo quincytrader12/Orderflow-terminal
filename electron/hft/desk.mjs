@@ -14,12 +14,13 @@
 // paper trades on the live feed are directly comparable to its test.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { totalmem } from 'node:os';
+import { availableParallelism, totalmem } from 'node:os';
 import { TapeWriter, BOOK, LEAD, TRADE, listTapes, readM1 } from './tape.mjs';
 import { TickState } from './state.mjs';
 import { Runner, statsOf, lifeOf, HFT_COSTS } from './runner.mjs';
 import { FAMILIES, describe } from './families.mjs';
 import { RiskGate, GATE_DEFAULTS, GATE_OLD_DEFAULTS } from './riskGate.mjs';
+import { DEFAULT_PRIORITY, PRIORITIES } from './priority.mjs';
 import { HFT_MIN_PER_DAY, HFT_STAGES, stageRank } from './gauntlet.mjs';
 import { hostSeries, biasLookup } from './bias.mjs';
 import { PAPERS } from '../../src/lab/papers.ts';
@@ -34,7 +35,8 @@ export const DESK_DEFAULTS = {
   /** the market that moves first: 'binance' (its perpetuals) or 'off' */
   leader: 'binance',
   breed: true,
-  pace: 'gentle',
+  /** 'auto': a whole core while the edge finder is not running, gentle while it is; or 'gentle', 'balanced', 'full' */
+  pace: 'auto',
   /** the breeder reads the newest this many days of tape */
   breedDays: 2,
   minPerDay: HFT_MIN_PER_DAY,
@@ -47,6 +49,8 @@ export const DESK_DEFAULTS = {
   autoStage: 'nudge',
   /** the desk's places: the top 12 strategies on paper (yours count too) */
   autoMax: 12,
+  /** who gets the computer (priority.mjs): 'hft' — the edge finder pauses when memory is short; 'hftOnly'; 'share' */
+  priority: DEFAULT_PRIORITY,
 };
 
 /**
@@ -114,7 +118,7 @@ export class HftDesk {
    * @param o.onReady (info) => a strategy's paper record just proved it ready for live (once per strategy; info.keyboard: its buttons)
    * @param o.onTrial (info) => a live trial ended: info.kind 'paused' (with buttons) or 'graduated'
    */
-  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {} }) {
+  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, farmBusy = () => false, cores = () => availableParallelism() }) {
     this.ccxt = ccxt;
     this.dir = dir;
     this.tapeDir = join(dir, 'tape');
@@ -127,6 +131,8 @@ export class HftDesk {
     this.onTrade = onTrade;
     this.onReady = onReady;
     this.onTrial = onTrial;
+    this.farmBusy = farmBusy;
+    this.cores = cores;
     if (!existsSync(this.tapeDir)) mkdirSync(this.tapeDir, { recursive: true });
     const saved = this.load();
     this.cfg = { ...DESK_DEFAULTS, ...(saved.cfg ?? {}), costs: { ...HFT_COSTS, ...(saved.cfg?.costs ?? {}) }, gate: { ...GATE_DEFAULTS, ...(saved.cfg?.gate ?? {}) } };
@@ -134,6 +140,11 @@ export class HftDesk {
     if (!(this.cfg.gateV >= 2)) {
       for (const [k, v] of Object.entries(GATE_OLD_DEFAULTS)) if (this.cfg.gate[k] === v) this.cfg.gate[k] = GATE_DEFAULTS[k];
       this.cfg.gateV = 2;
+    }
+    // the breeder's old default (gentle) becomes auto: a whole core whenever the edge finder is not running
+    if (!(this.cfg.paceV >= 2)) {
+      if (this.cfg.pace === 'gentle') this.cfg.pace = 'auto';
+      this.cfg.paceV = 2;
     }
     this.deployed = saved.deployed ?? [];
     this.breed = saved.breed ?? {};
@@ -966,6 +977,38 @@ export class HftDesk {
     return this.state();
   }
 
+  /**
+   * Several strategies to live (or back to paper) at once — your pick of the top runners. Each goes
+   * through the same rules as one at a time (a new trial at the smaller size beside its paper twin);
+   * none sends a real order until you arm the desk. Unknown ones are skipped and said so.
+   */
+  setModes(ids, mode) {
+    const want = mode === 'live' ? 'live' : 'paper';
+    const set = [];
+    const skipped = [];
+    for (const id of [...new Set((Array.isArray(ids) ? ids : []).map(String))].slice(0, 64)) {
+      const d = this.deployed.find((x) => x.id === id);
+      if (!d) skipped.push({ id, why: 'not on the desk' });
+      else if (want === 'live' && !liveCapable(d)) skipped.push({ id, name: d.name, why: 'cannot trade live' });
+      else {
+        if (want === 'live' && d.mode !== 'live' && (!d.trial || !d.trial.done || d.trial.paused)) {
+          d.trial = { from: this.now() };
+          this.twins.delete(d.id);
+          delete this.records[`twin:${d.id}`];
+        }
+        if (want === 'live') d.on = true;
+        d.mode = want;
+        set.push(d.name);
+      }
+    }
+    if (set.length) {
+      this.syncRunners();
+      this.save();
+      this.say(want === 'live' ? `set live (${set.length}): ${set.join(', ')} — ${this.armed ? 'the desk is armed: real orders, each on a trial at the smaller size' : 'real orders only once you arm the desk'}` : `back on paper (${set.length}): ${set.join(', ')}`, want === 'live' ? 'warn' : 'info');
+    }
+    return { set, skipped, state: this.state() };
+  }
+
   arm(on, secretId = '') {
     if (on) {
       const id = secretId || this.secretOf();
@@ -1011,11 +1054,12 @@ export class HftDesk {
     const next = { ...this.cfg };
     if (Array.isArray(patch.coins)) next.coins = [...new Set(patch.coins.map((c) => String(c).toUpperCase().trim()).filter((c) => /^[A-Z0-9]{2,12}$/.test(c)))].slice(0, 8);
     if (['binance', 'bybit', 'off'].includes(patch.leader)) next.leader = patch.leader;
-    if (['gentle', 'balanced', 'full'].includes(patch.pace)) next.pace = patch.pace;
+    if (['auto', 'gentle', 'balanced', 'full'].includes(patch.pace)) next.pace = patch.pace;
     for (const k of ['on', 'breed']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
     if (Number.isFinite(patch.breedDays)) next.breedDays = Math.min(4, Math.max(1, Math.round(patch.breedDays)));
     if (Number.isFinite(patch.minPerDay)) next.minPerDay = Math.min(200, Math.max(1, patch.minPerDay));
     if (typeof patch.autoPaper === 'boolean') next.autoPaper = patch.autoPaper;
+    if (PRIORITIES.includes(patch.priority)) next.priority = patch.priority;
     if (typeof patch.autoStage === 'string' && stageRank(patch.autoStage) >= stageRank('holdout')) next.autoStage = patch.autoStage;
     if (Number.isFinite(patch.autoMax)) next.autoMax = Math.min(30, Math.max(0, Math.round(patch.autoMax)));
     // the measured delay on: a delay sent along with the rest of the settings is not yours to keep
@@ -1055,8 +1099,29 @@ export class HftDesk {
   }
 
   // ----- the breeder -----
+  /** the pace the breeder runs at now: auto is a whole core unless the edge finder is running */
+  breedPace() {
+    if (this.cfg.pace !== 'auto') return this.cfg.pace;
+    let busy = false;
+    try {
+      busy = !!this.farmBusy();
+    } catch {
+      busy = false;
+    }
+    // the edge finder off: as much as the computer can give without the screens stuttering
+    return busy ? 'gentle' : freePace(this.cores());
+  }
+  /** the edge finder started or stopped: the breeder's auto pace follows */
+  refreshPace() {
+    const pace = this.breedPace();
+    if (pace === this.sentPace || !this.worker) return pace;
+    this.sentPace = pace;
+    this.worker.postMessage({ type: 'config', cfg: this.workerCfg() });
+    return pace;
+  }
   workerCfg() {
-    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.cfg.pace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 350e6 };
+    this.sentPace = this.breedPace();
+    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.sentPace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 350e6 };
   }
   startBreeder() {
     if (this.worker || !this.makeWorker) return;
@@ -1705,7 +1770,7 @@ export class HftDesk {
       coins,
       tapeBytes: Object.values(tapes).flat().reduce((a, d) => a + d.bytes, 0),
       tapeError: this.writer.failed,
-      breeder: { on: !!this.worker, note: this.breedNote, perCoin: Object.fromEntries(Object.entries(this.breed).map(([k, v]) => [k, { tried: v.tried ?? 0, hours: v.hours ?? 0, at: v.at ?? 0 }])), cands },
+      breeder: { on: !!this.worker, pace: this.worker ? this.breedPace() : null, note: this.breedNote, perCoin: Object.fromEntries(Object.entries(this.breed).map(([k, v]) => [k, { tried: v.tried ?? 0, hours: v.hours ?? 0, at: v.at ?? 0 }])), cands },
       deployed,
       gate: this.gate.status(),
       livePos: this.livePos,
@@ -1734,6 +1799,11 @@ export class HftDesk {
  * the tape the breeder may hold for one coin in a round (bitcoin's beside it takes as much again):
  * a sixty-fourth of the computer's memory, between 24 and 192 MB — about 60 MB on a 4 GB computer
  */
+/**
+ * The auto pace with the edge finder off, by the computer's cores: a whole core with 6 or more, three
+ * quarters of one with 3–5 (a 4 GB laptop: the windows and the live feeds keep the rest), gentle on 2.
+ */
+export const freePace = (n) => (n >= 6 ? 'full' : n >= 3 ? 'balanced' : 'gentle');
 export const tapeBudget = (mem = totalmem()) => Math.round(Math.min(192e6, Math.max(24e6, mem / 64)));
 
 /** at most n points, evenly spread (the last one kept) */

@@ -45,6 +45,8 @@ const MOM_MS = [15_000, 60_000, 170_000];
 const MOM_WORD = ['15 s', '1 minute', '3 minutes'];
 const LONE_MS = [1000, 3000, 10_000];
 const LONE_WORD = ['1 s', '3 s', '10 s'];
+const RANGE_MS = [5000, 15_000, 30_000];
+const RANGE_WORD = ['5 s', '15 s', '30 s'];
 
 export const FAMILIES = {
   ofi: {
@@ -293,6 +295,97 @@ export const FAMILIES = {
       return { bid: Math.min(s.bid, fair * (1 - half / 1e4)), ask: Math.max(s.ask, fair * (1 + half / 1e4)) };
     },
     rule: (p) => `quotes ${p.half.toFixed(1)} bps + ${p.vk.toFixed(1)}× the volatility either side of the mid, leaning ${p.lean.toFixed(1)} bps per σ of order flow, pulled when VPIN > ${p.vpin.toFixed(2)}`,
+  },
+  // ----- more research: queues, ranges, pullbacks, exhaustion, the microprice (same features) -----
+  deplete: {
+    name: 'Queue depletion (the best level about to go)',
+    short: 'Deplete',
+    papers: ['cdl13', 'hlr15'],
+    plain: 'The next price move depends on the queues at the best prices: when one side’s queue has been eaten down to a sliver of its usual size while the other side stands, that level is about to break and the price ticks through it. Get in before it goes.',
+    space: { q: [0.05, 0.5, 0.05], o: [1.5, 8, 0.1], ofi: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const dep = s.depth;
+      if (!(dep > 0)) return 0;
+      const thinAsk = s.aq1 <= p.q * dep && s.bq1 >= p.o * Math.max(s.aq1, 1e-12);
+      const thinBid = s.bq1 <= p.q * dep && s.aq1 >= p.o * Math.max(s.bq1, 1e-12);
+      if (thinAsk === thinBid) return 0;
+      const d = thinAsk ? 1 : -1;
+      return p.ofi && s.ofiZ(0, t) * d < 0 ? 0 : d;
+    },
+    rule: (p) => `one side’s best queue down to ≤ ${(p.q * 100).toFixed(0)} % of its usual size and ${p.o.toFixed(1)}× thinner than the other${p.ofi ? ', the book flow not against it' : ''} — trade through the thin side`,
+  },
+  rangebreak: {
+    name: 'Quiet-range breakout',
+    short: 'Range',
+    papers: ['blo92', 'bmm15'],
+    plain: 'Volatility comes in clusters: after a spell of unusually quiet trading, a break out of the quiet range starts the next active spell, and the first takers set its direction. Trade the break, with the flow.',
+    space: { w: [0, 2, 1], c: [0.5, 3, 0.1], x: [0, 3, 0.1], fl: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const W = RANGE_MS[p.w];
+      const sig = s.sigmaBps;
+      const r = s.rangeBps(W, t);
+      if (!(sig > 0) || !r) return 0;
+      // the range while quiet: its width (above + below the mid now, less the break) against what volatility allows
+      const [above, below] = r;
+      const d = -above >= p.x ? 1 : -below >= p.x ? -1 : 0;
+      if (!d) return 0;
+      const width = d > 0 ? below + above : above + below;
+      if (width > p.c * sig * Math.sqrt(W / 1000)) return 0;
+      return p.fl && s.flowImb(0) * d <= 0 ? 0 : d;
+    },
+    rule: (p) => `a ${RANGE_WORD[p.w]} range no wider than ${p.c.toFixed(1)}× what volatility allows, broken by ≥ ${p.x.toFixed(1)} bps${p.fl ? ' with the trade flow' : ''} — go with the break`,
+  },
+  pullback: {
+    name: 'Trend pullback (buy the dip in a run)',
+    short: 'Pullback',
+    papers: ['crs05', 'nagel12'],
+    plain: 'Inside a strong minute-long run, a few seconds of selling against it is liquidity demand that gets paid back — the run resumes. Enter on the dip, with the trend, once the takers turn back its way.',
+    space: { w: [0, 2, 1], z: [1, 4, 0.1], pb: [0.5, 8, 0.1], turn: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const W = MOM_MS[p.w];
+      const sig = s.sigmaBps;
+      if (!(sig > 0)) return 0;
+      const z = s.retBps(W, t) / (sig * Math.sqrt(W / 1000));
+      if (Math.abs(z) < p.z) return 0;
+      const d = sgn(z);
+      if (s.retBps(3000, t) * d > -p.pb) return 0;
+      return p.turn && s.flowImb(0) * d <= 0 ? 0 : d;
+    },
+    rule: (p) => `a ${p.z.toFixed(1)}σ run over ${MOM_WORD[p.w]} that pulled back ≥ ${p.pb.toFixed(1)} bps in the last 3 s${p.turn ? ', the takers turning back its way' : ''} — rejoin the run`,
+  },
+  exhaust: {
+    name: 'Exhaustion fade (the push ran out)',
+    short: 'Exhaust',
+    papers: ['bmm15', 'nagel12'],
+    plain: 'A one-sided rush (stops and liquidations firing) moves the price hard for a few seconds; when the aggressive flow stops and the price stalls, the forced buyers or sellers are done and part of the move comes back.',
+    space: { m: [3, 30, 0.5], f: [0.3, 0.95, 0.05], st: [0, 1, 1] },
+    wish: (s, p, t) => {
+      const r = s.retBps(10_000, t);
+      if (Math.abs(r) < p.m) return 0;
+      const d = sgn(r);
+      if (s.flowImb(2) * d < p.f || s.flowImb(0) * d > 0) return 0;
+      return p.st && s.retBps(1000, t) * d > 0 ? 0 : -d;
+    },
+    rule: (p) => `a ≥ ${p.m.toFixed(1)} bps move in 10 s, ${(p.f * 100).toFixed(0)} % one-sided, whose takers have stopped${p.st ? ' and whose price has stalled' : ''} — fade it`,
+  },
+  mmmicro: {
+    name: 'Microprice market making (one-sided when the queue tips)',
+    short: 'MicroMM',
+    papers: ['st18', 'as08', 'cdl13'],
+    mm: true,
+    plain: 'Quote around the microprice instead of the mid, and when the best queues tip hard one way, take the quote down on the side that is about to be run over — rest only on the side the price is moving away from.',
+    space: { half: [0.3, 6, 0.1], skew: [0, 4, 0.1], tip: [0.4, 0.95, 0.05], vpin: [0.3, 0.95, 0.05] },
+    wish: () => 0,
+    quotes: (s, p, inv) => {
+      const v = s.vpin;
+      if (Number.isFinite(v) && v > p.vpin) return null;
+      const r = s.mid * (1 + s.microBps / 1e4) * (1 - (inv * p.skew) / 1e4);
+      const q = s.imb1;
+      const bid = q <= -p.tip ? NaN : Math.min(s.bid, r * (1 - p.half / 1e4));
+      const ask = q >= p.tip ? NaN : Math.max(s.ask, r * (1 + p.half / 1e4));
+      return { bid, ask };
+    },
+    rule: (p) => `quotes ${p.half.toFixed(1)} bps either side of the microprice, leaning ${p.skew.toFixed(1)} bps against inventory; only one side once the best queues tip beyond ${(p.tip * 100).toFixed(0)} %; pulled when VPIN > ${p.vpin.toFixed(2)}`,
   },
 };
 export const FAMILY_IDS = Object.keys(FAMILIES);

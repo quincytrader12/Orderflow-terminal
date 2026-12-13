@@ -27,6 +27,8 @@
 
 export const HALF = [1000, 3000, 10_000, 30_000];
 const LN2 = Math.LN2;
+/** seconds of high/low buckets kept for the range (the longest range read is 30 s) */
+const SEC_N = 64;
 const decayOf = (dt, h) => (dt > 0 ? Math.exp((-LN2 * dt) / h) : 1);
 
 /** a ring of (time, value) samples, at most one per `every` ms, for `keepMs` */
@@ -192,6 +194,7 @@ export class TickState {
     this.volT = t;
     this.lastMid = mid;
     this.mids.push(t, mid);
+    this.secStep(t, mid);
     this.pairStep(t);
   }
 
@@ -317,6 +320,52 @@ export class TickState {
   retBps(ms, t = this.t) {
     const then = this.mids.at(t - ms);
     return then > 0 && this.bid > 0 ? ((this.mid - then) / then) * 1e4 : 0;
+  }
+  /** the mid's high and low each second, for the last SEC_N seconds (a few kB, fixed) */
+  secStep(t, mid) {
+    const s = Math.floor(t / 1000);
+    if (!this.secHi) {
+      this.secHi = new Float64Array(SEC_N);
+      this.secLo = new Float64Array(SEC_N);
+      this.secAt = new Float64Array(SEC_N).fill(-1);
+    }
+    const i = s % SEC_N;
+    if (this.secAt[i] !== s) {
+      this.secAt[i] = s;
+      this.secHi[i] = mid;
+      this.secLo[i] = mid;
+    } else {
+      if (mid > this.secHi[i]) this.secHi[i] = mid;
+      if (mid < this.secLo[i]) this.secLo[i] = mid;
+    }
+  }
+  /**
+   * The mid's high and low over the `ms` before the current second, in bps from the mid now: [above, below]
+   * (a breakout above the range makes `above` negative). At most a minute's 60 buckets are read, and the
+   * answer is kept for the moment: many strategies ask.
+   */
+  rangeBps(ms, t = this.t) {
+    const key = ms * 1e13 + t;
+    const memo = (this._rMemo ??= new Map());
+    if (memo.has(key)) return memo.get(key);
+    if (memo.size > 8) memo.clear();
+    let r = null;
+    if (this.secAt && this.bid > 0) {
+      const now = Math.floor(t / 1000);
+      const n = Math.min(SEC_N - 1, Math.ceil(ms / 1000));
+      let hi = -Infinity;
+      let lo = Infinity;
+      for (let s = now - n; s < now; s++) {
+        const i = ((s % SEC_N) + SEC_N) % SEC_N;
+        if (this.secAt[i] !== s) continue;
+        if (this.secHi[i] > hi) hi = this.secHi[i];
+        if (this.secLo[i] < lo) lo = this.secLo[i];
+      }
+      const m = this.mid;
+      if (hi >= lo) r = [((hi - m) / m) * 1e4, ((m - lo) / m) * 1e4];
+    }
+    memo.set(key, r);
+    return r;
   }
   get leadMid() {
     return (this.lBid + this.lAsk) / 2;

@@ -7,6 +7,8 @@ import type { FarmCfg, FarmState, ShadowRecord } from '../lab/farm';
 export type FarmView = FarmState & {
   starting?: boolean;
   wanted?: boolean;
+  /** paused by itself to give the HFT desk the computer (HFT first); it comes back by itself */
+  yielded?: { at: number; why: string } | null;
   /** the starter army's live paper record, by member id (the swarm paper-trades an army not deployed yet, on each member's own coins) */
   starterPaper?: Record<string, ShadowRecord>;
 };
@@ -891,7 +893,7 @@ export interface HftCfg {
   coins: string[];
   leader: 'binance' | 'bybit' | 'off';
   breed: boolean;
-  pace: 'gentle' | 'balanced' | 'full';
+  pace: 'auto' | 'gentle' | 'balanced' | 'full';
   breedDays: number;
   minPerDay: number;
   costs: { takerBps: number; makerBps: number; slipBps: number; latMs: number; bandBps: number };
@@ -899,6 +901,8 @@ export interface HftCfg {
   autoPaper: boolean;
   autoStage: string;
   autoMax: number;
+  /** who gets the computer: HFT first (the edge finder pauses when memory is short), HFT only, or share */
+  priority?: 'hft' | 'hftOnly' | 'share';
   /** the delay the tests assume follows the measured one */
   latAuto?: boolean;
 }
@@ -910,7 +914,7 @@ export interface HftView {
   coins: Record<string, HftCoinView>;
   tapeBytes: number;
   tapeError: string | null;
-  breeder: { on: boolean; note: string; perCoin: Record<string, { tried: number; hours: number; at: number }>; cands: HftCand[] };
+  breeder: { on: boolean; pace?: 'gentle' | 'balanced' | 'full' | null; note: string; perCoin: Record<string, { tried: number; hours: number; at: number }>; cands: HftCand[] };
   deployed: HftDeployed[];
   gate: { cfg: HftGateCfg; blocked: Record<string, number>; passed: number; dayPnl: number; pausedUntil: number; killed: { why: string; at: number } | null; perMinNow: number };
   livePos: Record<string, { qty: number; usd: number }>;
@@ -1024,6 +1028,8 @@ export interface NovusApi {
     paperTop(n: number): Promise<HftView>;
     toggle(id: string, on: boolean): Promise<HftView>;
     mode(id: string, mode: 'paper' | 'live'): Promise<HftView>;
+    /** several at once: set holds the names changed, skipped the ones that could not be */
+    modes(ids: string[], mode: 'paper' | 'live'): Promise<{ set: string[]; skipped: { id: string; name?: string; why: string }[]; state: HftView }>;
     arm(on: boolean, secretId?: string): Promise<HftView>;
     kill(): Promise<HftView>;
     resetKill(): Promise<HftView>;

@@ -47,6 +47,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
   const [sel, setSel] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
   const api = desktop?.hft;
   if (!api) return <div className="pro-empty">The HFT desk runs in the desktop app.</div>;
   if (!s) return <div className="pro-empty">The HFT desk starts about a minute and a half after the app — its feeds, its tape and its breeder.</div>;
@@ -70,7 +71,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
         <div className="farm-title">
           <b>⚡ HFT desk</b>
           <span className="muted">
-            {s.running ? `Watching ${Object.keys(s.coins).join(", ")} tick by tick · tape ${gb(s.tapeBytes)}${s.breeder.on ? ` · breeder: ${s.breeder.note || "starting"}` : " · breeder off"}` : "Off"}
+            {s.running ? `Watching ${Object.keys(s.coins).join(", ")} tick by tick · tape ${gb(s.tapeBytes)}${s.breeder.on ? ` · breeder${s.breeder.pace ? ` (${s.breeder.pace === "full" ? "full speed" : s.breeder.pace})` : ""}: ${s.breeder.note || "starting"}` : " · breeder off"}` : "Off"}
           </span>
         </div>
         <span className="grow" />
@@ -153,15 +154,29 @@ export function HftDesk({ explain }: { explain: boolean }) {
           ? `Strategies that pass the gauntlet to “${stageName(s.cfg.autoStage)}” go on paper by themselves (up to ${s.cfg.autoMax} at once; ${s.deployed.filter((d) => d.auto).length} now). One that loses money over ${s.retireTrades} live-feed trades is retired. Ready for live = ${s.ready.trades}+ trades over ${s.ready.hours}+ hours, in profit with t ≥ ${s.ready.t} and profit factor ≥ ${s.ready.pf} — you get a Telegram message; it never goes live by itself.`
           : "Automatic paper trading is off (HFT settings): deploy strategies yourself from the list above."}
       </div>
+      {s.deployed.length > 0 && <PickBar s={s} picked={picked} setPicked={setPicked} busy={busy} act={act} setMsg={setMsg} />}
       {!s.deployed.length ? (
         <div className="muted hft-empty">Nothing on paper yet. Strategies that pass the gauntlet go on paper by themselves — or pick one above and deploy it.</div>
       ) : (
         <div className="hft-deployed">
-          {[...s.deployed]
-            .sort((a, b) => Number(b.live) - Number(a.live) || Number(b.ready) - Number(a.ready) || (b.life?.netBps ?? 0) - (a.life?.netBps ?? 0))
-            .map((d) => (
-              <DeployedCard key={d.id} d={d} s={s} busy={busy} act={act} />
-            ))}
+          {runners(s).map((d) => (
+            <DeployedCard
+              key={d.id}
+              d={d}
+              s={s}
+              busy={busy}
+              act={act}
+              picked={picked.has(d.id)}
+              onPick={(on) =>
+                setPicked((p) => {
+                  const n = new Set(p);
+                  if (on) n.add(d.id);
+                  else n.delete(d.id);
+                  return n;
+                })
+              }
+            />
+          ))}
         </div>
       )}
       <h4 className="hft-h">Risk gate</h4>
@@ -243,60 +258,177 @@ function Funnel({ s }: { s: HftView }) {
   const hours = Object.entries(s.breeder.perCoin)
     .map(([k, v]) => `${k} ${v.hours.toFixed(1)} h`)
     .join(" · ");
+  const top = Math.max(1, counts[0] ?? 1);
   return (
-    <div className="farm-funnel hft-funnel">
-      {s.stages.map((st, i) => (
-        <div key={st.id} className="hft-step" title={st.plain}>
-          <span className="hft-step-n mono">{counts[i].toLocaleString("en-US")}</span> <span>{st.name}</span>
-        </div>
-      ))}
-      <div className="muted">Tape bred on: {hours || "not yet"} (kept: the best 40 a coin)</div>
+    <div className="hft-gauntlet" data-hft-funnel>
+      <div className="hft-pipe">
+        {s.stages.map((st, i) => (
+          <div key={st.id} className={`hft-pipe-step${counts[i] > 0 && i > 0 ? " on" : ""}${i === s.stages.length - 1 ? " last" : ""}`} title={st.plain}>
+            <span className="hft-pipe-k">
+              <i className="mono">{String(i + 1).padStart(2, "0")}</i> {st.name}
+            </span>
+            <b className="mono">{counts[i].toLocaleString("en-US")}</b>
+            <span className="hft-pipe-bar">
+              <span style={{ width: `${Math.max(counts[i] > 0 ? 3 : 0, Math.min(100, (Math.log10(1 + counts[i]) / Math.log10(1 + top)) * 100))}%` }} />
+            </span>
+          </div>
+        ))}
+      </div>
+      <div className="hft-pipe-foot muted">
+        Tape bred on: <span className="mono">{hours || "not yet"}</span> · the best 40 a coin are kept · hover a step for what it tests
+      </div>
     </div>
   );
 }
 
+type SortKey = "rank" | "t" | "net" | "sharpe" | "day" | "ret" | "win";
+const SORTS: [SortKey, string][] = [
+  ["rank", "Stage, then t"],
+  ["t", "t-statistic"],
+  ["net", "Net bps"],
+  ["sharpe", "Sharpe"],
+  ["ret", "Return a day"],
+  ["day", "Trades a day"],
+  ["win", "Win rate"],
+];
+
 function CandTable({ cands, sel, onSel, deployedIds, stageName, stageIdx, total }: { cands: HftCand[]; sel: string | null; onSel: (id: string) => void; deployedIds: Set<string>; stageName: (id: string) => string; stageIdx: (id: string) => number; total: number }) {
+  const [sort, setSort] = useState<SortKey>("rank");
+  const [show, setShow] = useState<"all" | "proven" | "paper" | "fresh">("all");
+  const proven = (c: HftCand) => stageIdx(c.stage) >= total - 3;
+  const val = (c: HftCand): number => {
+    const o = c.oos;
+    const n = (x: number | null | undefined) => (Number.isFinite(x as number) ? (x as number) : -Infinity);
+    switch (sort) {
+      case "t": return n(o.t);
+      case "net": return n(o.avgNet);
+      case "sharpe": return n(o.sharpe);
+      case "day": return n(o.perDay);
+      case "ret": return n(o.retDay);
+      case "win": return n(o.winRate);
+      default: return stageIdx(c.stage) * 1e6 + n(o.t);
+    }
+  };
+  const rows = cands
+    .filter((c) => (show === "proven" ? proven(c) : show === "paper" ? deployedIds.has(c.id) : show === "fresh" ? !c.stale : true))
+    .sort((a, b) => Number(!!a.stale) - Number(!!b.stale) || val(b) - val(a));
+  const nProven = cands.filter(proven).length;
+  const nPaper = cands.filter((c) => deployedIds.has(c.id)).length;
+  const nFaded = cands.filter((c) => c.stale).length;
+  const filters: [typeof show, string, number][] = [
+    ["all", "All", cands.length],
+    ["proven", "Proven", nProven],
+    ["paper", "On paper", nPaper],
+    ["fresh", "Holding up", cands.length - nFaded],
+  ];
   return (
-    <table className="pro-table farm-table hft-cands" data-hft-cands>
-      <thead>
-        <tr>
-          <th>Strategy</th>
-          <th>Stage</th>
-          <th title="trades a day on the unseen tape">/day</th>
-          <th>Win</th>
-          <th title="average trade after every fee, bps">Net bps</th>
-          <th>PF</th>
-          <th title="a year's Sharpe from hourly results">Sharpe</th>
-          <th title="per-trade t-statistic">t</th>
-          <th title="deepest drawdown at 1× (one position the size of the account)">Max DD</th>
-          <th title="return a day at 1×">/day %</th>
-          <th title="average hold, seconds">Hold</th>
-        </tr>
-      </thead>
-      <tbody>
-        {cands.map((c) => (
-          <tr key={c.id} className={`${sel === c.id ? "sel" : ""} ${c.stale ? "muted" : ""}`} onClick={() => onSel(c.id)}>
-            <td className="farm-name" title={c.rule}>
-              {deployedIds.has(c.id) ? "● " : ""}
-              {c.name}
-            </td>
-            <td title={c.why || ""}>
-              <span className={stageIdx(c.stage) >= total - 3 ? "up b" : stageIdx(c.stage) >= 3 ? "up" : "muted"}>{stageName(c.stage)}</span>
-              {c.stale ? <span className="down"> · faded on the newest tape</span> : null}
-            </td>
-            <td className="mono">{f(c.oos.perDay, 0)}</td>
-            <td className="mono">{pc(c.oos.winRate)}</td>
-            <td className={`mono ${tone(c.oos.avgNet)}`}>{f(c.oos.avgNet, 2)}</td>
-            <td className="mono">{f(c.oos.pf, 2)}</td>
-            <td className="mono">{f(c.oos.sharpe, 1)}</td>
-            <td className="mono">{tf(c.oos.t)}</td>
-            <td className="mono">{pc(c.oos.maxDD, 2)}</td>
-            <td className={`mono ${tone(c.oos.retDay)}`}>{pc(c.oos.retDay, 2)}</td>
-            <td className="mono">{f(c.oos.holdS, 1)}s</td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className="hft-found" data-hft-found>
+      <div className="hft-found-bar">
+        <div className="hft-seg" role="tablist">
+          {filters.map(([k, label, n]) => (
+            <button key={k} className={show === k ? "on" : ""} onClick={() => setShow(k)} role="tab" aria-selected={show === k}>
+              {label} <span className="mono">{n}</span>
+            </button>
+          ))}
+        </div>
+        <span className="grow" />
+        {nFaded > 0 && <span className="hft-found-note">{nFaded} faded on the newest tape (listed last)</span>}
+        <label className="hft-found-sort">
+          Sort
+          <select className="ctl" value={sort} onChange={(e) => setSort(e.target.value as SortKey)}>
+            {SORTS.map(([k, label]) => (
+              <option key={k} value={k}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="hft-found-scroll">
+        <table className="pro-table hft-cands" data-hft-cands>
+          <colgroup>
+            <col style={{ width: 36 }} />
+            <col />
+            <col style={{ width: 206 }} />
+            <col span={9} style={{ width: 63 }} />
+            <col style={{ width: 84 }} />
+          </colgroup>
+          <thead>
+            <tr>
+              <th className="c">#</th>
+              <th className="l">Strategy</th>
+              <th className="l">Gauntlet stage</th>
+              <th title="trades a day on the unseen tape">Trades/d</th>
+              <th title="share of trades that made money after every fee">Win</th>
+              <th title="average trade after every fee, bps">Net bps</th>
+              <th title="profit factor: gross wins over gross losses">PF</th>
+              <th title="a year's Sharpe from hourly results">Sharpe</th>
+              <th title="per-trade t-statistic">t</th>
+              <th title="deepest drawdown at 1× (one position the size of the account)">Max DD</th>
+              <th title="return a day at 1×">Ret/d</th>
+              <th title="average hold">Hold</th>
+              <th className="c">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((c, i) => {
+              const [head, ...rest] = c.name.split(" · ");
+              const sp = head.lastIndexOf(" ");
+              const fam = sp > 0 ? head.slice(0, sp) : head;
+              const coin = sp > 0 ? head.slice(sp + 1) : c.coin;
+              const si = stageIdx(c.stage);
+              const on = deployedIds.has(c.id);
+              return (
+                <tr key={c.id} className={`${sel === c.id ? "sel" : ""}${c.stale ? " faded" : ""}`} onClick={() => onSel(c.id)} title={c.rule}>
+                  <td className="c mono hft-rank">{i + 1}</td>
+                  <td className="l">
+                    <span className="hft-strat">
+                      <span className="hft-strat-top">
+                        <span className="hft-fam">{fam}</span>
+                        <span className="hft-coin">{coin}</span>
+                      </span>
+                      <span className="hft-params mono">{rest.join(" · ")}</span>
+                    </span>
+                  </td>
+                  <td className="l" title={c.why || stageName(c.stage)}>
+                    <span className="hft-stage">
+                      <span className={`hft-stage-name${si >= total - 3 ? " pro" : ""}`}>{stageName(c.stage)}</span>
+                      <span className="hft-stage-bar" aria-hidden>
+                        {Array.from({ length: total }, (_, k) => (
+                          <i key={k} className={k <= si ? (si >= total - 3 ? "pro" : "on") : ""} />
+                        ))}
+                        <em className="mono">
+                          {si + 1}/{total}
+                        </em>
+                      </span>
+                    </span>
+                  </td>
+                  <td className="mono">{f(c.oos.perDay, 0)}</td>
+                  <td className="mono">{pc(c.oos.winRate)}</td>
+                  <td className={`mono ${tone(c.oos.avgNet)}`}>{f(c.oos.avgNet, 2)}</td>
+                  <td className="mono">{f(c.oos.pf, 2)}</td>
+                  <td className="mono">{f(c.oos.sharpe, 1)}</td>
+                  <td className="mono b">{tf(c.oos.t)}</td>
+                  <td className="mono">{pc(c.oos.maxDD, 2)}</td>
+                  <td className={`mono ${tone(c.oos.retDay)}`}>{pc(c.oos.retDay, 2)}</td>
+                  <td className="mono">{f(c.oos.holdS, 1)}s</td>
+                  <td className="c">
+                    {c.stale ? <span className="hft-tag faded">FADED</span> : on ? <span className="hft-tag paper">ON PAPER</span> : <span className="hft-tag idle">LISTED</span>}
+                  </td>
+                </tr>
+              );
+            })}
+            {!rows.length && (
+              <tr>
+                <td colSpan={13} className="l muted hft-found-empty">
+                  Nothing in this view yet.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -406,7 +538,73 @@ export function Book({ s }: { s: HftView }) {
   );
 }
 
-export function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; busy: boolean; act: (p: Promise<unknown>, done?: string) => void }) {
+/** the deployed strategies, best runners first: live, then ready for live, then by net result on the live feed */
+export function runners(s: HftView): HftDeployed[] {
+  return [...s.deployed].sort((a, b) => Number(b.live) - Number(a.live) || Number(b.ready) - Number(a.ready) || (b.life?.netBps ?? 0) - (a.life?.netBps ?? 0));
+}
+
+/**
+ * Pick several of the top runners and set them live together (or back to paper). Setting live is the
+ * same as one at a time — each starts a trial at the smaller size beside its paper twin — and real
+ * orders go out only while the desk is armed, which you are asked about straight after.
+ */
+function PickBar({ s, picked, setPicked, busy, act, setMsg }: { s: HftView; picked: Set<string>; setPicked: (p: Set<string>) => void; busy: boolean; act: (p: Promise<unknown>, done?: string) => void; setMsg: (m: string) => void }) {
+  const api = desktop!.hft!;
+  const list = runners(s).filter((d) => d.liveCapable);
+  const sel = s.deployed.filter((d) => picked.has(d.id));
+  const choose = (ds: HftDeployed[]) => setPicked(new Set(ds.map((d) => d.id)));
+  const goLive = () => {
+    const ds = sel.filter((d) => d.liveCapable && d.mode !== "live");
+    if (!ds.length) return setMsg(sel.length ? "The selected strategies are already live." : "Tick the strategies you want live first (the box on each chart window, or Top 3 / 6 / 12).");
+    const notReady = ds.filter((d) => !d.ready).length;
+    const lines = ds.map((d) => `• ${d.coin} · ${d.name}${d.ready ? " (ready)" : ""}${d.life ? ` — ${d.life.trades} trades, ${d.life.netBps >= 0 ? "+" : ""}${d.life.netBps.toFixed(1)} bps net` : ""}`).join("\n");
+    const ok = window.confirm(
+      `Set ${ds.length} strateg${ds.length === 1 ? "y" : "ies"} live?\n\n${lines}\n\n${notReady ? `${notReady} of them ${notReady === 1 ? "has" : "have"} not yet met the desk's own “ready for live” bar.\n\n` : ""}Each starts on a live trial at the smaller size beside its paper twin, and is paused by itself if live does clearly worse. Every order passes the desk's risk gate: ${gateWords(s.gate.cfg)}.${s.armed ? "\n\nThe desk is ARMED: real orders can go out as soon as they signal." : "\n\nNo real order goes out until the desk is armed — you are asked next."}`,
+    );
+    if (!ok) return;
+    act(
+      api.modes(ds.map((d) => d.id), "live").then((r) => {
+        const skip = r.skipped.length ? ` Skipped: ${r.skipped.map((x) => `${x.name ?? x.id} (${x.why})`).join(", ")}.` : "";
+        if (!r.state.armed && !r.state.gate.killed && r.set.length && window.confirm(`${r.set.length} set live. Arm the HFT desk now?\n\nReal orders will be sent on Hyperliquid for every strategy set to live, through the risk gate. You can disarm or hit the kill switch at any time.`))
+          return api.arm(true).then(() => setMsg(`Armed: ${r.set.join(", ")} trade live, each on its trial.${skip}`));
+        setMsg(`Set live: ${r.set.join(", ")}.${r.state.armed ? " The desk is armed: real orders go out." : " Arm the desk to send real orders."}${skip}`);
+      }),
+    );
+  };
+  const toPaper = () => {
+    const ds = sel.filter((d) => d.mode === "live");
+    if (!ds.length) return setMsg("None of the selected is live.");
+    act(api.modes(ds.map((d) => d.id), "paper"), `Back on paper: ${ds.map((d) => d.name).join(", ")}.`);
+  };
+  return (
+    <div className="hft-pick" data-hft-pick>
+      <span className="muted">Select</span>
+      {[3, 6, 12].map((n) => (
+        <button key={n} className="chip" disabled={busy || !list.length} onClick={() => choose(list.slice(0, n))} data-hft-pick-top={n}>
+          Top {n}
+        </button>
+      ))}
+      <button className="chip" disabled={busy || !list.some((d) => d.ready)} onClick={() => choose(list.filter((d) => d.ready))} title="Every strategy that has met the ready-for-live bar">
+        Ready
+      </button>
+      <button className="chip" disabled={busy || !picked.size} onClick={() => setPicked(new Set())}>
+        None
+      </button>
+      <span className="grow" />
+      <span className="hft-pick-n" data-hft-picked>
+        {sel.length} selected
+      </span>
+      <button className="btn hft-pick-live" disabled={busy || !sel.length} onClick={goLive} data-hft-pick-live title="Set the selected strategies live (you confirm first; real orders only while the desk is armed)">
+        ● Set selected live
+      </button>
+      <button className="btn" disabled={busy || !sel.some((d) => d.mode === "live")} onClick={toPaper} data-hft-pick-paper>
+        Back to paper
+      </button>
+    </div>
+  );
+}
+
+export function DeployedCard({ d, s, busy, act, picked, onPick }: { d: HftDeployed; s: HftView; busy: boolean; act: (p: Promise<unknown>, done?: string) => void; picked?: boolean; onPick?: (on: boolean) => void }) {
   const api = desktop!.hft!;
   const [info, setInfo] = useState(false);
   const mode = d.live ? "LIVE" : d.mode === "live" ? (s.armed ? "LIVE · NEXT" : "LIVE · DISARMED") : "PAPER";
@@ -423,6 +621,7 @@ export function DeployedCard({ d, s, busy, act }: { d: HftDeployed; s: HftView; 
   return (
     <div className={`hft-win ${d.live ? "live" : d.ready ? "ready" : ""} ${d.on ? "" : "off"}`} data-hft-dep>
       <div className="hft-win-title" title={d.rule}>
+        {onPick && <input type="checkbox" className="hft-win-pick" checked={!!picked} disabled={busy || !d.liveCapable} onChange={(e) => onPick(e.target.checked)} title="Select (to set several live, or back to paper, at once)" data-hft-pick-one />}
         <span className="hft-win-coin">{d.coin}</span>
         <span className="hft-win-name">{d.name}</span>
         {d.ready && <span className="hft-tag ready">READY</span>}
@@ -670,6 +869,7 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
         <label>
           <span>Breeder pace</span>
           <select className="ctl" value={pace} onChange={(e) => setPace(e.target.value as typeof pace)}>
+            <option value="auto">Auto (as fast as the computer allows while the edge finder is off)</option>
             <option value="gentle">Gentle (about 40 % of a core)</option>
             <option value="balanced">Balanced</option>
             <option value="full">Full (a whole core)</option>

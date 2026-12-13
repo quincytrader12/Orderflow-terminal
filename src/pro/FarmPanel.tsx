@@ -70,6 +70,88 @@ export interface FarmConfig {
 }
 export const FARM_PANEL_DEFAULTS: FarmConfig = { explain: true };
 
+const PRIORITY_WORDS: Record<string, [string, string]> = {
+  hftOnly: ["HFT only", "The edge finder stays off while the HFT desk runs, and does not start with the terminal — the desk has the computer to itself."],
+  hft: ["HFT first", "The edge finder runs, but pauses by itself when memory runs short (under about 900 MB free) and comes back once there is plenty again — never sooner than half an hour after."],
+  share: ["Share", "Both run as they are: nothing pauses for the other."],
+};
+
+/**
+ * On the HFT desk: who gets the computer (HFT first, HFT only, share) and the edge finder (candle
+ * strategies) on or off. The desk does not need the edge finder — its feeds, breeder and strategies are
+ * its own. Stopped by you, the edge finder stays stopped when the terminal opens again.
+ */
+function EdgeFinderSwitch({ farm }: { farm: FarmView | null }) {
+  const F = desktop?.lab?.farm;
+  const H = desktop?.hft;
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [prio, setPrio] = useState<string>("hftOnly");
+  useEffect(() => {
+    let live = true;
+    const read = () => void H?.state().then((s) => live && s && setPrio(s.cfg.priority ?? "hftOnly")).catch(() => undefined);
+    read();
+    const t = setInterval(read, 15_000);
+    return () => {
+      live = false;
+      clearInterval(t);
+    };
+  }, [H]);
+  if (!F) return null;
+  const on = !!(farm?.running || farm?.starting);
+  const paused = !on && !!farm?.yielded;
+  const go = (p: Promise<unknown>) => {
+    setBusy(true);
+    setErr("");
+    p.catch((e) => setErr(String(e?.message ?? e))).finally(() => setBusy(false));
+  };
+  const state = on ? (farm?.starting ? "starting" : "running") : paused ? "paused for the desk" : "stopped";
+  return (
+    <span className={`hft-ef${on ? " on" : ""}${paused ? " paused" : ""}`} data-edge-switch>
+      <label className="hft-ef-prio" title={PRIORITY_WORDS[prio]?.[1]}>
+        Priority
+        <select
+          className="ctl"
+          value={prio}
+          disabled={busy || !H}
+          onChange={(e) => {
+            const v = e.target.value as "hft" | "hftOnly" | "share";
+            setPrio(v);
+            if (H) go(H.config({ priority: v }));
+          }}
+          data-hft-priority
+        >
+          {Object.entries(PRIORITY_WORDS).map(([k, [name]]) => (
+            <option key={k} value={k}>
+              {name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <span className="hft-ef-dot" aria-hidden />
+      <span className="hft-ef-text" title={paused ? farm?.yielded?.why : undefined}>
+        Edge finder {state}
+      </span>
+      {on ? (
+        <button className="chip" disabled={busy} onClick={() => go(F.stop())} title="Stop the edge finder (candle strategies) until you start it again — the HFT desk keeps running" data-edge-stop>
+          ■ Stop
+        </button>
+      ) : (
+        <button
+          className="chip"
+          disabled={busy || prio === "hftOnly"}
+          onClick={() => go(F.start())}
+          title={prio === "hftOnly" ? "HFT only is set: change the priority to run the edge finder" : "Start the edge finder beside the desk"}
+          data-edge-start
+        >
+          ▶ Start
+        </button>
+      )}
+      {err && <span className="down hft-ef-err">{err}</span>}
+    </span>
+  );
+}
+
 export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
   useEffect(() => startLabLink(), []);
   const farm = useLab((s) => s.farm);
@@ -109,6 +191,7 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
       <div className="pro-panel farm" data-farm>
         <div className="farm-head">
           {viewSwitch}
+          <EdgeFinderSwitch farm={farm} />
           <span className="grow" />
           <label className="check">
             <input type="checkbox" checked={c.explain} onChange={(e) => setConfig({ explain: e.target.checked })} /> Explain

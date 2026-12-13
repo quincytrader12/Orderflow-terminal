@@ -292,7 +292,7 @@ export class LabService {
   /** what the edge finder shows when asked: its live state, or the last one saved */
   farmState() {
     const base = this.farmSnap ?? { running: false, cfg: this.farmCfg, startedAt: 0, gen: 0, tried: 0, rate: 0, population: 0, funnel: { bred: 0, trained: 0, holdout: 0, steady: 0, costs: 0, random: 0, nudge: 0, shuffle: 0, vault: 0, proof: 0 }, ladder: { new: 0, incubating: 0, proving: 0, proven: 0, faded: 0 }, top: [], watch: [], survivors: 0, recent: [], fleet: [], dataTo: 0, dataAt: 0, note: '', error: '' };
-    return { ...base, running: !!this.farmW, starting: this.farmStarting ?? false, wanted: this.farmWanted, cfg: this.farmCfg, note: this.farmNote || base.note, error: this.farmErr || (this.farmW ? '' : base.error), data: this.farmData ?? null, starterPaper: this.starterPaper ?? {} };
+    return { ...base, running: !!this.farmW, starting: this.farmStarting ?? false, wanted: this.farmWanted, yielded: this.farmYielded ?? null, cfg: this.farmCfg, note: this.farmNote || base.note, error: this.farmErr || (this.farmW ? '' : base.error), data: this.farmData ?? null, starterPaper: this.starterPaper ?? {} };
   }
 
   /**
@@ -535,6 +535,8 @@ export class LabService {
 
   /** start the edge finder (it carries on from where it was); settings that change its candles start it over on them */
   async farmStart(patch = {}) {
+    // started (by you, or back after a pause for the HFT desk): no longer paused for it
+    this.farmYielded = null;
     const next = { ...this.farmCfg, ...patch };
     if (Array.isArray(next.coins)) next.coins = [...new Set(next.coins.map((c) => String(c).toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean))].slice(0, FARM_MAX_COINS);
     next.styles = (next.styles ?? []).filter((s) => STYLE_MAP[s]);
@@ -686,7 +688,7 @@ export class LabService {
     clearTimeout(this.farmReviveTimer);
     this.farmReviveTimer = setTimeout(() => {
       this.farmHealing = false;
-      if (!this.farmWanted || this.farmW || this.farmStarting) return;
+      if (!this.farmWanted || this.farmYielded || this.farmW || this.farmStarting) return;
       this.farmStart().catch((err) => this.farmRevive(String(err?.message ?? err)));
     }, ms);
     this.farmReviveTimer.unref?.();
@@ -749,11 +751,41 @@ export class LabService {
     return this.farmState();
   }
 
+  /**
+   * Paused to give the HFT desk the computer (HFT first): not a stop of yours — it comes back by itself
+   * (farmResume) once there is room, and the restarts below leave it paused until then.
+   */
+  async farmYield(why) {
+    if (!this.farmW && !this.farmStarting) return this.farmState();
+    this.farmYielded = { at: this.now(), why };
+    await this.farmStop(false);
+    this.farmNote = `Paused for the HFT desk: ${why}. It carries on by itself once there is room (HFT priority on the HFT desk).`;
+    this.farmPush(null);
+    return this.farmState();
+  }
+
+  /** back after a pause for the HFT desk (only if you still want it on) */
+  async farmResume() {
+    const y = this.farmYielded;
+    this.farmYielded = null;
+    if (!y || !this.farmWanted || this.farmW || this.farmStarting) return this.farmState();
+    this.farmNote = '';
+    return this.farmStart();
+  }
+
   /** when the terminal opens: carry on, unless it was stopped */
   farmAuto(delayMs = 90_000) {
     if (!this.farmWanted || !this.makeFarmWorker) return;
     const t = setTimeout(() => {
-      if (this.farmWanted && !this.farmW && !this.farmStarting) this.farmStart().catch(() => {
+      // HFT only: the edge finder waits, paused for the desk, until the priority changes
+      const hold = this.autoHold?.();
+      if (hold && this.farmWanted && !this.farmW) {
+        this.farmYielded = { at: this.now(), why: hold };
+        this.farmNote = `Paused for the HFT desk: ${hold}. It carries on by itself when the HFT priority allows.`;
+        this.farmPush(null);
+        return;
+      }
+      if (this.farmWanted && !this.farmYielded && !this.farmW && !this.farmStarting) this.farmStart().catch(() => {
         // no history yet (no connection): try again — after a minute, two, five, then every ten
         this.farmAutoTries = (this.farmAutoTries ?? 0) + 1;
         const again = setTimeout(() => this.farmAuto(0), [60_000, 120_000, 300_000][this.farmAutoTries - 1] ?? 600_000);

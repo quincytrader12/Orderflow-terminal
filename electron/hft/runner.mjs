@@ -86,7 +86,8 @@ export class Runner {
         [1, q.bid],
         [-1, q.ask],
       ])
-        if (this.biasOk(t, dir)) this.rest.push({ dir, px, from: t + this.c.latMs, until: t + this.c.latMs + ttl, queue: null });
+        // (a quote may be left out: one-sided market making)
+        if (px > 0 && this.biasOk(t, dir)) this.rest.push({ dir, px, from: t + this.c.latMs, until: t + this.c.latMs + ttl, queue: null });
       this.tot.restTried += this.rest.length ? 1 : 0;
       if (this.live && this.rest.length) this.live.rest(this, this.rest, t);
       return;

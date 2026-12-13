@@ -54,7 +54,7 @@ const app = await electron.launch({
   executablePath: require('electron'),
   args: ['.', '--no-sandbox'],
   // the edge finder is started by hand below, not by itself after a minute and a half
-  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' },
+  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000' },
 });
 try {
   const page = await terminalWindow(app);
@@ -298,6 +298,9 @@ try {
   for (const id of ['swing', 'position', 'scalp1', 'scalp5']) if (await page.locator(`.farm-settings [data-style="${id}"].active`).count()) await page.click(`.farm-settings [data-style="${id}"]`);
   if (!(await page.locator('.farm-settings [data-style="intraday"].active').count())) await page.click('.farm-settings [data-style="intraday"]');
   await page.click('.farm-settings .chip:has-text("Full")');
+  // the HFT desk comes first by default (HFT only): to run the edge finder beside it, its priority is changed
+  await page.waitForFunction(() => window.novus.hft.state().then((s) => !!s), null, { timeout: 60_000, polling: 500 });
+  await page.evaluate(() => window.novus.hft.config({ priority: 'share' }));
   await page.click('.farm-settings button:has-text("Apply and run")');
   await page.waitForFunction(() => /Running · generation/.test(document.querySelector('.farm-title')?.textContent ?? ''), null, { timeout: 60_000 }).catch(async (e) => {
     const st = await page.evaluate(() => window.novus.lab.farm.state());

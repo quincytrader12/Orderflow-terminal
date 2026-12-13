@@ -77,14 +77,27 @@ try {
   expect(true, 'the ⚡ HFT desk tab opens');
   expect((await page.locator('[data-hft-machine]').count()) === 1, 'the machine: every coin read tick by tick');
   expect(/Never armed|Arm live/i.test(await page.locator('.hft-bar').innerText()), 'the desk starts disarmed (paper only)');
+  // the desk runs without the edge finder: a switch for it right on the desk (HFT first on a small computer)
+  const ef = (await page.locator('[data-edge-switch]').innerText().catch(() => '')).toLowerCase();
+  expect(/edge finder (running|starting|stopped)/.test(ef) && /(stop|start)/.test(ef), `the edge finder can be stopped from the HFT desk (${ef.replace(/\s+/g, ' ')})`);
+  // who gets the computer: HFT only by default (the edge finder's Start waits); HFT first lets it run
+  await page.waitForFunction(() => document.querySelector('[data-hft-priority]')?.value === 'hftOnly', null, { timeout: 20_000 });
+  await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === true, null, { timeout: 10_000 });
+  expect(true, 'the desk has the computer by default (HFT only): the edge finder waits');
+  await page.selectOption('[data-hft-priority]', 'hft');
+  await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === false, null, { timeout: 10_000 });
+  expect((await page.evaluate(() => window.novus.hft.state())).cfg.priority === 'hft', 'HFT first is saved on the desk');
+  await page.selectOption('[data-hft-priority]', 'hftOnly');
+  await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === true, null, { timeout: 10_000 });
+  console.log('  ok  priority: HFT only by default, HFT first lets the edge finder run');
   // the breeder works through the tape
   await page.waitForFunction(() => document.querySelectorAll('[data-hft-cands] tbody tr').length > 0, null, { timeout: 90_000 });
   const rows = await page.locator('[data-hft-cands] tbody tr').count();
   expect(rows > 0, `the breeder found ${rows} strategies on the tape`);
   // the edge planted in the test tape (the leader moves first) is among what it finds — with 15 families,
   // another (a reversal, a trend) may rank above it on this synthetic tape
-  await page.waitForFunction(() => [...document.querySelectorAll('[data-hft-cands] tbody tr')].some((r) => /\bLead/.test(r.textContent)), null, { timeout: 120_000 }).catch(() => undefined);
-  const leadRow = page.locator('[data-hft-cands] tbody tr', { hasText: /\bLead/ }).first();
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-hft-cands] tbody tr .hft-fam')].some((r) => /^Lead/.test(r.textContent)), null, { timeout: 120_000 }).catch(() => undefined);
+  const leadRow = page.locator('[data-hft-cands] tbody tr', { has: page.locator('.hft-fam', { hasText: /^Lead/ }) }).first();
   const lead = (await leadRow.count()) ? await leadRow.innerText() : '';
   expect(/\bLead/.test(lead), `it finds the leader’s lead planted in the tape (${lead.replace(/\s+/g, ' ').slice(0, 120)})`);
   await page.screenshot({ path: `${OUT}hft-desk.png` });
@@ -92,7 +105,7 @@ try {
   await page.waitForSelector('[data-hft-detail]', { timeout: 5000 });
   const detail = await page.locator('[data-hft-detail]').innerText();
   expect(/Win rate/i.test(detail) && /Sharpe/i.test(detail) && /drawdown/i.test(detail), 'its numbers like any other strategy: win rate, Sharpe, drawdown');
-  expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck|Nagel|Bouchaud|Chordia|Brogaard|Cao|Cartea|Guéant|Easley/.test(detail), 'with the papers it is built on');
+  expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck|Nagel|Bouchaud|Chordia|Brogaard|Cao|Cartea|Guéant|Easley|Brock|Huang/.test(detail), 'with the papers it is built on');
   await page.screenshot({ path: `${OUT}hft-detail.png` });
   // good strategies go on paper by themselves: nobody has to be there to deploy them
   await page.waitForSelector('[data-hft-dep]', { timeout: 60_000 });
@@ -138,6 +151,18 @@ try {
   await page.screenshot({ path: `${OUT}hft-deployed-grid.png` });
   const st = await page.evaluate(() => window.novus.hft.state());
   expect(st.armed === false && st.deployed.length >= 1 && st.deployed.every((d) => d.mode === 'paper' && d.auto), `on paper, not armed: no real order can go out (${st.deployed.length} on paper)`);
+  // several at once: pick the top runners; setting them live asks first — cancelled, nothing changes
+  await page.locator('[data-hft-pick-top="3"]').click();
+  const picked = Number((await page.locator('[data-hft-picked]').innerText()).match(/\d+/)?.[0] ?? 0);
+  let asked = '';
+  page.once('dialog', (d) => {
+    asked = d.message();
+    void d.dismiss();
+  });
+  await page.locator('[data-hft-pick-live]').click();
+  await page.waitForTimeout(300);
+  const after2 = await page.evaluate(() => window.novus.hft.state());
+  expect(picked >= 1 && /Set \d+ strateg/.test(asked) && after2.deployed.every((d) => d.mode === 'paper') && !after2.armed, `select the top runners and set them live together — you confirm first (${picked} picked; cancelled: none live)`);
   // the risk gate: the stacking limit, what HFT holds (orders on their way count), the delay measured to the exchange
   const gate = await page.locator('[data-hft-gate]').innerText();
   expect(/Stacking/.test(gate) && /HFT holds/.test(gate) && /Delay to Hyperliquid/.test(gate) && /assume/.test(gate), 'the risk gate shows the stacking limit, what HFT holds and the delay the tests assume');

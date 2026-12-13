@@ -82,6 +82,7 @@ contextBridge.exposeInMainWorld('novus', {
     paperTop: (n) => call('hft:paperTop', n),
     toggle: (id, on) => call('hft:toggle', id, on),
     mode: (id, mode) => call('hft:mode', id, mode),
+    modes: (ids, mode) => call('hft:modes', ids, mode),
     arm: (on, secretId) => call('hft:arm', on, secretId),
     kill: () => call('hft:kill'),
     resetKill: () => call('hft:resetKill'),
