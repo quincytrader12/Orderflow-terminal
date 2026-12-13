@@ -83,6 +83,7 @@ contextBridge.exposeInMainWorld('novus', {
     toggle: (id, on) => call('hft:toggle', id, on),
     mode: (id, mode) => call('hft:mode', id, mode),
     modes: (ids, mode) => call('hft:modes', ids, mode),
+    pickCoins: (apply) => call('hft:pickCoins', apply),
     arm: (on, secretId) => call('hft:arm', on, secretId),
     kill: () => call('hft:kill'),
     resetKill: () => call('hft:resetKill'),

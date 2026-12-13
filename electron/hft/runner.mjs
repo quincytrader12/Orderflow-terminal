@@ -14,7 +14,8 @@
 import { FAMILIES } from './families.mjs';
 import { TRADE } from './tape.mjs';
 
-export const HFT_COSTS = { takerBps: 4.5, makerBps: 1.5, slipBps: 0.5, latMs: 250, bandBps: 8 };
+/** queueX: the queue ahead of a resting order is scaled by this (1 = as the book shows; calibrated from live fills) */
+export const HFT_COSTS = { takerBps: 4.5, makerBps: 1.5, slipBps: 0.5, latMs: 250, bandBps: 8, queueX: 1 };
 
 const near = (a, b) => Math.abs(a - b) <= Math.abs(b) * 1e-7;
 
@@ -116,13 +117,14 @@ export class Runner {
   /** resting entries: wait for the queue, a trade through, or the time to run out */
   resting(s, t, ev) {
     // live: the exchange fills (or not) the real orders — the executor reports restFilled() / restGone()
-    if (this.live) return;
+    if (this.live) return void this.restCheck(s, t);
+    if (this.restCheck(s, t)) return;
     for (const r of this.rest) {
       if (t < r.from) continue;
       if (r.queue === null) {
         // the order reaches the book: its place in the queue
         const best = r.dir > 0 ? s.bid : s.ask;
-        r.queue = near(r.px, best) ? (r.dir > 0 ? s.bq1 : s.aq1) : (r.dir > 0 ? r.px > best : r.px < best) ? 0 : Infinity;
+        r.queue = near(r.px, best) ? (r.dir > 0 ? s.bq1 : s.aq1) * (this.c.queueX > 0 ? this.c.queueX : 1) : (r.dir > 0 ? r.px > best : r.px < best) ? 0 : Infinity;
       }
       let filled = false;
       if (ev.kind === TRADE) {
@@ -146,7 +148,48 @@ export class Runner {
       }
     }
     this.rest = this.rest.filter((r) => t < r.until);
-    if (!this.rest.length && !this.F.mm) this.coolUntil = t + 1000;
+    if (!this.rest.length) {
+      this.chased = 0;
+      if (!this.F.mm) this.coolUntil = t + 1000;
+    }
+  }
+
+  /**
+   * Order handling while an entry rests: pulled the moment its signal turns against it (gene `pull`),
+   * or re-posted at the new best when the price has moved away and the signal still holds (gene
+   * `chase`, a few times). Paper: the orders go at once; live: they are cancelled (settleRest) and the
+   * executor's restGone() follows. True when the resting orders are gone.
+   */
+  restCheck(s, t) {
+    const p = this.p;
+    if (!(p.pull || p.chase) || !this.rest.length || !(s.bid > 0)) return false;
+    const on = this.rest.filter((r) => (this.live ? r.live && !r.dead && r.until > t : t >= r.from));
+    if (!on.length) return false;
+    let why = null;
+    if (p.pull) {
+      if (this.F.mm) {
+        if (!this.F.quotes(s, p, 0)) why = 'pull';
+      } else if (this.F.wish(s, p, t) === -on[0].dir) why = 'pull';
+    }
+    if (!why && !this.F.mm && (p.chase ?? 0) > (this.chased ?? 0)) {
+      const r = on[0];
+      const away = r.dir > 0 ? s.bid > r.px * (1 + 1e-7) : s.ask < r.px * (1 - 1e-7);
+      if (away && this.F.wish(s, p, t) === r.dir) why = 'chase';
+    }
+    if (!why) return false;
+    if (why === 'pull') this.tot.pulled = (this.tot.pulled ?? 0) + 1;
+    else {
+      this.tot.chased = (this.tot.chased ?? 0) + 1;
+      this.chased = (this.chased ?? 0) + 1;
+    }
+    this.afterGone = why;
+    if (this.live) {
+      for (const r of on) r.until = Math.min(r.until, t);
+      return true;
+    }
+    this.rest = [];
+    this.restGone(t);
+    return true;
   }
 
   pendIn(s, t) {
@@ -161,7 +204,10 @@ export class Runner {
       this.coolUntil = t + Math.max(1, this.p.cool) * 1000;
       return;
     }
-    this.open(o.dir, px * (1 + (o.dir * this.c.slipBps) / 1e4), t, false, s);
+    const fill = px * (1 + (o.dir * this.c.slipBps) / 1e4);
+    this.open(o.dir, fill, t, false, s);
+    // the drift from the price that triggered it (live trades record the same: the calibration compares)
+    this.pos.slip = ((fill - o.ref) / o.ref) * o.dir * 1e4;
   }
 
   /** the live executor: a resting entry was filled (at the exchange's average price) */
@@ -174,13 +220,21 @@ export class Runner {
   /** the live executor: the resting entries ran out of time (or were refused) without a fill */
   restGone(t) {
     this.rest = [];
-    if (!this.F.mm) this.coolUntil = Math.max(this.coolUntil, t + 1000);
+    const chase = this.afterGone === 'chase';
+    this.afterGone = null;
+    // chased: straight back in at the new best price (the signal still holds); otherwise a short pause
+    if (!chase) {
+      this.chased = 0;
+      if (!this.F.mm) this.coolUntil = Math.max(this.coolUntil, t + 1000);
+    }
   }
 
   /** a filled entry (paper, or the live executor's report) */
   open(dir, px, t, maker, s) {
     this.state = 'in';
     this.order = null;
+    this.chased = 0;
+    this.afterGone = null;
     const p = this.p;
     this.pos = {
       dir,
@@ -239,11 +293,9 @@ export class Runner {
     const fees = (q.maker ? this.c.makerBps : this.c.takerBps) + (Number.isFinite(outFee) ? outFee : maker ? this.c.makerBps : this.c.takerBps);
     const net = gross - fees;
     const tr = { t0: q.at, t1: t, dir: q.dir, entry: q.entry, exit: px, gross, net, why, makerIn: q.maker, makerOut: maker };
-    // a live trade: marked, with the entry's slippage against the price that triggered it
-    if (this.live) {
-      tr.live = true;
-      if (Number.isFinite(q.slip)) tr.slip = q.slip;
-    }
+    // the entry's slippage against the price that triggered it (taken entries); a live trade is marked
+    if (Number.isFinite(q.slip)) tr.slip = q.slip;
+    if (this.live) tr.live = true;
     this.trades.push(tr);
     if (this.trades.length > this.keep) this.trades.splice(0, this.trades.length - this.keep);
     const T = this.tot;
@@ -251,6 +303,7 @@ export class Runner {
     if (net > 0) T.wins++;
     T.net += net;
     T.gross += gross;
+    if (Number.isFinite(q.slip)) T.slip = (T.slip ?? 0) + q.slip;
     if (net > 0) T.up = (T.up ?? 0) + net;
     else T.dn = (T.dn ?? 0) - net;
     T.ss = (T.ss ?? 0) + net * net;
@@ -368,6 +421,20 @@ export function statsOf(trades, from = -Infinity, to = Infinity, spanMs = null) 
  * A strategy's whole record from its running totals (every trade since it was deployed, not only
  * the ones kept): trades, wins, losses, win rate, net, average, profit factor and t.
  */
+/**
+ * Where a strategy's result came from, in bps summed over its trades: the edge (what it made after
+ * crossing the spread, at the prices that triggered it), the fees, and the entry slippage and delay
+ * (the drift from the trigger price to the fill). edge − fees − slippage = net.
+ */
+export function pnlOf(tot) {
+  const n = tot?.n ?? 0;
+  const net = tot?.net ?? 0;
+  const gross = tot?.gross ?? net;
+  const slip = tot?.slip ?? 0;
+  const r2 = (x) => Math.round(x * 100) / 100;
+  return { trades: n, edgeBps: r2(gross + slip), feesBps: r2(gross - net), slipBps: r2(slip), netBps: r2(net) };
+}
+
 export function lifeOf(tot, fromT = NaN, now = NaN) {
   const n = tot?.n ?? 0;
   const wins = tot?.wins ?? 0;

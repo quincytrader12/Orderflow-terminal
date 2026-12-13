@@ -800,6 +800,20 @@ export const PAPERS: Record<string, Paper> = {
     venue: 'SIAM Journal on Financial Mathematics 4(1)',
     finding: 'The direction of the next price move is set by the sizes of the queues at the best bid and ask: when one queue is depleted relative to the other, the price is far more likely to move through it.',
   },
+  kz15: {
+    id: 'kz15',
+    cite: 'Kercheval & Zhang (2015)',
+    title: 'Modelling high-frequency limit order book dynamics with support vector machines',
+    venue: 'Quantitative Finance 15(8)',
+    finding: 'A learned model on order-book readings (prices, volumes, spreads, imbalances, recent changes) predicted the direction of the next mid-price move out of sample well above chance.',
+  },
+  zzr19: {
+    id: 'zzr19',
+    cite: 'Zhang, Zohren & Roberts (2019)',
+    title: 'DeepLOB: deep convolutional neural networks for limit order books',
+    venue: 'IEEE Transactions on Signal Processing 67(11)',
+    finding: 'Models trained on the order book predicted short-horizon mid-price moves out of sample, and kept doing so on instruments they were never trained on — the readings carry a general signal.',
+  },
   hlr15: {
     id: 'hlr15',
     cite: 'Huang, Lehalle & Rosenbaum (2015)',

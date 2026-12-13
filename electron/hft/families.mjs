@@ -6,6 +6,8 @@
 // price, or rest at the best price for a maker fill), the profit target, the stop, the holding time,
 // a cool-down and the widest spread it will trade are shared settings (COMMON).
 
+import { LEARN, learnWish, topFeature } from './learn.mjs';
+
 /** settings every family has: [low, high, step] */
 export const COMMON = {
   /** profit target, bps */
@@ -26,6 +28,10 @@ export const COMMON = {
   ttl: [1, 10, 1],
   /** 1: an opposite wish closes the trade */
   flip: [0, 1, 1],
+  /** 1: a resting entry is pulled the moment its signal turns against it (market making: when its quotes are pulled) */
+  pull: [0, 1, 1],
+  /** a resting entry the best price has moved away from is re-posted at the new best, up to this many times */
+  chase: [0, 3, 1],
 };
 
 /**
@@ -387,6 +393,17 @@ export const FAMILIES = {
     },
     rule: (p) => `quotes ${p.half.toFixed(1)} bps either side of the microprice, leaning ${p.skew.toFixed(1)} bps against inventory; only one side once the best queues tip beyond ${(p.tip * 100).toFixed(0)} %; pulled when VPIN > ${p.vpin.toFixed(2)}`,
   },
+  learn: {
+    name: 'Learned model (logistic)',
+    short: 'Model',
+    papers: ['kz15', 'zzr19'],
+    plain: 'A logistic regression fitted to every reading the desk keeps — the queues, the microprice, order-flow imbalance, trade flow, bursts, toxicity, recent moves, the place in the range, the leader — predicting a big move either way. Fitted on the training part of the tape only, so the unseen part is a fair test; then the same gauntlet as every other strategy.',
+    // the model itself (p.m) is fitted by the breeder for the horizon p.hz; th is the chance it needs
+    learned: true,
+    space: { th: [0.2, 0.9, 0.02], hz: [0, 2, 1] },
+    wish: (s, p, t) => learnWish(s, p.m, p.th, t),
+    rule: (p) => `a logistic model on ${LEARN.F} order-book and flow readings predicting a big move (${p.m ? `≥ ${p.m.big.toFixed(1)} bps` : 'the largest fifth'}) over the next ${LEARN.hzWord[p.hz] ?? '?'}${p.m ? ` — fitted on ${p.m.n.toLocaleString('en-US')} moments of the training tape, where a big move came ${Math.round(p.m.base * 100)} % of the time and ${Math.round(p.m.hit * 100)} % when it was most sure; it leans most on ${topFeature(p.m)}` : ''}: in when its chance of the move is ${Math.round(p.th * 100)} % or more`,
+  },
 };
 export const FAMILY_IDS = Object.keys(FAMILIES);
 
@@ -440,7 +457,11 @@ export function mutateParams(fam, p, rng) {
 /** the strategy in words */
 export function describe(fam, p) {
   const F = FAMILIES[fam];
-  const entry = F.mm ? 'resting quotes on both sides' : p.maker ? `a resting order at the best price (${p.ttl} s to fill)` : 'taking the price';
+  const entry = F.mm
+    ? `resting quotes on both sides${p.pull ? ', pulled when the flow turns' : ''}`
+    : p.maker
+      ? `a resting order at the best price (${p.ttl} s to fill${p.pull ? ', pulled if the signal turns' : ''}${p.chase ? `, following the price up to ${p.chase}×` : ''})`
+      : 'taking the price';
   const bias = p.bias && p.bias !== 'none' ? ` · only in the direction of the edge finder's ${p.bias.replace('@', ' strategy on ')} candles` : '';
   return `${F.rule(p)} · in by ${entry} · target ${p.tp} bps${p.tpMaker ? ' (resting)' : ''}, stop ${p.sl} bps, out after ${p.hold} s at most${p.flip ? ', or on an opposite signal' : ''} · only while the spread ≤ ${p.maxSpread} bps${p.cool ? ` · ${p.cool} s pause after each trade` : ''}${bias}`;
 }

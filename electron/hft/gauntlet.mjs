@@ -18,6 +18,7 @@ import { coverage, replay } from './sim.mjs';
 import { describe, FAMILIES, FAMILY_IDS, mutateParams, nameOf, nudgeParams, randomParams } from './families.mjs';
 import { expectedMaxSharpe, psr } from '../../src/lab/stats.ts';
 import { LEAD, REC } from './tape.mjs';
+import { modelsFor } from './learn.mjs';
 
 export const HFT_MIN_PER_DAY = 10;
 export const HFT_STAGES = [
@@ -142,8 +143,25 @@ export function breedRound(tape, state, { batch = 24, seed = Date.now() & 0xffff
     const par = parents.length && i < batch / 3 ? parents[Math.floor(rng() * parents.length)] : null;
     const fam = par && fams.includes(par.fam) ? par.fam : fams[Math.floor(rng() * fams.length)];
     const p = par && par.fam === fam ? mutateParams(fam, par.p, rng) : randomParams(fam, rng);
-    specs.push({ fam, p, id: idOf(fam, tape.coin, p) });
+    specs.push({ fam, p });
   }
+  // the learned family: the model fitted on this tape's training part only (never a parent's, which
+  // may have seen what is now the unseen part); none when there is too little tape to fit it
+  if (specs.some((s) => FAMILIES[s.fam].learned)) {
+    const models = modelsFor(tape, state, cov, splitT, now);
+    for (let i = 0; i < specs.length; i++) {
+      const s = specs[i];
+      if (!FAMILIES[s.fam].learned) continue;
+      const m = models?.[s.p.hz];
+      if (m) s.p = { ...s.p, m };
+      else {
+        const other = fams.filter((f) => !FAMILIES[f].learned);
+        const fam = other[Math.floor(rng() * other.length)];
+        specs[i] = { fam, p: randomParams(fam, rng) };
+      }
+    }
+  }
+  for (const s of specs) s.id = idOf(s.fam, tape.coin, s.p);
   const { runners, samples } = replay(tape, specs, { costs, sampleFrom: splitT });
   state.tried = (state.tried ?? 0) + specs.length;
   const results = [];

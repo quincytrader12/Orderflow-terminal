@@ -11,7 +11,7 @@ import { CryptoSwarm } from './cswarm/cswarm.mjs';
 import { FlowRecorder } from './cswarm/flowRecorder.mjs';
 import { HftDesk } from './hft/desk.mjs';
 import { DEFAULT_PRIORITY, priorityStep } from './hft/priority.mjs';
-import { readyText, trialText, tapText } from './hft/readyCard.mjs';
+import { readyText, trialText, tapText, dailyText } from './hft/readyCard.mjs';
 import { LabService } from './lab/lab.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
 import { Db, isLocked, openWithRetry } from './db.mjs';
@@ -1041,6 +1041,10 @@ function registerIpc() {
   handle('hft:paperTop', (_e, n) => desk().paperTop(Number(n) || 12));
   handle('hft:toggle', (_e, id, on) => desk().toggle(String(id), Boolean(on)));
   handle('hft:mode', (_e, id, mode) => desk().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
+  handle('hft:pickCoins', async (_e, apply) => {
+    await desk().pickCoins({ force: true, apply: Boolean(apply) });
+    return desk().state();
+  });
   handle('hft:modes', (_e, ids, mode) => desk().setModes(Array.isArray(ids) ? ids.map(String) : [], mode === 'live' ? 'live' : 'paper'));
   handle('hft:arm', (_e, on, secretId) => desk().arm(Boolean(on), secretId ? String(secretId) : ''));
   handle('hft:kill', () => desk().kill());
@@ -2169,6 +2173,11 @@ app.whenReady().then(async () => {
               onTrial: async (info) => {
                 const sent = await hftPhone(trialText(info), info.keyboard, `HFT trial ${info.kind}`);
                 log('info', `HFT desk: live trial of "${info.d.name}" ${info.kind}${sent ? ' — sent to Telegram' : ''}`);
+              },
+              // once a day: the desk's summary
+              onDaily: async (info) => {
+                const sent = await hftPhone(dailyText(info), null, 'HFT daily');
+                log('info', `HFT desk: daily summary${sent ? ' sent to Telegram' : ' — no Telegram bot to send it to'}`);
               },
               onTrade: (tr) => {
                 if (!tr.live) return;

@@ -486,9 +486,12 @@ describe('the live trial, the phone buttons and the measured delay', () => {
     expect(d.mode).toBe('live');
     expect(d.trial.done).toBe(now());
     expect(trials.map((x) => x.kind)).toEqual(['graduated']);
-    expect(desk.liveUsd('c1')).toBe(25);
+    // full size: its own size (the cap × confidence × calm), no longer the trial's share of it
+    expect(desk.liveUsd('c1')).toBe(desk.sizeOf(d).usd);
     expect(desk.twins.has('c1')).toBe(false);
-    expect(desk.state().deployed[0].trial.usd).toBe(25);
+    expect(desk.state().deployed[0].trial.usd).toBe(desk.sizeOf(d).usd);
+    desk.setConfig({ sizing: 'flat' });
+    expect(desk.liveUsd('c1')).toBe(25);
     await desk.stop();
   });
 
@@ -914,5 +917,229 @@ describe('the breeder pace', () => {
     expect(again.cfg.pace).toBe('auto');
     void desk.stop();
     void again.stop();
+  });
+});
+
+describe('the tests follow the live fills', () => {
+  it('raises the assumed slippage by what live entries drift beyond paper, saves it, and leaves a slippage you set as the base', () => {
+    const { desk, dir, tick } = mkDesk();
+    expect(desk.cfg.calAuto).toBe(true);
+    expect(desk.tuneCosts()).toBe(false);
+    for (let i = 0; i < 25; i++) {
+      desk.calib.live.slips.push(2 + (i % 2) * 0.1);
+      desk.calib.paper.slips.push(0.5);
+    }
+    const sent = [];
+    desk.worker = { postMessage: (m) => sent.push(m) };
+    expect(desk.tuneCosts()).toBe(true);
+    expect(desk.cfg.costs.slipBps).toBeCloseTo(2.05, 1);
+    expect(sent.at(-1).cfg.costs.slipBps).toBeCloseTo(2.05, 1);
+    expect(desk.notes.some((n) => /match the live fills/.test(n.text))).toBe(true);
+    // not again within half an hour
+    desk.calib.live.slips.push(...Array(30).fill(5));
+    expect(desk.tuneCosts()).toBe(false);
+    tick(31 * 60_000);
+    desk.worker = null;
+    const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
+    expect(again.cfg.costs.slipBps).toBeCloseTo(2.05, 1);
+    expect(again.calib.live.slips.length).toBeGreaterThan(20);
+    // off: nothing follows
+    desk.setConfig({ calAuto: false });
+    expect(desk.tuneCosts()).toBe(false);
+    void desk.stop();
+    void again.stop();
+  });
+});
+
+describe('your own fees', () => {
+  it('reads the account fees (a maker rebate too) and prices every strategy at them; off: the ones you set stay', async () => {
+    const { desk, ex } = mkDesk({ secretOf: () => 'key1' });
+    ex.tradingFee = async () => ({ taker: 0.0003, maker: -0.00001 });
+    const f = await desk.syncFees();
+    expect(f).toMatchObject({ takerBps: 3, makerBps: -0.1 });
+    expect(desk.cfg.costs).toMatchObject({ takerBps: 3, makerBps: -0.1 });
+    expect(desk.state().fees.fromAccount.takerBps).toBe(3);
+    expect(desk.notes.some((n) => /your Hyperliquid fees: 3 bps taking, -0.1 bps resting \(a rebate\)/.test(n.text))).toBe(true);
+    // nonsense from the venue is not taken
+    ex.tradingFee = async () => ({ taker: 0.5, maker: 0.1 });
+    await desk.syncFees();
+    expect(desk.cfg.costs.takerBps).toBe(3);
+    desk.setConfig({ feesAuto: false });
+    ex.tradingFee = async () => ({ taker: 0.0004, maker: 0.0001 });
+    expect(await desk.syncFees()).toBeNull();
+    expect(desk.cfg.costs.takerBps).toBe(3);
+    // no key: nothing is asked
+    const { desk: d2, ex: ex2 } = mkDesk();
+    let asked = 0;
+    ex2.tradingFee = async () => (asked++, { taker: 0.0003, maker: 0 });
+    expect(await d2.syncFees()).toBeNull();
+    expect(asked).toBe(0);
+    void desk.stop();
+    void d2.stop();
+  });
+});
+
+describe('order size by confidence and calm', () => {
+  it('scales the cap by the evidence and the calm, never over the cap or under the smallest order', () => {
+    const { desk } = mkDesk();
+    desk.cfg.gate.orderUsd = 100;
+    const d = { id: 'x', fam: ALWAYS.fam, p: ALWAYS.p, name: 'X', coin: 'ETH', mode: 'paper', on: true, test: { t: 2 } };
+    desk.deployed.push(d);
+    expect(desk.sizeOf(d).usd).toBe(40);
+    d.test.t = 6;
+    expect(desk.sizeOf(d).usd).toBe(100);
+    d.test.t = 40;
+    expect(desk.sizeOf(d).usd).toBe(100);
+    d.test.t = 4;
+    expect(desk.sizeOf(d).usd).toBe(70);
+    // the coin twice as jumpy as usual: half
+    desk.coins.set('ETH', { st: { sigmaBps: 2 }, sigUsual: 1 });
+    expect(desk.sizeOf(d).usd).toBe(35);
+    // on its live-feed record once it has 30 trades
+    desk.records.x = { tot: { n: 40, wins: 30, net: 400, ss: 40 * 100 + 40 * 4, up: 420, dn: 20 } };
+    expect(desk.sizeOf(d).from).toBe('live feed');
+    // a tiny cap: never under Hyperliquid's smallest order (unless the cap itself is smaller)
+    desk.cfg.gate.orderUsd = 20;
+    d.test.t = 0;
+    delete desk.records.x;
+    desk.coins.clear();
+    expect(desk.sizeOf(d).usd).toBe(11);
+    desk.cfg.gate.orderUsd = 8;
+    expect(desk.sizeOf(d).usd).toBe(8);
+    // flat: the cap
+    desk.cfg.gate.orderUsd = 100;
+    desk.setConfig({ sizing: 'flat' });
+    expect(desk.sizeOf(d).usd).toBe(100);
+    expect(desk.liveUsd('x')).toBe(100);
+    void desk.stop();
+  });
+});
+
+describe('strategies that are the same bet', () => {
+  it('finds the pair, names the weaker and lets it make way first', () => {
+    const { desk, now } = mkDesk();
+    const mk = (id, t) => ({ id, fam: ALWAYS.fam, p: ALWAYS.p, name: id.toUpperCase(), coin: 'ETH', mode: 'paper', on: true, test: { t } });
+    const a = mk('a', 5);
+    const b = mk('b', 3);
+    const c = mk('c', 4);
+    desk.deployed.push(a, b, c);
+    const t0 = now() - 20 * 3_600_000;
+    const curve = (f) => {
+      const pts = [[t0 - 1, 0]];
+      let cum = 0;
+      for (let i = 0; i < 40; i++) {
+        cum += f(i);
+        pts.push([t0 + i * 5 * 60_000, cum]);
+      }
+      return { cum, pts };
+    };
+    const wave = (i) => (i % 3 === 0 ? 4 : i % 3 === 1 ? -2 : 1);
+    desk.curves = { a: curve(wave), b: curve((i) => wave(i) * 0.8), c: curve((i) => (i % 2 ? 3 : -3)) };
+    const pairs = desk.overlaps();
+    expect(pairs).toHaveLength(1);
+    expect(pairs[0]).toMatchObject({ a: 'a', b: 'b' });
+    expect(pairs[0].rho).toBeGreaterThan(0.95);
+    expect(desk.overlapOf('b')).toMatchObject({ with: 'a', weaker: true });
+    expect(desk.overlapOf('a')).toMatchObject({ with: 'b', weaker: false });
+    expect(desk.overlapOf('c')).toBeNull();
+    expect(desk.fitOf(b, null)).toBe(1.5);
+    expect(desk.fitOf(a, null)).toBe(5);
+    void desk.stop();
+  });
+});
+
+describe('the desk picks its coins', () => {
+  it('scores every coin, checks the best against the leader and watches the best, keeping coins in use', async () => {
+    const { desk, ex, tick } = mkDesk();
+    const tk = (coin, vol, spreadBps, rangePct) => ({ symbol: `${coin}/USDC:USDC`, last: 100, bid: 100 - spreadBps / 200, ask: 100 + spreadBps / 200, volume24hUsd: vol, high24h: 100 + rangePct / 2, low24h: 100 - rangePct / 2 });
+    ex.tickers = async () => [tk('BTC', 3e9, 0.2, 3), tk('ETH', 2e9, 0.3, 4), tk('SOL', 6e8, 0.6, 6), tk('DOGE', 3e8, 1, 8), tk('THIN', 1e6, 1, 9), tk('WIDE', 5e8, 20, 9), tk('HYPE', 4e8, 0.8, 7), { symbol: 'kPEPE/USDC:USDC', last: 1, volume24hUsd: 1e9 }];
+    ex.markets = async () => ['BTC', 'ETH', 'SOL', 'DOGE'].map((c) => ({ symbol: `${c}/USDT:USDT` }));
+    const bars = (seed) => Array.from({ length: 121 }, (_, i) => ({ time: i * 60_000, close: 100 + Math.sin(i * seed) * 2 + i * 0.01 }));
+    ex.ohlcv = async (id, symbol) => bars(symbol.startsWith('DOGE') && id === 'binance' ? 0.31 : 0.7);
+    desk.cfg.coins = ['ETH'];
+    desk.cfg.coinsN = 3;
+    desk.deployed.push({ id: 'x', fam: ALWAYS.fam, p: ALWAYS.p, name: 'X', coin: 'ETH', on: true, mode: 'paper', test: { t: 3 } });
+    const pick = await desk.pickCoins({ force: true });
+    const coins = pick.rows.map((r) => r.coin);
+    expect(coins).not.toContain('THIN');
+    expect(coins).not.toContain('WIDE');
+    expect(coins).not.toContain('kPEPE');
+    expect(pick.rows.find((r) => r.coin === 'HYPE').follow).toBe(0);
+    expect(pick.rows.find((r) => r.coin === 'BTC').follow).toBe(1);
+    expect(pick.rows.find((r) => r.coin === 'DOGE').follow).toBeLessThan(0.5);
+    expect(desk.cfg.coins[0]).toBe('ETH');
+    expect(desk.cfg.coins).toHaveLength(3);
+    expect(desk.cfg.coins).toContain('BTC');
+    expect(desk.cfg.autoCoins).toBe(true);
+    expect(pick.error).toBe('');
+    // not due again for six hours
+    ex.tickers = async () => {
+      throw new Error('should not be asked');
+    };
+    tick(60_000);
+    expect(await desk.pickCoins()).toBe(desk.coinPick);
+    // coins you type yourself: the desk stops picking
+    desk.setConfig({ coins: ['ETH', 'SOL'] });
+    expect(desk.cfg.autoCoins).toBe(false);
+    tick(7 * 3_600_000);
+    await desk.pickCoins();
+    expect(desk.cfg.coins).toEqual(['ETH', 'SOL']);
+    void desk.stop();
+  });
+
+  it('a newcomer replaces a watched coin only when clearly better', async () => {
+    const { choose } = await import('./coinPick.mjs');
+    const rows = [
+      { coin: 'A', score: 5 },
+      { coin: 'B', score: 4.2 },
+      { coin: 'C', score: 4 },
+      { coin: 'D', score: 1 },
+    ];
+    expect(choose(rows, ['C', 'D'], [], 2)).toEqual(['C', 'A']);
+    expect(choose(rows, ['C', 'B'], [], 2).sort()).toEqual(['A', 'B']);
+    expect(choose(rows, ['B', 'C'], ['D'], 2).sort()).toEqual(['A', 'D']);
+    expect(choose(rows, ['B', 'C'], [], 3).sort()).toEqual(['A', 'B', 'C']);
+  });
+});
+
+describe('where the result came from, and the daily summary', () => {
+  it('splits a strategy into edge, fees and slippage, and sends the day once at the hour set', async () => {
+    const { pnlOf } = await import('./runner.mjs');
+    const { dailyText } = await import('./readyCard.mjs');
+    expect(pnlOf({ n: 2, net: 4, gross: 13, slip: 1 })).toEqual({ trades: 2, edgeBps: 14, feesBps: 9, slipBps: 1, netBps: 4 });
+    expect(pnlOf(null).trades).toBe(0);
+    const got = [];
+    const { desk, tick, now } = mkDesk({ onDaily: (x) => got.push(x) });
+    deployRaw(desk);
+    const d = desk.deployed[0];
+    const r = { id: d.id, coin: 'ETH', live: false };
+    desk.closed(r, { t0: now() - 5000, t1: now(), dir: 1, entry: 100, exit: 100.1, gross: 10, net: 1, slip: 0.5, makerIn: false });
+    desk.closed(r, { t0: now() - 5000, t1: now(), dir: -1, entry: 100, exit: 100.02, gross: -2, net: -11, slip: 0.25, makerIn: false });
+    desk.running = true;
+    const at = new Date(now());
+    // before the hour: nothing
+    at.setHours(20, 30, 0, 0);
+    expect(desk.dailyDue(at.getTime())).toBe(false);
+    at.setHours(21, 5, 0, 0);
+    expect(desk.dailyDue(at.getTime())).toBe(true);
+    expect(desk.dailyDue(at.getTime() + 60_000)).toBe(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(got).toHaveLength(1);
+    const x = got[0];
+    expect(x.trades).toBe(2);
+    expect(x.pnl).toEqual({ edgeBps: 8.75, feesBps: 18, slipBps: 0.75, netBps: -10 });
+    expect(x.worst[0].name).toBe(d.name);
+    const html = dailyText(x);
+    expect(html).toMatch(/HFT desk — the day/);
+    expect(html).toMatch(/Edge after the spread/);
+    // the next summary starts empty; turned off, none is sent
+    expect(desk.dayAcc.by).toEqual({});
+    desk.setConfig({ daily: false });
+    tick(86_400_000);
+    at.setDate(at.getDate() + 1);
+    expect(desk.dailyDue(at.getTime())).toBe(false);
+    desk.running = false;
+    void desk.stop();
   });
 });

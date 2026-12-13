@@ -557,9 +557,12 @@ function PickBar({ s, picked, setPicked, busy, act, setMsg }: { s: HftView; pick
     const ds = sel.filter((d) => d.liveCapable && d.mode !== "live");
     if (!ds.length) return setMsg(sel.length ? "The selected strategies are already live." : "Tick the strategies you want live first (the box on each chart window, or Top 3 / 6 / 12).");
     const notReady = ds.filter((d) => !d.ready).length;
-    const lines = ds.map((d) => `• ${d.coin} · ${d.name}${d.ready ? " (ready)" : ""}${d.life ? ` — ${d.life.trades} trades, ${d.life.netBps >= 0 ? "+" : ""}${d.life.netBps.toFixed(1)} bps net` : ""}`).join("\n");
+    const lines = ds.map((d) => `• ${d.coin} · ${d.name}${d.ready ? " (ready)" : ""}${d.life ? ` — ${d.life.trades} trades, ${d.life.netBps >= 0 ? "+" : ""}${d.life.netBps.toFixed(1)} bps net` : ""}${d.size ? `, $${d.size.usd} an order` : ""}`).join("\n");
+    const ids = new Set(ds.map((d) => d.id));
+    const same = ds.filter((d) => d.overlap && ids.has(d.overlap.with) && d.overlap.weaker);
+    const sameWords = same.length ? `Same bet twice: ${same.map((d) => `${d.name} moves with ${d.overlap!.name} (ρ ${d.overlap!.rho.toFixed(2)})`).join("; ")}. Setting both live doubles the risk on one idea — consider leaving the weaker on paper.\n\n` : "";
     const ok = window.confirm(
-      `Set ${ds.length} strateg${ds.length === 1 ? "y" : "ies"} live?\n\n${lines}\n\n${notReady ? `${notReady} of them ${notReady === 1 ? "has" : "have"} not yet met the desk's own “ready for live” bar.\n\n` : ""}Each starts on a live trial at the smaller size beside its paper twin, and is paused by itself if live does clearly worse. Every order passes the desk's risk gate: ${gateWords(s.gate.cfg)}.${s.armed ? "\n\nThe desk is ARMED: real orders can go out as soon as they signal." : "\n\nNo real order goes out until the desk is armed — you are asked next."}`,
+      `Set ${ds.length} strateg${ds.length === 1 ? "y" : "ies"} live?\n\n${lines}\n\n${sameWords}${notReady ? `${notReady} of them ${notReady === 1 ? "has" : "have"} not yet met the desk's own “ready for live” bar.\n\n` : ""}Each starts on a live trial at the smaller size beside its paper twin, and is paused by itself if live does clearly worse. Every order passes the desk's risk gate: ${gateWords(s.gate.cfg)}.${s.armed ? "\n\nThe desk is ARMED: real orders can go out as soon as they signal." : "\n\nNo real order goes out until the desk is armed — you are asked next."}`,
     );
     if (!ok) return;
     act(
@@ -630,6 +633,11 @@ export function DeployedCard({ d, s, busy, act, picked, onPick }: { d: HftDeploy
             TRIAL
           </span>
         )}
+        {d.overlap && (
+          <span className={`hft-tag same ${d.overlap.weaker ? "weak" : ""}`} title={`Its results move with ${d.overlap.name} (correlation ${d.overlap.rho.toFixed(2)} over the last day)${d.overlap.weaker ? " — it is the weaker of the two, so it is the first to make way for a better strategy." : "."}`} data-hft-same>
+            SAME BET
+          </span>
+        )}
         <span className={`hft-tag ${d.live ? "live" : d.mode === "live" ? "wait" : "paper"}`}>{mode}</span>
         <button className={`hft-win-btn ${info ? "on" : ""}`} title="Its rule, its test against the live feed, its latest trades" onClick={() => setInfo(!info)}>
           i
@@ -651,6 +659,8 @@ export function DeployedCard({ d, s, busy, act, picked, onPick }: { d: HftDeploy
           {d.live && d.resting > 0 ? ` · ${d.resting} resting` : ""}
           {d.live && d.liveTp ? " · target resting" : ""}
           {d.tot ? ` · ${d.tot.signals.toLocaleString("en-US")} signals` : ""}
+          {d.size ? <span title={`Order size: ${d.size.from === "flat" ? "the cap" : `the cap × confidence ${Math.round(d.size.conf * 100)}% (from its ${d.size.from}) × calm ${Math.round(d.size.calm * 100)}%`}`}>{` · $${d.size.usd} an order`}</span> : null}
+          {d.tot && (d.tot.pulled || d.tot.chased) ? ` · ${d.tot.pulled ?? 0} pulled · ${d.tot.chased ?? 0} chased` : ""}
         </span>
         <span className="grow" />
         <label className="check" title="Run it (paper or live)">
@@ -721,6 +731,33 @@ function Details({ d, onClose }: { d: HftDeployed; onClose: () => void }) {
           </tr>
         </tbody>
       </table>
+      {d.pnl && d.pnl.trades > 0 && (
+        <table className="hft-kv hft-pnl" data-hft-pnl title="Summed over its trades on the live feed: what it made after crossing the spread at the prices that triggered it, less the fees, less the drift to the fill">
+          <thead>
+            <tr>
+              <th>Where its result came from</th>
+              <th>bps in all</th>
+              <th>a trade</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(
+              [
+                ["Edge after the spread", d.pnl.edgeBps],
+                ["Fees", -d.pnl.feesBps],
+                ["Entry slippage & delay", -d.pnl.slipBps],
+                ["Net", d.pnl.netBps],
+              ] as const
+            ).map(([k, v]) => (
+              <tr key={k}>
+                <td>{k}</td>
+                <td className={tone(v)}>{f(v, 1)}</td>
+                <td className={tone(v)}>{f(v / d.pnl!.trades, 2)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <div className="muted hft-sig">
         {d.tot ? `${d.tot.signals.toLocaleString("en-US")} signals · ${d.tot.iocMissed} missed (price ran away)` : ""}
         {d.lastSignal ? ` · last ${clock(d.lastSignal.t)} ${d.lastSignal.dir > 0 ? "buy" : "sell"} at ${d.lastSignal.px.toPrecision(6)}, spread ${f(d.lastSignal.spread, 2)} bps` : " · no signal yet"}
@@ -841,7 +878,27 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
   const [autoStage, setAutoStage] = useState(c.autoStage);
   const [autoMax, setAutoMax] = useState(String(c.autoMax));
   const [latAuto, setLatAuto] = useState(c.latAuto !== false);
+  const [autoCoins, setAutoCoins] = useState(c.autoCoins !== false);
+  const [coinsN, setCoinsN] = useState(String(c.coinsN ?? 5));
+  const [calAuto, setCalAuto] = useState(c.calAuto !== false);
+  const [feesAuto, setFeesAuto] = useState(c.feesAuto !== false);
+  const [sizing, setSizing] = useState<"confidence" | "flat">(c.sizing ?? "confidence");
+  const [picking, setPicking] = useState("");
+  const [daily, setDaily] = useState(c.daily !== false);
+  const [dailyHour, setDailyHour] = useState(String(c.dailyHour ?? 21));
+  const pick = s.coinPick;
+  const cal = s.calib;
   const num = (v: string) => Number(v);
+  const scoreNow = (apply: boolean) => {
+    setPicking("Scoring every Hyperliquid coin…");
+    desktop!
+      .hft!.pickCoins(apply)
+      .then((v) => {
+        setPicking(v.coinPick?.error ? `Could not score the coins: ${v.coinPick.error}` : apply ? `Watching ${v.cfg.coins.join(", ")}.` : "Scored — see the table.");
+        if (apply) setCoins(v.cfg.coins.join(" "));
+      })
+      .catch((e) => setPicking(`Could not score the coins: ${e instanceof Error ? e.message : String(e)}`));
+  };
   const G = (k: keyof typeof gate, label: string) => (
     <label>
       <span>{label}</span>
@@ -851,10 +908,59 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
   return (
     <Popover label="⚙ HFT settings" title="Coins, the leader market, costs and the risk gate" align="right">
       <div className="farm-settings hft-settings">
+        <label className="check">
+          <input type="checkbox" checked={autoCoins} onChange={(e) => setAutoCoins(e.target.checked)} data-hft-autocoins /> Pick the coins by themselves (liquid, cheap to cross, moving, following the leader; re-checked every 6 hours, a coin with a strategy on it stays)
+        </label>
+        <label>
+          <span>…how many coins</span>
+          <input className="ctl mono" value={coinsN} disabled={!autoCoins} onChange={(e) => setCoinsN(e.target.value)} style={{ width: 80 }} />
+        </label>
         <label>
           <span>Coins (Hyperliquid perpetuals; bitcoin is always watched)</span>
-          <input className="ctl mono" value={coins} onChange={(e) => setCoins(e.target.value)} />
+          <input className="ctl mono" value={coins} disabled={autoCoins} onChange={(e) => setCoins(e.target.value)} />
         </label>
+        <div className="hft-coinpick" data-hft-coinpick>
+          <div className="hft-coinpick-head">
+            <span className="muted">{pick?.at ? `Scored ${new Date(pick.at).toLocaleString()}` : "Not scored yet"}</span>
+            <span className="grow" />
+            <button className="chip" disabled={busy || !!picking.startsWith("Scoring")} onClick={() => scoreNow(false)}>
+              Score now
+            </button>
+            <button className="chip" disabled={busy || !!picking.startsWith("Scoring")} onClick={() => scoreNow(true)} title="Score and watch the best now">
+              Watch the best
+            </button>
+          </div>
+          {picking && <div className="muted">{picking}</div>}
+          {pick?.rows?.length ? (
+            <table className="hft-kv">
+              <thead>
+                <tr>
+                  <th>Coin</th>
+                  <th>Score</th>
+                  <th>Traded / day</th>
+                  <th>Cost to cross</th>
+                  <th>Day range</th>
+                  <th>Follows leader</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pick.rows.slice(0, 10).map((r) => (
+                  <tr key={r.coin} className={pick.chosen.includes(r.coin) ? "on" : ""}>
+                    <td>
+                      <b>{r.coin}</b>
+                      {pick.chosen.includes(r.coin) ? " ●" : ""}
+                    </td>
+                    <td>{r.score.toFixed(2)}</td>
+                    <td>${r.volUsd >= 1e9 ? `${(r.volUsd / 1e9).toFixed(1)}B` : `${Math.round(r.volUsd / 1e6)}M`}</td>
+                    <td>{r.costBps === null ? "—" : `${r.costBps.toFixed(1)} bps`}</td>
+                    <td>{r.rangePct.toFixed(1)} %</td>
+                    <td>{r.follow === null ? "—" : r.follow.toFixed(2)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+        </div>
         <label>
           <span>Leader market (moves first)</span>
           <select className="ctl" value={leader} onChange={(e) => setLeader(e.target.value as typeof leader)}>
@@ -903,11 +1009,44 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
           <span>…or this delay, ms</span>
           <input className="ctl mono" value={lat} disabled={latAuto} onChange={(e) => setLat(e.target.value)} style={{ width: 80 }} />
         </label>
+        <label className="check">
+          <input type="checkbox" checked={calAuto} onChange={(e) => setCalAuto(e.target.checked)} /> Tests follow the live fills (slippage and how often resting orders fill)
+        </label>
+        {cal && (
+          <div className="muted hft-cal-line" data-hft-calib>
+            {cal.ready.slip || cal.ready.queue
+              ? `Measured: live slippage ${cal.slipGap >= 0 ? "+" : ""}${cal.slipGap.toFixed(2)} bps against paper (${cal.nLiveSlip} live fills) · resting fills ${Math.round(cal.liveRate * 100)} % live vs ${Math.round(cal.paperRate * 100)} % paper → tests use ${cal.used.slipBps.toFixed(2)} bps slippage, queue ×${cal.used.queueX.toFixed(2)}`
+              : `Waiting for live fills to measure (${cal.nLiveSlip} taken, ${cal.nLiveRest} resting so far) — tests use ${cal.used.slipBps.toFixed(2)} bps slippage`}
+          </div>
+        )}
+        <label className="check">
+          <input type="checkbox" checked={feesAuto} onChange={(e) => setFeesAuto(e.target.checked)} /> Use my own Hyperliquid fees (read from the account once a key is saved)
+        </label>
+        {s.fees?.fromAccount && (
+          <div className="muted hft-cal-line">
+            Your account: {s.fees.fromAccount.takerBps} bps taking, {s.fees.fromAccount.makerBps} bps resting
+          </div>
+        )}
+        {s.fees?.error && <div className="muted hft-cal-line">Fees not read: {s.fees.error}</div>}
+        <label>
+          <span>Order size</span>
+          <select className="ctl" value={sizing} onChange={(e) => setSizing(e.target.value as "confidence" | "flat")}>
+            <option value="confidence">By confidence and calm (up to the cap below)</option>
+            <option value="flat">Always the cap</option>
+          </select>
+        </label>
         <label>
           <span>Fees, bps: taker / maker</span>
           <span>
             <input className="ctl mono" value={taker} onChange={(e) => setTaker(e.target.value)} style={{ width: 60 }} /> / <input className="ctl mono" value={maker} onChange={(e) => setMaker(e.target.value)} style={{ width: 60 }} />
           </span>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={daily} onChange={(e) => setDaily(e.target.checked)} /> A summary of the desk on Telegram every day (trades, dollars, edge vs fees vs slippage, best and worst)
+        </label>
+        <label>
+          <span>…at this hour (0–23, your time)</span>
+          <input className="ctl mono" value={dailyHour} disabled={!daily} onChange={(e) => setDailyHour(e.target.value)} style={{ width: 80 }} />
         </label>
         <b>Risk gate (live orders)</b>
         {G("orderUsd", "Most in one order, $")}
@@ -924,7 +1063,13 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
           disabled={busy}
           onClick={() =>
             onApply({
-              coins: coins.split(/[\s,]+/).filter(Boolean),
+              ...(autoCoins ? { coinsN: num(coinsN) } : { coins: coins.split(/[\s,]+/).filter(Boolean) }),
+              autoCoins,
+              daily,
+              dailyHour: num(dailyHour),
+              calAuto,
+              feesAuto,
+              sizing,
               leader,
               pace,
               breed,

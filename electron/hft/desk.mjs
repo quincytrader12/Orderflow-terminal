@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { availableParallelism, totalmem } from 'node:os';
 import { TapeWriter, BOOK, LEAD, TRADE, listTapes, readM1 } from './tape.mjs';
 import { TickState } from './state.mjs';
-import { Runner, statsOf, lifeOf, HFT_COSTS } from './runner.mjs';
+import { Runner, statsOf, lifeOf, pnlOf, HFT_COSTS } from './runner.mjs';
 import { FAMILIES, describe } from './families.mjs';
 import { RiskGate, GATE_DEFAULTS, GATE_OLD_DEFAULTS } from './riskGate.mjs';
 import { DEFAULT_PRIORITY, PRIORITIES } from './priority.mjs';
@@ -26,6 +26,9 @@ import { hostSeries, biasLookup } from './bias.mjs';
 import { PAPERS } from '../../src/lab/papers.ts';
 import { randomBytes } from 'node:crypto';
 import { tapText } from './readyCard.mjs';
+import { calibrate, keepSample } from './calibrate.mjs';
+import { overlaps as findOverlaps } from './overlap.mjs';
+import { choose as chooseCoins, COIN_PICK, eligible, followOf, rowOf } from './coinPick.mjs';
 
 const MIN = 60_000;
 export const DESK_DEFAULTS = {
@@ -51,6 +54,19 @@ export const DESK_DEFAULTS = {
   autoMax: 12,
   /** who gets the computer (priority.mjs): 'hft' — the edge finder pauses when memory is short; 'hftOnly'; 'share' */
   priority: DEFAULT_PRIORITY,
+  /** the tests' slippage and queue follow what live fills measure (calibrate.mjs) */
+  calAuto: true,
+  /** the fees in the tests are your account's own (volume tier, staking, referral), read from Hyperliquid */
+  feesAuto: true,
+  /** 'confidence': each order sized by the strategy's proven edge and the market's calm (never over the cap); 'flat': every order at the cap */
+  sizing: 'confidence',
+  /** the coins watched are picked by the desk (coinPick.mjs): liquid, cheap to cross, moving, following the leader */
+  autoCoins: true,
+  /** how many coins it watches (bitcoin is fed besides) */
+  coinsN: COIN_PICK.n,
+  /** a summary of the desk on Telegram once a day, at this local hour (0–23) */
+  daily: true,
+  dailyHour: 21,
 };
 
 /**
@@ -84,6 +100,8 @@ const CURVE_KEEP = 1200;
 export const TRIAL = { share: 0.4, minUsd: 11, judge: 20, graduate: 30, giveUp: 60, worseBps: 2, slipX: 2 };
 /** an order's dollars on trial: 40 % of the full size, but never under Hyperliquid's $10 smallest order */
 export const trialUsd = (full) => Math.min(full, Math.max(TRIAL.minUsd, full * TRIAL.share));
+/** sizing by confidence: the cap's share at t = tLow (minConf) rising to all of it at t = tHigh */
+export const SIZE = { minConf: 0.4, tLow: 2, tHigh: 6 };
 /** an offer on the phone lapses after a week */
 const OFFER_TTL = 7 * 86_400_000;
 /** "not filled at the price": an IOC that found nothing, a post-only order that would have crossed */
@@ -118,7 +136,7 @@ export class HftDesk {
    * @param o.onReady (info) => a strategy's paper record just proved it ready for live (once per strategy; info.keyboard: its buttons)
    * @param o.onTrial (info) => a live trial ended: info.kind 'paused' (with buttons) or 'graduated'
    */
-  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, farmBusy = () => false, cores = () => availableParallelism() }) {
+  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, onDaily = () => {}, farmBusy = () => false, cores = () => availableParallelism() }) {
     this.ccxt = ccxt;
     this.dir = dir;
     this.tapeDir = join(dir, 'tape');
@@ -131,6 +149,7 @@ export class HftDesk {
     this.onTrade = onTrade;
     this.onReady = onReady;
     this.onTrial = onTrial;
+    this.onDaily = onDaily;
     this.farmBusy = farmBusy;
     this.cores = cores;
     if (!existsSync(this.tapeDir)) mkdirSync(this.tapeDir, { recursive: true });
@@ -141,12 +160,19 @@ export class HftDesk {
       for (const [k, v] of Object.entries(GATE_OLD_DEFAULTS)) if (this.cfg.gate[k] === v) this.cfg.gate[k] = GATE_DEFAULTS[k];
       this.cfg.gateV = 2;
     }
+    // coins you chose yourself before the desk could pick them stay yours (the pick is off for you)
+    if (saved.cfg && saved.cfg.autoCoins === undefined && Array.isArray(saved.cfg.coins) && saved.cfg.coins.join() !== DESK_DEFAULTS.coins.join()) this.cfg.autoCoins = false;
     // the breeder's old default (gentle) becomes auto: a whole core whenever the edge finder is not running
     if (!(this.cfg.paceV >= 2)) {
       if (this.cfg.pace === 'gentle') this.cfg.pace = 'auto';
       this.cfg.paceV = 2;
     }
     this.deployed = saved.deployed ?? [];
+    /** the latest coin scoring: { at, rows: [{ coin, score, volUsd, costBps, rangePct, follow }], chosen, error } */
+    this.coinPick = saved.coinPick ?? null;
+    /** every strategy's trades since the last daily summary: { from, by: id → { name, coin, fam, n, wins, net, gross, slip, usd, liveN, liveUsd } }, and the day it was last sent */
+    this.dayAcc = saved.dayAcc ?? { from: now(), by: {} };
+    this.lastDaily = saved.lastDaily ?? '';
     this.breed = saved.breed ?? {};
     this.records = saved.records ?? {};
     /** id → { cum, pts: [[t, net bps so far]] } — every deployed strategy's equity curve */
@@ -157,6 +183,8 @@ export class HftDesk {
     this.offers = saved.offers ?? {};
     /** the delay to the exchange measured: { ping: [ms], order: [ms] } */
     this.lat = { ping: saved.lat?.ping ?? [], order: saved.lat?.order ?? [] };
+    /** live fills against paper ones on the same feed: { live: { slips, tried, filled }, paper: { slips }, base, at } */
+    this.calib = { live: { slips: [], tried: 0, filled: 0, ...(saved.calib?.live ?? {}) }, paper: { slips: [], ...(saved.calib?.paper ?? {}) }, base: saved.calib?.base ?? null, at: saved.calib?.at ?? 0 };
     /** live strategies on trial: their paper twins, id → Runner */
     this.twins = new Map();
     /** live orders on their way or resting, key → { coin, dir, usd } (count as held) */
@@ -192,7 +220,7 @@ export class HftDesk {
     for (const [id, r] of this.twins) this.records[`twin:${id}`] = { from: this.deployed.find((d) => d.id === id)?.trial?.from, tot: r.tot, trades: r.trades.slice(-200) };
     const t = this.now();
     for (const [k, o] of Object.entries(this.offers)) if (t - o.at > OFFER_TTL) delete this.offers[k];
-    const body = JSON.stringify({ v: 1, cfg: this.cfg, deployed: this.deployed, breed: this.breed, records: this.records, curves: this.curves, retired: this.retired, offers: this.offers, lat: this.lat });
+    const body = JSON.stringify({ v: 1, cfg: this.cfg, deployed: this.deployed, breed: this.breed, records: this.records, curves: this.curves, retired: this.retired, offers: this.offers, lat: this.lat, calib: this.calib, coinPick: this.coinPick, dayAcc: this.dayAcc, lastDaily: this.lastDaily });
     try {
       const tmp = join(this.dir, 'desk.json.tmp');
       writeFileSync(tmp, body);
@@ -228,6 +256,12 @@ export class HftDesk {
     this.timers.push(setInterval(() => this.push(), 2000));
     this.timers.push(setInterval(() => this.review(), 30_000));
     this.timers.push(setInterval(() => void this.ping(), MIN));
+    // your account's fees: soon after the start, then every six hours (the volume tier moves daily)
+    this.timers.push(setInterval(() => void this.syncFees(), 6 * 60 * MIN));
+    setTimeout(() => this.running && void this.syncFees(), 20_000).unref?.();
+    // the coins: scored a minute after start if never scored or due, then checked every half hour
+    this.timers.push(setInterval(() => void this.pickCoins(), 30 * MIN));
+    setTimeout(() => this.running && void this.pickCoins(), MIN).unref?.();
     // while a coin's live feed is down, its 1-minute prices are fetched now and then (the charts keep a price)
     this.timers.push(
       setInterval(() => {
@@ -429,6 +463,8 @@ export class HftDesk {
   closed(r, tr, liveUsd = null) {
     const d = this.deployed.find((x) => x.id === r.id);
     if (!d) return;
+    // taken entries' drift from the trigger price: live against paper on the same feed (the calibration)
+    if (Number.isFinite(tr.slip) && !tr.makerIn) keepSample(tr.live ? this.calib.live.slips : this.calib.paper.slips, tr.slip);
     const cv = (this.curves[r.id] ??= { cum: 0, pts: [] });
     cv.cum += tr.net;
     cv.pts.push([tr.t1, cv.cum]);
@@ -437,7 +473,17 @@ export class HftDesk {
       const half = Math.floor(cv.pts.length / 2);
       cv.pts = [...cv.pts.slice(0, half).filter((_, i) => i % 2 === 0), ...cv.pts.slice(half)];
     }
-    const usd = Number.isFinite(liveUsd) ? liveUsd : (tr.net / 1e4) * this.cfg.gate.orderUsd;
+    const usd = Number.isFinite(liveUsd) ? liveUsd : (tr.net / 1e4) * this.sizeOf(d).usd;
+    const a = (this.dayAcc.by[r.id] ??= { name: d.name, coin: d.coin, fam: d.fam, n: 0, wins: 0, net: 0, gross: 0, slip: 0, usd: 0, liveN: 0, liveUsd: 0 });
+    a.n++;
+    if (tr.net > 0) a.wins++;
+    a.net += tr.net;
+    a.gross += tr.gross;
+    if (Number.isFinite(tr.slip)) a.slip += tr.slip;
+    if (tr.live) {
+      a.liveN++;
+      a.liveUsd += Number.isFinite(usd) ? usd : 0;
+    } else a.usd += Number.isFinite(usd) ? usd : 0;
     try {
       this.onTrade({ ...tr, id: r.id, name: d.name, coin: r.coin, usd, live: !!r.live });
     } catch {
@@ -593,9 +639,34 @@ export class HftDesk {
   /** how strong a strategy on paper is: its test t, scaled by what the live feed has shown once it has 30 trades */
   fitOf(d, life) {
     const t = d.test?.t ?? 0;
-    if (!(life?.trades >= 30)) return t;
-    const lt = Number.isFinite(life.t) ? Math.max(-2, Math.min(2, life.t)) : 0;
-    return t * (1 + 0.25 * lt);
+    const base = !(life?.trades >= 30) ? t : t * (1 + 0.25 * (Number.isFinite(life.t) ? Math.max(-2, Math.min(2, life.t)) : 0));
+    // the weaker half of a pair that is the same bet counts for half: the first to make way
+    return this.overlapOf(d.id)?.weaker ? base * 0.5 : base;
+  }
+
+  /** the pairs of deployed strategies that are the same bet (worked out at most once a minute) */
+  overlaps() {
+    const now = this.now();
+    if (this.ovl && now - this.ovl.at < MIN) return this.ovl.pairs;
+    const pairs = findOverlaps(
+      this.deployed.map((d) => d.id),
+      this.curves,
+      now,
+    );
+    this.ovl = { at: now, pairs };
+    return pairs;
+  }
+
+  /** a strategy's overlap: who with, how closely, and whether it is the weaker of the pair */
+  overlapOf(id) {
+    const pairs = this.overlaps().filter((p) => p.a === id || p.b === id);
+    if (!pairs.length) return null;
+    const top = pairs[0];
+    const other = top.a === id ? top.b : top.a;
+    const me = this.deployed.find((d) => d.id === id);
+    const them = this.deployed.find((d) => d.id === other);
+    const strength = (d) => (d?.test?.t ?? 0) + (this.lifeOfDeployed(d)?.netBps ?? 0) / 1e3;
+    return { with: other, name: them?.name ?? other, rho: top.rho, n: pairs.length, weaker: strength(me) < strength(them) };
   }
 
   dropDeployed(id) {
@@ -734,6 +805,7 @@ export class HftDesk {
   review() {
     const now = this.now();
     let changed = false;
+    this.dailyDue(now);
     for (const d of [...this.deployed]) {
       const r = this.runners.get(d.id);
       const life = this.lifeOfDeployed(d, now);
@@ -770,6 +842,12 @@ export class HftDesk {
       }
     }
     if (this.reviewTrials(now)) changed = true;
+    this.tuneCosts();
+    // each coin's usual volatility (about six hours' memory, sampled every half minute): the calm in sizeOf
+    for (const c of this.coins.values()) {
+      const v = c.st?.sigmaBps;
+      if (v > 0) c.sigUsual = c.sigUsual > 0 ? c.sigUsual + (v - c.sigUsual) / 720 : v;
+    }
     if (changed) this.syncRunners();
     if (this.swapWeakest(now)) changed = true;
     if (this.autoPaper().length || changed) this.save();
@@ -788,7 +866,7 @@ export class HftDesk {
     const P = statsOf(pp);
     return {
       from,
-      usd: d.trial.done ? this.cfg.gate.orderUsd : trialUsd(this.cfg.gate.orderUsd),
+      usd: d.trial.done ? this.sizeOf(d).usd : trialUsd(this.sizeOf(d).usd),
       done: d.trial.done ?? null,
       paused: d.trial.paused ?? null,
       live: { trades: L.trades, avgNet: L.avgNet, winRate: L.winRate, t: L.t, sumNet: L.sumNet, pf: L.pf },
@@ -1016,6 +1094,7 @@ export class HftDesk {
       if (this.gate.killed) throw new Error(`the kill switch is on (${this.gate.killed.why}) — reset it first`);
       this.secretId = id;
       this.armed = true;
+      void this.syncFees();
       this.say('armed: strategies set to live now send real orders, through the risk gate', 'warn');
     } else {
       this.armed = false;
@@ -1070,6 +1149,20 @@ export class HftDesk {
     // a delay you type in yourself stays: the measured one stops following
     if (patch.costs && Number.isFinite(Number(patch.costs.latMs)) && Number(patch.costs.latMs) !== this.cfg.costs.latMs && patch.latAuto !== true) next.latAuto = false;
     if (typeof patch.latAuto === 'boolean') next.latAuto = patch.latAuto;
+    if (typeof patch.calAuto === 'boolean') next.calAuto = patch.calAuto;
+    if (typeof patch.feesAuto === 'boolean') next.feesAuto = patch.feesAuto;
+    if (['confidence', 'flat'].includes(patch.sizing)) next.sizing = patch.sizing;
+    if (typeof patch.autoCoins === 'boolean') next.autoCoins = patch.autoCoins;
+    if (typeof patch.daily === 'boolean') next.daily = patch.daily;
+    if (Number.isFinite(patch.dailyHour)) next.dailyHour = Math.min(23, Math.max(0, Math.round(patch.dailyHour)));
+    if (Number.isFinite(patch.coinsN)) next.coinsN = Math.min(COIN_PICK.max, Math.max(1, Math.round(patch.coinsN)));
+    // coins you type in yourself stay: the desk stops picking
+    if (Array.isArray(patch.coins) && patch.autoCoins === undefined && !patch.byDesk && next.coins.join() !== (this.cfg.coins ?? []).join()) next.autoCoins = false;
+    // a slippage you type in becomes the base the measured gap is added to
+    if (patch.costs && Number.isFinite(Number(patch.costs.slipBps)) && Number(patch.costs.slipBps) !== this.cfg.costs.slipBps) {
+      this.calib.base = Number(patch.costs.slipBps);
+      this.calib.at = 0;
+    }
     if (patch.gate) {
       this.gate.setConfig(patch.gate);
       next.gate = { ...this.gate.cfg };
@@ -1214,10 +1307,31 @@ export class HftDesk {
 
   /** dollars an order for this strategy: less while it is on its live trial */
   liveUsd(id) {
-    const g = this.cfg.gate.orderUsd;
     const d = this.deployed.find((x) => x.id === id);
-    if (!d?.trial || d.trial.done) return g;
-    return trialUsd(g);
+    const full = this.sizeOf(d).usd;
+    if (!d?.trial || d.trial.done) return full;
+    return trialUsd(full);
+  }
+
+  /**
+   * An order's size: the gate's order cap × confidence × calm. Confidence comes from the strategy's
+   * evidence — its record on the live feed once it has 30 trades, its test before — from 40 % of the cap
+   * at t = 2 to the whole cap at t = 6. Calm: when the coin moves faster than usual, orders shrink (to
+   * half at twice the usual volatility). Never over the cap, never under Hyperliquid's smallest order.
+   */
+  sizeOf(d) {
+    const cap = this.cfg.gate.orderUsd;
+    if (!d || this.cfg.sizing === 'flat') return { usd: cap, conf: 1, calm: 1, from: 'flat' };
+    const life = this.lifeOfDeployed(d);
+    const useLife = life.trades >= 30 && Number.isFinite(life.t);
+    const t = useLife ? life.t : (d.test?.t ?? NaN);
+    const conf = Number.isFinite(t) ? Math.min(1, Math.max(SIZE.minConf, SIZE.minConf + ((1 - SIZE.minConf) * (t - SIZE.tLow)) / (SIZE.tHigh - SIZE.tLow))) : SIZE.minConf;
+    const c = this.coins.get(d.coin);
+    const now = c?.st?.sigmaBps;
+    const usual = c?.sigUsual;
+    const calm = now > 0 && usual > 0 ? Math.min(1, Math.max(0.5, usual / now)) : 1;
+    const usd = Math.min(cap, Math.max(Math.min(cap, TRIAL.minUsd), Math.round(cap * conf * calm * 100) / 100));
+    return { usd, conf, calm, from: useLife ? 'live feed' : 'test', t };
   }
 
   wantsLive(r) {
@@ -1329,6 +1443,7 @@ export class HftDesk {
       if (!ok) e.dead = true;
       return ok;
     });
+    if (go.length) this.calib.live.tried++;
     r.liveBusy = true;
     await Promise.all(
       go.map(async (e) => {
@@ -1451,6 +1566,7 @@ export class HftDesk {
         return this.syncLive();
       }
       const a = fills[0];
+      this.calib.live.filled++;
       r.tot.liveFills = (r.tot.liveFills ?? 0) + 1;
       this.held(r.coin, a.dir * a.filled, a.avg);
       r.liveQty = a.filled;
@@ -1728,6 +1844,190 @@ export class HftDesk {
     this.save();
   }
 
+  /**
+   * Your account's fees from Hyperliquid (with the automatic setting): the tests, the paper trades and
+   * the breeder then price every trade at what you would really pay — a rebate on resting orders included.
+   */
+  async syncFees() {
+    if (this.cfg.feesAuto === false || typeof this.ccxt.tradingFee !== 'function') return null;
+    const id = this.secretId || this.secretOf();
+    if (!id) return null;
+    let f;
+    try {
+      f = await this.ccxt.tradingFee(id, hlSymbol(this.feedCoins()[0] ?? 'BTC'));
+    } catch (err) {
+      this.feeErr = String(err?.message ?? err).slice(0, 160);
+      return null;
+    }
+    if (!f) return null;
+    const want = { takerBps: Math.round(f.taker * 1e6) / 100, makerBps: Math.round(f.maker * 1e6) / 100 };
+    if (!(want.takerBps >= 0 && want.takerBps < 50 && want.makerBps > -5 && want.makerBps < 50)) return null;
+    this.feeErr = '';
+    this.fees = { ...want, at: this.now() };
+    const was = { takerBps: this.cfg.costs.takerBps, makerBps: this.cfg.costs.makerBps };
+    if (Math.abs(want.takerBps - was.takerBps) < 0.01 && Math.abs(want.makerBps - was.makerBps) < 0.01) return this.fees;
+    this.cfg.costs = { ...this.cfg.costs, ...want };
+    for (const r of [...this.runners.values(), ...this.twins.values()]) Object.assign(r.c, want);
+    this.worker?.postMessage({ type: 'config', cfg: this.workerCfg() });
+    this.say(`your Hyperliquid fees: ${want.takerBps} bps taking, ${want.makerBps} bps resting${want.makerBps < 0 ? ' (a rebate)' : ''} (the tests assumed ${was.takerBps} / ${was.makerBps}) — every strategy is now priced at these`, 'warn');
+    this.save();
+    return this.fees;
+  }
+
+  /** the local day, as YYYY-MM-DD */
+  static dayOf(t) {
+    const d = new Date(t);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  /** once a day at the hour set: the summary goes out (if the desk is running and the summary is on) */
+  dailyDue(now = this.now()) {
+    if (!this.running || this.cfg.daily === false) return false;
+    const day = HftDesk.dayOf(now);
+    if (this.lastDaily === day || new Date(now).getHours() < (this.cfg.dailyHour ?? 21)) return false;
+    this.lastDaily = day;
+    const info = this.daySummary(now);
+    this.dayAcc = { from: now, by: {} };
+    this.save();
+    Promise.resolve()
+      .then(() => this.onDaily(info))
+      .catch((err) => this.logFn('warn', `HFT desk: the daily summary was not sent (${err?.message ?? err})`));
+    return true;
+  }
+
+  /**
+   * The desk since the last summary: every strategy's trades, net and dollars (paper at its order size,
+   * live as filled), where the result came from (edge, fees, slippage), the best and the worst, and
+   * what is waiting on you.
+   */
+  daySummary(now = this.now()) {
+    const rows = Object.entries(this.dayAcc.by).map(([id, a]) => ({ id, ...a, live: this.deployed.find((d) => d.id === id)?.mode === 'live' }));
+    const sum = (k) => rows.reduce((s, r) => s + (r[k] ?? 0), 0);
+    const gross = sum('gross');
+    const net = sum('net');
+    const slip = sum('slip');
+    const r2 = (x) => Math.round(x * 100) / 100;
+    const byUsd = [...rows].sort((a, b) => b.usd + b.liveUsd - (a.usd + a.liveUsd));
+    return {
+      from: this.dayAcc.from,
+      to: now,
+      trades: sum('n'),
+      wins: sum('wins'),
+      liveTrades: sum('liveN'),
+      paperUsd: r2(sum('usd')),
+      liveUsd: r2(sum('liveUsd')),
+      pnl: { edgeBps: r2(gross + slip), feesBps: r2(gross - net), slipBps: r2(slip), netBps: r2(net) },
+      best: byUsd.slice(0, 5).filter((r) => r.usd + r.liveUsd > 0),
+      worst: byUsd.slice(-3).reverse().filter((r) => r.usd + r.liveUsd < 0),
+      strategies: rows.length,
+      onDesk: this.deployed.filter((d) => d.on).length,
+      liveOn: this.deployed.filter((d) => d.on && d.mode === 'live').length,
+      ready: this.deployed.filter((d) => d.readyAt && d.mode !== 'live').map((d) => d.name),
+      overlaps: this.overlaps().length,
+      armed: !!this.armed,
+      coins: this.feedCoins(),
+      fees: { takerBps: this.cfg.costs.takerBps, makerBps: this.cfg.costs.makerBps },
+    };
+  }
+
+  /** the coins a strategy is on (paper or live): they are never dropped by the pick */
+  coinsInUse() {
+    return [...new Set(this.deployed.filter((d) => d.on || d.mode === 'live').map((d) => d.coin))];
+  }
+
+  /**
+   * Score every Hyperliquid perpetual and, with autoCoins on (or `apply`), watch the best. Runs when due
+   * (COIN_PICK.everyMs) unless `force`. The leader check reads two hours of minute candles for the best
+   * ten only, one market at a time (the request budget).
+   */
+  async pickCoins({ force = false, apply = false } = {}) {
+    const now = this.now();
+    if (this.picking) return this.coinPick;
+    if (!force && !apply && this.coinPick?.at && now - this.coinPick.at < COIN_PICK.everyMs) return this.coinPick;
+    if (!force && !apply && this.cfg.autoCoins === false) return this.coinPick;
+    if (typeof this.ccxt.tickers !== 'function') return this.coinPick;
+    this.picking = true;
+    try {
+      const tickers = await this.ccxt.tickers('hyperliquid');
+      let rows = eligible(tickers.map(rowOf));
+      if (!rows.length) throw new Error('no Hyperliquid market qualified (or none was returned)');
+      if (this.cfg.leader !== 'off' && typeof this.ccxt.markets === 'function') {
+        const listed = new Set((await this.ccxt.markets(this.cfg.leader).catch(() => [])).map((m) => m.symbol));
+        for (const r of rows.slice(0, COIN_PICK.followN)) {
+          if (listed.size && !listed.has(leadSymbol(r.coin))) {
+            r.follow = 0;
+            continue;
+          }
+          try {
+            const [a, b] = [await this.ccxt.ohlcv('hyperliquid', hlSymbol(r.coin), '1m', 120), await this.ccxt.ohlcv(this.cfg.leader, leadSymbol(r.coin), '1m', 120)];
+            r.follow = followOf(a, b);
+          } catch {
+            r.follow = null;
+          }
+        }
+        rows = eligible(rows);
+      }
+      const keep = this.coinsInUse();
+      const current = (this.cfg.coins ?? []).map((c) => String(c).toUpperCase());
+      const chosen = chooseCoins(rows, current, keep, this.cfg.coinsN ?? COIN_PICK.n);
+      this.coinPick = { at: now, rows: rows.slice(0, 16), chosen, keep, error: '' };
+      const changed = chosen.join() !== current.join() && new Set(chosen).size !== 0;
+      if (changed && (this.cfg.autoCoins !== false || apply)) {
+        const added = chosen.filter((c) => !current.includes(c));
+        const dropped = current.filter((c) => !chosen.includes(c));
+        this.setConfig({ coins: chosen, byDesk: true, ...(apply ? { autoCoins: this.cfg.autoCoins } : {}) });
+        this.say(`coins watched: ${chosen.join(', ')}${added.length ? ` — added ${added.join(', ')}` : ''}${dropped.length ? `, dropped ${dropped.join(', ')}` : ''} (liquid, cheap to cross, moving, following ${this.cfg.leader})`);
+      }
+      this.save();
+    } catch (err) {
+      this.coinPick = { ...(this.coinPick ?? { rows: [], chosen: [] }), at: now, error: String(err?.message ?? err).slice(0, 160) };
+    } finally {
+      this.picking = false;
+    }
+    return this.coinPick;
+  }
+
+  /** the calibration now: live fills against paper fills on the same feed */
+  calibration() {
+    let tried = 0;
+    let filled = 0;
+    for (const [id, r] of this.runners) {
+      const d = this.deployed.find((x) => x.id === id);
+      if (!d || d.mode !== 'paper' || r.live) continue;
+      tried += r.tot.restTried ?? 0;
+      filled += r.tot.restFilled ?? 0;
+    }
+    for (const r of this.twins.values()) {
+      tried += r.tot.restTried ?? 0;
+      filled += r.tot.restFilled ?? 0;
+    }
+    const base = Number.isFinite(this.calib.base) ? this.calib.base : this.cfg.costs.slipBps;
+    return { ...calibrate({ base, live: this.calib.live, paper: { slips: this.calib.paper.slips, tried, filled } }), base, auto: this.cfg.calAuto !== false, used: { slipBps: this.cfg.costs.slipBps, queueX: this.cfg.costs.queueX ?? 1 }, at: this.calib.at };
+  }
+
+  /** with the automatic setting: the tests' slippage and queue follow the live fills (at most every half hour) */
+  tuneCosts() {
+    if (this.cfg.calAuto === false) return false;
+    const C = this.calibration();
+    if (!C.ready.slip && !C.ready.queue) return false;
+    const t = this.now();
+    if (this.calib.at && t - this.calib.at < 30 * MIN) return false;
+    const was = { slipBps: this.cfg.costs.slipBps, queueX: this.cfg.costs.queueX ?? 1 };
+    const want = { slipBps: C.ready.slip ? C.slipBps : was.slipBps, queueX: C.ready.queue ? C.queueX : was.queueX };
+    if (Math.abs(want.slipBps - was.slipBps) < 0.1 && Math.abs(want.queueX - was.queueX) < 0.1) return false;
+    if (!Number.isFinite(this.calib.base)) this.calib.base = C.base;
+    this.calib.at = t;
+    this.cfg.costs = { ...this.cfg.costs, ...want };
+    for (const r of [...this.runners.values(), ...this.twins.values()]) Object.assign(r.c, want);
+    this.worker?.postMessage({ type: 'config', cfg: this.workerCfg() });
+    const bits = [];
+    if (want.slipBps !== was.slipBps) bits.push(`slippage ${was.slipBps} → ${want.slipBps} bps (live entries drift ${C.slipGap >= 0 ? '+' : ''}${C.slipGap.toFixed(2)} bps more than paper over ${C.nLiveSlip} fills)`);
+    if (want.queueX !== was.queueX) bits.push(`queue ahead ×${was.queueX} → ×${want.queueX} (live resting orders fill ${(C.liveRate * 100).toFixed(0)} % of the time, paper ${(C.paperRate * 100).toFixed(0)} %)`);
+    this.say(`the tests now match the live fills: ${bits.join('; ')} — every strategy is judged on these from now on`, 'warn');
+    this.save();
+    return true;
+  }
+
   // ----- what the screen shows -----
   state() {
     const tapes = listTapes(this.tapeDir);
@@ -1760,7 +2060,7 @@ export class HftDesk {
       const live = statsOf(trades, -Infinity, Infinity, trades.length ? Math.max(3_600_000, now - Math.min(d.at, trades[0].t0)) : 3_600_000);
       const life = lifeOf(tot, d.at, now);
       const gaps = this.readyGaps(d, life, statsOf(trades.slice(-100)), now);
-      return { ...d, rule: d.rule ?? describe(d.fam, d.p), liveCapable: liveCapable(d), state: r?.state ?? 'off', live: r ? !!r.live : false, tot, stats: live, life, ready: !!d.readyAt, gaps, recent: trades.slice(-12).reverse(), lastSignal: r?.lastSignal ?? null, trial: this.trialOf(d), resting: (r?.rest ?? []).filter((e) => e.live && !e.dead).length, liveTp: !!r?.liveTp?.oid };
+      return { ...d, rule: d.rule ?? describe(d.fam, d.p), liveCapable: liveCapable(d), state: r?.state ?? 'off', live: r ? !!r.live : false, tot, stats: live, life, ready: !!d.readyAt, gaps, recent: trades.slice(-12).reverse(), lastSignal: r?.lastSignal ?? null, trial: this.trialOf(d), size: this.sizeOf(d), overlap: this.overlapOf(d.id), pnl: pnlOf(tot), resting: (r?.rest ?? []).filter((e) => e.live && !e.dead).length, liveTp: !!r?.liveTp?.oid };
     });
     return {
       on: this.cfg.on,
@@ -1776,6 +2076,9 @@ export class HftDesk {
       livePos: this.livePos,
       exposure: { ...this.exposure(''), heldUsd: Object.values(this.livePos).reduce((a, v) => a + Math.abs(v.usd ?? 0), 0), pendingUsd: [...this.pending.values()].reduce((a, p) => a + p.usd, 0), byCoin: Object.fromEntries(Object.entries(this.livePos).map(([k, v]) => [k, v.usd ?? 0])) },
       latency: this.latency(),
+      calib: this.calibration(),
+      coinPick: this.coinPick,
+      fees: { auto: this.cfg.feesAuto !== false, takerBps: this.cfg.costs.takerBps, makerBps: this.cfg.costs.makerBps, fromAccount: this.fees ?? null, error: this.feeErr || '' },
       trialRules: TRIAL,
       notes: this.notes.slice(-30).reverse(),
       stages: HFT_STAGES,

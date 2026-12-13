@@ -88,3 +88,46 @@ export function tapText(kind, { o, armed, usd, full, gaps, why } = {}) {
       return null;
   }
 }
+
+const bps = (x) => `${x >= 0 ? '+' : '−'}${Math.abs(x).toFixed(1)}`;
+
+/** the desk's day: trades, dollars, where the result came from, the best and the worst, what waits on you */
+export function dailyText(x) {
+  const hours = Math.max(1, Math.round((x.to - x.from) / 3_600_000));
+  const top = (rs) => table(rs.map((r) => [`${esc(r.coin)} · ${esc(r.name)}`.slice(0, 34), String(r.n), bps(r.net), signedUsd(r.usd + r.liveUsd)]), { header: ['', 'Trades', 'Bps', '$'] });
+  const won = x.trades ? `${Math.round((x.wins / x.trades) * 100)}% won` : 'no trades';
+  return card([
+    head('📊', 'HFT desk — the day', `last ${hours} h · ${x.coins.join(', ')}`),
+    section('Result', [
+      table(
+        [
+          ['Trades', String(x.trades), won],
+          ['Paper', signedUsd(x.paperUsd), `${x.trades - x.liveTrades} trades`],
+          ['Live', signedUsd(x.liveUsd), `${x.liveTrades} trades`],
+        ],
+        {},
+      ),
+    ]),
+    x.trades
+      ? section('Where it came from (bps, all trades)', [
+          table(
+            [
+              ['Edge after the spread', bps(x.pnl.edgeBps)],
+              ['Fees', bps(-x.pnl.feesBps)],
+              ['Entry slippage & delay', bps(-x.pnl.slipBps)],
+              ['Net', bps(x.pnl.netBps)],
+            ],
+            {},
+          ),
+        ])
+      : null,
+    x.best.length ? section('Best', [top(x.best)]) : null,
+    x.worst.length ? section('Worst', [top(x.worst)]) : null,
+    section('The desk now', [
+      `${x.onDesk} strategies running, ${x.liveOn} of them live${x.liveOn ? (x.armed ? ' (armed)' : ' (not armed: no real orders)') : ''}.`,
+      x.ready.length ? `<b>Ready for live, waiting on you:</b> ${x.ready.map(esc).join(', ')}.` : null,
+      x.overlaps ? `${x.overlaps} pair${x.overlaps === 1 ? '' : 's'} of strategies are the same bet (the weaker makes way first).` : null,
+    ]),
+    fine(esc(`Paper dollars are at each strategy's own order size; live dollars are as filled. Fees priced at ${x.fees.takerBps} bps taking, ${x.fees.makerBps} bps resting. Entry slippage is the drift from the price that triggered a trade to its fill.`)),
+  ]);
+}

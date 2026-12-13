@@ -10,6 +10,7 @@ import { FAMILIES, FAMILY_IDS, describe as words, mutateParams, nudgeParams, ran
 import { coverage, loadTape, replay } from './sim.mjs';
 import { breedRound, familiesFor, firstStages, randomBeat, rngOf, stageRank } from './gauntlet.mjs';
 import { PAPERS } from '../../src/lab/papers.ts';
+import { LEARN, fitModels, learnWish, modelsFor, sampleTape, topFeature } from './learn.mjs';
 
 const T0 = Date.UTC(2026, 11, 1, 0, 0, 0);
 
@@ -453,4 +454,114 @@ describe('a strategy\'s whole record from its running totals', () => {
     }
     expect(few.trades.length).toBe(10);
   });
+});
+
+describe('order handling while an entry rests', () => {
+  const P = { th: 0.2, deep: 0, mic: 0, tp: 30, sl: 30, hold: 30, cool: 0, maxSpread: 5, maker: 1, tpMaker: 0, ttl: 10, flip: 0, bias: 'none' };
+  const mk = (extra) => {
+    const s = new TickState();
+    const r = new Runner({ fam: 'qimb', coin: 'ETH', p: { ...P, ...extra }, costs: { latMs: 0 } });
+    return { s, r, book: (t, bid, ask, bq, aq) => (s.onBook(t, bid, ask, bq, aq), r.step(s, t, { kind: 0 })) };
+  };
+  it('pull: the resting buy goes the moment the queues turn against it', () => {
+    const { r, book } = mk({ pull: 1 });
+    book(0, 100, 100.01, 9, 1);
+    book(10, 100, 100.01, 9, 1);
+    expect(r.rest.length).toBe(1);
+    book(20, 100, 100.01, 1, 9);
+    expect(r.rest.length).toBe(0);
+    expect(r.tot.pulled).toBe(1);
+    // without the gene it stays
+    const b = mk({});
+    b.book(0, 100, 100.01, 9, 1);
+    b.book(10, 100, 100.01, 9, 1);
+    b.book(20, 100, 100.01, 1, 9);
+    expect(b.r.rest.length).toBe(1);
+  });
+  it('chase: the price moved up away from the resting buy and the signal holds — re-posted at the new best, a limited number of times', () => {
+    const { r, book } = mk({ chase: 1 });
+    book(0, 100, 100.01, 9, 1);
+    book(10, 100, 100.01, 9, 1);
+    expect(r.rest[0].px).toBe(100);
+    book(20, 100.01, 100.02, 9, 1);
+    expect(r.tot.chased).toBe(1);
+    book(30, 100.01, 100.02, 9, 1);
+    expect(r.rest[0].px).toBe(100.01);
+    // once only: the next move away leaves it where it is
+    book(40, 100.01, 100.02, 9, 1);
+    book(50, 100.02, 100.03, 9, 1);
+    expect(r.tot.chased).toBe(1);
+    expect(r.rest[0].px).toBe(100.01);
+  });
+  it('live: the order is cancelled through the executor (its time runs out now), not dropped', () => {
+    const s = new TickState();
+    const live = { rest: () => {}, enter: () => {}, exit: () => {} };
+    const r = new Runner({ fam: 'qimb', coin: 'ETH', p: { ...P, pull: 1 }, costs: { latMs: 0 }, live });
+    s.onBook(0, 100, 100.01, 9, 1);
+    r.step(s, 0, { kind: 0 });
+    for (const e of r.rest) Object.assign(e, { live: true, until: 99_999 });
+    s.onBook(20, 100, 100.01, 1, 9);
+    r.step(s, 20, { kind: 0 });
+    expect(r.rest.length).toBe(1);
+    expect(r.rest[0].until).toBe(20);
+    r.step(s, 21, { kind: 0 });
+    expect(r.tot.pulled).toBe(1);
+  });
+});
+
+describe('the learned model', () => {
+  it('learns the planted leader edge from the training part only, and trades it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hft-'));
+    try {
+      await synth(dir, { hours: 3 });
+      const tape = loadTape(dir, 'ETH');
+      const cov = coverage(tape.days);
+      const splitT = cov.at(0.7);
+      const smp = sampleTape(tape, splitT, cov.between(cov.from, splitT));
+      expect(smp.n).toBeGreaterThan(LEARN.minN);
+      for (let i = 0; i < smp.n; i++) expect(smp.T[i]).toBeLessThan(splitT);
+      const models = fitModels(smp, { now: 1 });
+      const m = models[0];
+      expect(m.up.w).toHaveLength(LEARN.F);
+      expect(m.hit).toBeGreaterThan(m.base * 2);
+      expect(['leader move 0.5 s', 'gap to the leader']).toContain(topFeature(m));
+      // the leader jumped up: the model wants in long; down: short
+      const at = (gap, lead) => ({ bid: 100, ask: 100.01, imb1: 0, imb5: 0, microBps: 0, spreadBps: 1, ofiZ: () => 0, flowImb: () => 0, burst: () => 1, vpin: 0.5, retBps: () => 0, sigmaBps: 1, rangeBps: () => null, leadRetBps: () => lead, gapBps: gap });
+      const w = Math.sign(m.up.w[16] + m.up.w[17]);
+      expect(learnWish(at(8 * w, 8 * w), m, 0.3, 1)).toBe(1);
+      expect(learnWish(at(-8 * w, -8 * w), m, 0.3, 2)).toBe(-1);
+      expect(learnWish(at(0, 0), m, 0.5, 3)).toBe(0);
+      // the breeder fits once for the coin and keeps it until the tape has grown
+      const state = {};
+      expect(modelsFor(tape, state, cov, splitT, 5)).toBe(state.learn.models);
+      expect(modelsFor(tape, state, cov, splitT + 60_000, 6)).toBe(state.learn.models);
+      expect(state.learn.at).toBe(5);
+      // a strategy on the model, through the replay: it trades and makes money on the unseen part
+      const p = { tp: 10, sl: 12, hold: 5, cool: 0, maxSpread: 3, maker: 0, tpMaker: 0, ttl: 2, flip: 0, pull: 0, chase: 0, bias: 'none', th: 0.5, hz: 0, m };
+      const { runners } = replay(tape, [{ fam: 'learn', p }], { from: splitT });
+      const s = statsOf(runners[0].trades, -Infinity, Infinity, cov.between(splitT, cov.to));
+      expect(s.trades).toBeGreaterThan(20);
+      expect(s.avgNet).toBeGreaterThan(0);
+      expect(words('learn', p)).toMatch(/logistic model on 18/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('the breeder fits the model on its own training part and drops it when the tape is too short', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'hft-'));
+    try {
+      await synth(dir, { hours: 3 });
+      const tape = loadTape(dir, 'ETH');
+      const state = {};
+      breedRound(tape, state, { batch: 60, seed: 41 });
+      expect(state.learn.models.filter(Boolean).length).toBe(3);
+      const splitT = coverage(tape.days).at(0.7);
+      expect(state.learn.splitT).toBe(splitT);
+      for (const c of state.cands.filter((x) => x.fam === 'learn')) expect(c.p.m.at).toBe(state.learn.at);
+      expect(fitModels({ n: 10, X: new Float32Array(10 * LEARN.F), T: new Float64Array(10), M: new Float64Array(10), S: new Int32Array(10) })).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

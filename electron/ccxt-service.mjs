@@ -369,6 +369,9 @@ export class CcxtService {
       volume24hUsd: x.quoteVolume ?? (x.baseVolume ?? 0) * (x.last ?? 0),
       high24h: x.high,
       low24h: x.low,
+      // Hyperliquid: its impact prices (what a market order of its impact size pays either side)
+      bid: x.bid ?? null,
+      ask: x.ask ?? null,
     }));
   }
 
@@ -1091,6 +1094,20 @@ export class CcxtService {
       fee: Number.isFinite(t.fee?.cost) ? { cost: t.fee.cost, currency: t.fee.currency ?? null } : null,
       closedPnl: Number.isFinite(Number(t.info?.closedPnl)) ? Number(t.info.closedPnl) : null,
     }));
+  }
+
+  /**
+   * The account's own fee rates on a market (fractions: 0.00035 = 3.5 bps; a negative maker fee is a
+   * rebate) — the volume tier, staking and referral discounts included. null when the venue can't say.
+   */
+  async tradingFee(secretId, symbol) {
+    const ex = this.privateExchange(secretId);
+    await this.ready(ex);
+    if (!ex.has.fetchTradingFee) return null;
+    const f = await this.read(ex, () => ex.fetchTradingFee(symbol), 'fees');
+    const maker = Number(f?.maker);
+    const taker = Number(f?.taker);
+    return Number.isFinite(maker) && Number.isFinite(taker) ? { maker, taker } : null;
   }
 
   /** Open contracts in a symbol (optionally one side); null when the venue can't say. */

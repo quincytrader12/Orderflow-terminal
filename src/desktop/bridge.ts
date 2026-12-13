@@ -811,7 +811,7 @@ export interface HftDeployed {
   liveCapable: boolean;
   state: string;
   live: boolean;
-  tot: { n: number; wins: number; net: number; signals: number; iocMissed: number; restTried: number; restFilled: number } | null;
+  tot: { n: number; wins: number; net: number; signals: number; iocMissed: number; restTried: number; restFilled: number; pulled?: number; chased?: number } | null;
   stats: HftStats;
   /** every trade since it was deployed */
   life: HftLife;
@@ -829,6 +829,12 @@ export interface HftDeployed {
   /** live orders resting on the exchange now, and whether its target rests there */
   resting: number;
   liveTp: boolean;
+  /** its order size now: the cap × confidence × calm */
+  size?: { usd: number; conf: number; calm: number; from: string; t?: number };
+  /** the same bet as another deployed strategy (results moving together over the last day) */
+  overlap?: { with: string; name: string; rho: number; n: number; weaker: boolean } | null;
+  /** where its result came from, bps summed over its trades: edge − fees − slippage = net */
+  pnl?: { trades: number; edgeBps: number; feesBps: number; slipBps: number; netBps: number };
 }
 export interface HftLife {
   trades: number;
@@ -888,6 +894,23 @@ export interface HftGateCfg {
   /** live strategies holding one coin in one direction at once */
   sameDir: number;
 }
+export interface HftCalib {
+  slipBps: number;
+  queueX: number;
+  slipGap: number;
+  liveRate: number;
+  paperRate: number;
+  nLiveSlip: number;
+  nPaperSlip: number;
+  nLiveRest: number;
+  nPaperRest: number;
+  ready: { slip: boolean; queue: boolean };
+  base: number;
+  auto: boolean;
+  used: { slipBps: number; queueX: number };
+  at: number;
+}
+
 export interface HftCfg {
   on: boolean;
   coins: string[];
@@ -896,7 +919,7 @@ export interface HftCfg {
   pace: 'auto' | 'gentle' | 'balanced' | 'full';
   breedDays: number;
   minPerDay: number;
-  costs: { takerBps: number; makerBps: number; slipBps: number; latMs: number; bandBps: number };
+  costs: { takerBps: number; makerBps: number; slipBps: number; latMs: number; bandBps: number; queueX?: number };
   gate: HftGateCfg;
   autoPaper: boolean;
   autoStage: string;
@@ -905,6 +928,26 @@ export interface HftCfg {
   priority?: 'hft' | 'hftOnly' | 'share';
   /** the delay the tests assume follows the measured one */
   latAuto?: boolean;
+  /** the tests' slippage and queue follow the live fills */
+  calAuto?: boolean;
+  /** the fees in the tests are the account's own */
+  feesAuto?: boolean;
+  /** each order sized by the strategy's proven edge and the market's calm, or every order at the cap */
+  sizing?: 'confidence' | 'flat';
+  /** the desk picks the coins it watches */
+  autoCoins?: boolean;
+  coinsN?: number;
+  /** a summary of the desk on Telegram once a day, at this local hour */
+  daily?: boolean;
+  dailyHour?: number;
+}
+export interface HftCoinRow {
+  coin: string;
+  score: number;
+  volUsd: number;
+  costBps: number | null;
+  rangePct: number;
+  follow: number | null;
 }
 export interface HftView {
   on: boolean;
@@ -926,6 +969,10 @@ export interface HftView {
   /** what the HFT strategies hold now, and what is on its way or resting */
   exposure: { coinUsd: number; grossUsd: number; heldUsd: number; pendingUsd: number; byCoin: Record<string, number> };
   latency: HftLatency;
+  /** the tests against the live fills (calibrate.mjs) */
+  calib?: HftCalib;
+  coinPick?: { at: number; rows: HftCoinRow[]; chosen: string[]; keep?: string[]; error: string } | null;
+  fees?: { auto: boolean; takerBps: number; makerBps: number; fromAccount: { takerBps: number; makerBps: number; at: number } | null; error: string };
   trialRules: { share: number; minUsd: number; judge: number; graduate: number; giveUp: number; worseBps: number; slipX: number };
   at: number;
 }
@@ -1030,6 +1077,8 @@ export interface NovusApi {
     mode(id: string, mode: 'paper' | 'live'): Promise<HftView>;
     /** several at once: set holds the names changed, skipped the ones that could not be */
     modes(ids: string[], mode: 'paper' | 'live'): Promise<{ set: string[]; skipped: { id: string; name?: string; why: string }[]; state: HftView }>;
+    /** score every Hyperliquid coin now; with `apply`, watch the best even while the desk does not pick by itself */
+    pickCoins(apply?: boolean): Promise<HftView>;
     arm(on: boolean, secretId?: string): Promise<HftView>;
     kill(): Promise<HftView>;
     resetKill(): Promise<HftView>;

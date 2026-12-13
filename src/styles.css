@@ -7032,6 +7032,8 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-tag.wait { color: var(--warn); border-color: var(--warn); }
 .hft-tag.ready { color: var(--buy); border-color: var(--buy); background: color-mix(in srgb, var(--buy) 14%, transparent); }
 .hft-tag.trial { color: var(--warn); border-color: var(--warn); }
+.hft-tag.same { color: var(--muted); border-color: var(--border2); cursor: help; }
+.hft-tag.same.weak { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 60%, transparent); }
 .hft-win-btn { width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 1px solid transparent; border-radius: 2px; background: transparent; color: var(--muted); font: 700 10px var(--mono, monospace); cursor: pointer; }
 .hft-win-btn:hover:not(:disabled) { color: var(--text); background: var(--raised); }
 .hft-win-btn.on { color: var(--on-accent, var(--bg)); background: var(--accent); }
@@ -7392,3 +7394,13 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-tag.faded { color: var(--down, var(--muted)); border-color: color-mix(in srgb, var(--down, var(--muted)) 45%, transparent); }
 .hft-tag.idle { color: var(--faint); }
 .hft-found-empty { padding: 14px 10px !important; }
+
+/* HFT settings: the coin scores and the calibration lines */
+.hft-coinpick { display: flex; flex-direction: column; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel2); }
+.hft-coinpick-head { display: flex; align-items: center; gap: 6px; }
+.hft-coinpick .hft-kv td, .hft-coinpick .hft-kv th { font-variant-numeric: tabular-nums; }
+.hft-coinpick tr.on td { color: var(--text); }
+.hft-coinpick tr.on td:first-child b { color: var(--accent); }
+.hft-cal-line { font-size: 11px; line-height: 1.45; }
+.hft-pnl { margin-top: 8px; }
+.hft-pnl tr:last-child td { font-weight: 600; border-top: 1px solid var(--border); }
