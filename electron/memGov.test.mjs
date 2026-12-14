@@ -4,14 +4,15 @@ import { govern, split, GOV } from './memGov.mjs';
 describe('memory governor', () => {
   it('gives way in order: the Forge gently, then the Forge paused', () => {
     expect(govern({ free: 2e9 }).forge).toBe('run');
-    const b = govern({ free: 700e6 });
+    expect(govern({ free: 700e6 }).forge).toBe('run');
+    const b = govern({ free: 250e6 });
     expect([b.forge, b.level]).toEqual(['gentle', 'tight']);
-    const c = govern({ free: 400e6 });
+    const c = govern({ free: 150e6 });
     expect([c.forge, c.level]).toEqual(['pause', 'critical']);
   });
 
   it('steps back up only after memory stays clear for a while, one step at a time', () => {
-    let st = govern({ free: 400e6 }, {}, 0).st;
+    let st = govern({ free: 150e6 }, {}, 0).st;
     let r = govern({ free: 3e9 }, st, 1000);
     expect(r.level).toBe('critical');
     st = r.st;

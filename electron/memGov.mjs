@@ -3,14 +3,14 @@
 // Each breeder is a thread with its own memory ceiling (HFT 384 MB, Forge 320 MB); what the governor
 // watches is what the computer has left. While there is plenty, both breed at the pace you chose. As
 // free memory falls it gives way in a fixed order — the least urgent first: the Forge's breeder slows,
-// then pauses, and the HFT breeder (which waits by itself below 350 MB) last. Trading never pauses: the
+// then pauses, and the HFT breeder (which waits by itself below 200 MB) last. Trading never pauses: the
 // feeds, the paper bots and every live position carry on, whatever the breeders do. Each step back up
 // needs memory to stay clear of the line for a few minutes, so nothing flaps on and off.
 
 export const GOV = {
   /** free memory at which each step is taken (bytes), and the extra needed (with time) to undo it */
-  forgeSlow: 800e6,
-  forgePause: 520e6,
+  forgeSlow: 300e6,
+  forgePause: 200e6,
   resumeExtra: 300e6,
   resumeMs: 5 * 60_000,
 };

@@ -1205,7 +1205,7 @@ export class HftDesk {
   }
   workerCfg() {
     this.sentPace = this.breedPace();
-    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.sentPace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 350e6 };
+    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.sentPace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 200e6 };
   }
   startBreeder() {
     if (this.worker || !this.makeWorker) return;

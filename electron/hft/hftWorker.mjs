@@ -37,7 +37,7 @@ async function loop() {
       }
       const coin = coins[k++ % coins.length];
       // the computer is short of memory: the breeder waits (it is the one part that can)
-      if (freemem() < (cfg.minFreeBytes ?? 350e6)) {
+      if (freemem() < (cfg.minFreeBytes ?? 200e6)) {
         post({ type: 'note', coin, note: `waiting: the computer has ${Math.round(freemem() / 1e6)} MB of memory free — the breeder resumes when more is free` });
         await sleep(60_000);
         continue;
