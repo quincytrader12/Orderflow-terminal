@@ -1,12 +1,12 @@
 // The memory gauge: how the computer's memory is shared between Novus Ordo's parts — the core (feeds,
-// the database, the desks), the HFT breeder, the Bot Forge's breeder, the edge finder's farm and the
+// the database, the desks), the HFT breeder, the Bot Forge's breeder and the
 // windows — what is left free, and what the memory governor is doing about it.
 import { useEffect, useState } from "react";
 import { desktop, type MemState } from "../desktop/bridge";
 
 const gb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.round(b / 1e6)} MB`);
-const NAMES: Record<string, string> = { core: "Core", hft: "HFT breeder", forge: "Forge breeder", farm: "Edge finder", windows: "Windows" };
-const LEVEL_WORD: Record<string, string> = { plenty: "Plenty", tight: "Tight", low: "Low", critical: "Critical" };
+const NAMES: Record<string, string> = { core: "Core", hft: "HFT breeder", forge: "Forge breeder", windows: "Windows" };
+const LEVEL_WORD: Record<string, string> = { plenty: "Plenty", tight: "Tight", critical: "Critical" };
 
 export function useMem(every = 5000): MemState | null {
   const [m, setM] = useState<MemState | null>(null);
@@ -36,7 +36,6 @@ export function MemGauge({ compact = false }: { compact?: boolean }) {
   const states: [string, string][] = [
     ["HFT", m.hft.state],
     ["Forge", m.forge.state],
-    ["Edge finder", m.farm.state],
   ];
   return (
     <div className={`mem-gauge ${m.level}${compact ? " compact" : ""}`} data-mem-gauge title={m.why}>

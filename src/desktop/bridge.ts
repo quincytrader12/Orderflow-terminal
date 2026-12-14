@@ -1,17 +1,6 @@
 import type { XPost } from '../shared/xapi';
 import type { Authority, LabConfig, LabDeployed, LabStatus, LabTest } from '../lab/store';
 import type { ResearchResult, VariantScore } from '../lab/research';
-import type { FarmCfg, FarmState, ShadowRecord } from '../lab/farm';
-
-/** the edge finder's state as the desktop process reports it */
-export type FarmView = FarmState & {
-  starting?: boolean;
-  wanted?: boolean;
-  /** paused by itself to give the HFT desk the computer (HFT first); it comes back by itself */
-  yielded?: { at: number; why: string } | null;
-  /** the starter army's live paper record, by member id (the swarm paper-trades an army not deployed yet, on each member's own coins) */
-  starterPaper?: Record<string, ShadowRecord>;
-};
 import type { StrategySpec } from '../lab/backtest';
 import type { Kline } from '../core/types';
 import type { TokenInfo, WalletActivity, WalletBalances } from '../shared/solana';
@@ -1014,7 +1003,7 @@ export interface ForgeView {
   live: { open: { id: string; name: string; coin: string; dir: number; state: string; entry: number; stop: number; target: number; size: number; riskUsd: number; at: number; error: string | null }[]; day: { day: string; lossUsd: number; trades: number; usd: number } };
   notes: { at: number; text: string; level: string }[];
   stages: { id: string; word: string }[];
-  models: { id: string; name: string; title: string; source: string }[];
+  models: { id: string; name: string; title: string; school?: string; source: string }[];
   confirm: { scalp: { trades: number; hours: number }; intraday: { trades: number; hours: number }; pf: number; t: number; keep: number; stage: string };
   minTrades: { scalp: number; intraday: number };
 }
@@ -1022,13 +1011,11 @@ export interface ForgeView {
 export interface MemState {
   free: number;
   total: number;
-  level: 'plenty' | 'tight' | 'low' | 'critical';
+  level: 'plenty' | 'tight' | 'critical';
   why: string;
-  farm: { state: string; yielded: string | null };
   forge: { state: string };
   hft: { state: string };
   parts: { id: string; bytes: number }[];
-  priority: string;
 }
 export interface HftCoinView {
   feed: string;
@@ -1086,8 +1073,6 @@ export interface HftCfg {
   autoPaper: boolean;
   autoStage: string;
   autoMax: number;
-  /** who gets the computer: HFT first (the edge finder pauses when memory is short), HFT only, or share */
-  priority?: 'smart' | 'hft' | 'hftOnly' | 'share';
   /** the delay the tests assume follows the measured one */
   latAuto?: boolean;
   /** the tests' slippage and queue follow the live fills */
@@ -1282,19 +1267,6 @@ export interface NovusApi {
     authority(id: string, a: Authority): Promise<void>;
     onState(fn: (s: LabStatus) => void): () => void;
     onEvent(fn: (e: { kind: string; at?: number; id?: string; name?: string }) => void): () => void;
-    /** the edge finder: a strategy farm that runs by itself while the terminal is open */
-    farm?: {
-      state(): Promise<FarmView>;
-      start(patch?: Partial<FarmCfg>): Promise<FarmView>;
-      stop(): Promise<FarmView>;
-      /** keep a strategy for good (never pruned or hidden), or let it go */
-      pin(id: string, on: boolean): Promise<FarmView>;
-      /** the account the strategies are judged for, in dollars (and the rand it was given in) */
-      account?(usd: number, zar: number | null): Promise<FarmView>;
-      /** deploy the whole scalping army: every member, the swarm's coins and a slot for each */
-      deployArmy?(authority: 'tested' | 'council'): Promise<{ added: number; members: number; coins: string[]; maxOpen: number }>;
-      onState(fn: (s: FarmView) => void): () => void;
-    };
   };
   cswarm: {
     state(): Promise<CSwarmState>;

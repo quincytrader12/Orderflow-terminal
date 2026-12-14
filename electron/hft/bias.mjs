@@ -1,4 +1,4 @@
-// The edge finder's candle strategies as the HFT desk's compass: a scalping (1-minute) or intraday
+// The strategy library's candle strategies as the HFT desk's compass: a scalping (1-minute) or intraday
 // (15-minute) rule from the strategy library, run on candles built from the same tape, says which way
 // the market leans; an HFT strategy with a bias trades only that way. Each rule's last signal counts
 // for a while after it fires (15 one-minute candles, 4 fifteen-minute ones).

@@ -35,7 +35,7 @@ export const COMMON = {
 };
 
 /**
- * The edge finder's own candle strategies as a direction filter ("bias"): the HFT trade is taken only
+ * The strategy library's candle strategies as a direction filter ("bias"): the HFT trade is taken only
  * in the direction the candle strategy points to now — on 1-minute candles (scalping) or 15-minute
  * candles (intraday) built from the same tape. 0 is no filter.
  */
@@ -462,7 +462,7 @@ export function describe(fam, p) {
     : p.maker
       ? `a resting order at the best price (${p.ttl} s to fill${p.pull ? ', pulled if the signal turns' : ''}${p.chase ? `, following the price up to ${p.chase}×` : ''})`
       : 'taking the price';
-  const bias = p.bias && p.bias !== 'none' ? ` · only in the direction of the edge finder's ${p.bias.replace('@', ' strategy on ')} candles` : '';
+  const bias = p.bias && p.bias !== 'none' ? ` · only in the direction of the strategy library's ${p.bias.replace('@', ' strategy on ')} candles` : '';
   return `${F.rule(p)} · in by ${entry} · target ${p.tp} bps${p.tpMaker ? ' (resting)' : ''}, stop ${p.sl} bps, out after ${p.hold} s at most${p.flip ? ', or on an opposite signal' : ''} · only while the spread ≤ ${p.maxSpread} bps${p.cool ? ` · ${p.cool} s pause after each trade` : ''}${bias}`;
 }
 

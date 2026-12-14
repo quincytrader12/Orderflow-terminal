@@ -1,9 +1,9 @@
-// Start-up check: the real desktop app on a computer that has been in use for weeks — a large
-// edge finder save, years of cached candles, a full trade journal — measured from launch to
+// Start-up check: the real desktop app on a computer that has been in use for weeks — years of
+// cached candles, a full trade journal — measured from launch to
 // the lock screen, and how long the desktop process is held up while it starts.
 //
-//   npm run build && npm run build:main && xvfb-run -a node e2e/boot.mjs [path/to/farm.json]
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+//   npm run build && npm run build:main && xvfb-run -a node e2e/boot.mjs
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,6 @@ const log = (m) => console.error(m);
 await seedDesktopLedger(userData);
 const lab = join(userData, 'lab');
 mkdirSync(join(lab, 'cache'), { recursive: true });
-if (process.argv[2]) copyFileSync(process.argv[2], join(lab, 'farm.json'));
 for (const coin of ['BTC', 'ETH', 'SOL', 'BNB', 'XRP', 'DOGE', 'ADA', 'AVAX'])
   for (const [tf, ms, n] of [['15m', 900_000, 35_000], ['1h', 3_600_000, 17_500], ['4h', 14_400_000, 11_000], ['1d', 86_400_000, 2_200]]) {
     const last = Math.floor(Date.now() / ms) * ms;
@@ -32,7 +31,7 @@ const runs = Number(process.env.BOOT_RUNS ?? 2);
 const results = [];
 for (let r = 0; r < runs; r++) {
   const t0 = Date.now();
-  const app = await electron.launch({ executablePath: require('electron'), args: ['.', '--no-sandbox'], env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' } });
+  const app = await electron.launch({ executablePath: require('electron'), args: ['.', '--no-sandbox'], env: { ...process.env, NOVUS_USER_DATA: userData } });
   try {
     const page = await terminalWindow(app);
     const tWin = Date.now() - t0;

@@ -379,7 +379,7 @@ export function KeysModal({ onClose, onOpenPanel }: { onClose: () => void; onOpe
   const backend = items[0]?.backend ?? (isDesktop ? 'os' : 'browser');
 
   return (
-    <Modal title="🔌 Connections — exchanges, Telegram & APIs" onClose={onClose} width={900}>
+    <Modal title="Connections — exchanges, Telegram & APIs" onClose={onClose} width={900}>
       {!draft && (
         <>
           <div className="section-title" style={{ marginTop: 0 }}>

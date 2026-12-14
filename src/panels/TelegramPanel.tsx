@@ -70,7 +70,7 @@ export function TelegramPanel(_: PanelProps<TelegramConfig>) {
           <li className={bot ? 'done' : ''}>
             In Telegram, message <b>@BotFather</b> → <span className="mono">/newbot</span> and copy the token. Add it in{' '}
             <button className="chip" onClick={openConnections}>
-              🔌 Connect → Telegram bot
+              Connections → Telegram bot
             </button>
           </li>
           <li className={chatId ? 'done' : ''}>
@@ -182,7 +182,7 @@ function AwaySection({ chatReady, onNote }: { chatReady: boolean; onNote: (ok: b
         Sent by Novus Ordo's background engine, so they keep coming even if the window freezes. Novus Ordo must stay open, and it starts sending once the ledger key has been entered.
       </p>
       <Check checked={c.daily} onChange={(daily) => set({ daily })}>
-        <b>Daily check-in</b> <span className="muted">— every day: is everything running, the account, open trades, the last 24 hours, the strategies and the edge finder</span>
+        <b>Daily check-in</b> <span className="muted">— every day: is everything running, the account, open trades, the last 24 hours and the deployed strategies</span>
       </Check>
       <div className="care-row">
         <span className="muted">at</span>
@@ -192,19 +192,16 @@ function AwaySection({ chatReady, onNote }: { chatReady: boolean; onNote: (ok: b
         </button>
       </div>
       <Check checked={c.warnings} onChange={(warnings) => set({ warnings })}>
-        <b>Warn me when something stops</b> <span className="muted">— the swarm stopping by itself, a price feed down, the edge finder down, the window frozen, a failed exit — and the all-clear when it is back. Also when Novus Ordo starts again after being closed.</span>
+        <b>Warn me when something stops</b> <span className="muted">— the swarm stopping by itself, a price feed down, the window frozen, a failed exit — and the all-clear when it is back. Also when Novus Ordo starts again after being closed.</span>
       </Check>
       <Check checked={c.health} onChange={(health) => set({ health })}>
         <b>Strategy health</b> <span className="muted">— when a deployed strategy falls behind its test or may have stopped working (it is never switched off for you)</span>
-      </Check>
-      <Check checked={c.offers} onChange={(offers) => set({ offers })}>
-        <b>Offer ready teams — deploy from my phone</b> <span className="muted">— when the edge finder's team pool has a team whose every member is proven on fresh data, it is sent with its numbers and Deploy buttons (council decides, or trade as tested). Nothing is deployed until you tap. Send <span className="mono">/teams</span> to the bot for the whole pool.</span>
       </Check>
       <Check checked={c.wakeNotice} onChange={(wakeNotice) => set({ wakeNotice })}>
         <b>Tell me when it restarts</b> <span className="muted">— after a crash, a power cut or Windows restarting: a message that Novus Ordo is waiting for your ledger key (a fixed message, nothing private in it). Once unlocked, the swarm picks up where it left off, and a crash report follows.</span>
       </Check>
       <Check checked={c.weekly} onChange={(weekly) => set({ weekly })}>
-        <b>Weekly report card</b> <span className="muted">— each agent, strategy and bot: trades, wins, profit, what it expected against what it got, real costs, the edge finder's best</span>
+        <b>Weekly report card</b> <span className="muted">— each agent, strategy and bot: trades, wins, profit, what it expected against what it got, real costs</span>
       </Check>
       <div className="care-row">
         <span className="muted">on</span>

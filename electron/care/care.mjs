@@ -146,7 +146,7 @@ export class Care {
     } catch {
       /* the same */
     }
-    return { now, swarm, farm: lab?.farm ?? null, deployed: lab?.deployed ?? [], bots, wanted: this.wanted, screen: this.screenFn(), errors: this.errors.splice(0) };
+    return { now, swarm, deployed: lab?.deployed ?? [], bots, wanted: this.wanted, screen: this.screenFn(), errors: this.errors.splice(0) };
   }
 
   /** the swarm's account once an hour, for the "in 24 hours" and the week's change */
@@ -288,22 +288,18 @@ export class Care {
       /* no Lab yet */
     }
     const mode = s.swarm?.mode ?? 'paper';
-    const farm = s.farm;
-    const triedBefore = this.st.farmTried;
-    const farmWeek = farm && Number.isFinite(triedBefore) && farm.tried >= triedBefore ? farm.tried - triedBefore : null;
     let costs = null;
     try {
       costs = this.costs().forTests;
     } catch {
       /* no journal */
     }
-    return weeklyText({ now, from, rows: this.journal.list({ from, to: now }), health, mode, equityStart: this.equityAt(from, mode), equityNow: s.swarm?.equity ?? null, costs, farm, farmWeek });
+    return weeklyText({ now, from, rows: this.journal.list({ from, to: now }), health, mode, equityStart: this.equityAt(from, mode), equityNow: s.swarm?.equity ?? null, costs });
   }
 
   async weekly(s) {
     this.st.lastWeekly = localDay(s.now);
     const msg = this.weeklyMessage(s);
-    if (s.farm && Number.isFinite(s.farm.tried)) this.st.farmTried = s.farm.tried;
     this.save();
     await this.send(msg, 'weekly');
   }

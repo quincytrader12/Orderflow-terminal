@@ -2,7 +2,7 @@
 //
 //   candles    sixty days of 1-minute history for the basket (Binance's perpetuals, then Hyperliquid's own
 //              candles over the newest days), kept on disk; Hyperliquid's trades build each new minute live
-//   breeder    a thread (forgeWorker.mjs) breeding bots from the ICT, SMC, CRT and Quarterly Theory models
+//   breeder    a thread (forgeWorker.mjs) breeding bots from the ICT, SMC, CRT, Quarterly Theory and opening range models
 //              and taking them through the gauntlet (gauntlet.mjs)
 //   paper      the twelve strongest on paper on Hyperliquid's live minutes — the same engine and the same
 //              fill rules as their test — re-tuned every six hours on the newest data, re-tested too
@@ -1243,7 +1243,7 @@ export class ForgeDesk {
       live: { open: liveOpen, day: this.liveDay },
       notes: this.notes.slice(-30),
       stages: STAGES.map((s) => ({ id: s, word: STAGE_WORD[s] })),
-      models: MODEL_IDS.map((m) => ({ id: m, name: MODELS[m].name, title: MODELS[m].title, source: SOURCES[m] })),
+      models: MODEL_IDS.map((m) => ({ id: m, name: MODELS[m].name, title: MODELS[m].title, school: MODELS[m].school, source: SOURCES[m] })),
       confirm: CONFIRM,
       minTrades: MIN_TRADES,
     };

@@ -420,7 +420,7 @@ export function TopBar({ onOpen, onFocusChart, onOpenPanel, alertCount, editing,
       </button>
       {alertCount > 0 && (
         <span className="chip" title="Alerts fired this session" style={{ color: 'var(--warn)' }}>
-          🔔 {alertCount}
+          ALRT {alertCount}
         </span>
       )}
       <div className="sep hide-sm" />

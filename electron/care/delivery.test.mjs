@@ -3,7 +3,6 @@
 // stars held back because they do not fit the account are told about, never offered.
 import { describe, expect, it } from 'vitest';
 import { Delivery, gist, plainWhy } from './delivery.mjs';
-import { Approvals, heldText } from './approve.mjs';
 import { tgHtmlProblem, tgPlain, tgSend, tgSendKeyboard } from '../../src/shared/telegram.ts';
 
 const TOKEN = '123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -78,41 +77,5 @@ describe('Telegram delivery', () => {
     expect(tgHtmlProblem('R&D')).toMatch(/stray "&"/);
     expect(tgHtmlProblem('<div>x</div>')).toMatch(/not a tag/);
     expect(tgPlain('a &lt;b&gt; &amp; <b>c</b>')).toBe('a <b> & c');
-  });
-});
-
-describe('stars too wide for the account', () => {
-  const fit = { usd: 55, zar: 1000, share: 0.4, fits: false, needUsd: 180, risk: 0.02, stop: 0.08 };
-  const held = [
-    { id: 'a', name: 'Donchian breakout · Bitcoin trend', style: 'swing', ret: 2.6, fit },
-    { id: 'b', name: 'Weekly reversal · calm', style: 'position', ret: 2.2, fit },
-  ];
-  it('are told about once (at most one message a day), never offered with buttons', () => {
-    let t = 1e12;
-    let pool = held;
-    const db = memDb();
-    const a = new Approvals({ db, teams: () => [], stars: () => [], held: () => pool, deployed: () => [], deploy: async () => undefined, now: () => t });
-    const first = a.check();
-    expect(first).toHaveLength(1);
-    expect(first[0].keyboard).toBeUndefined();
-    expect(first[0].html).toMatch(/2 new stars held back/);
-    expect(first[0].html).toMatch(/R1,000 \(\$55\)/);
-    expect(first[0].html).toMatch(/needs R3,300/);
-    // the same ones again: nothing
-    t += 2 * 86_400_000;
-    expect(a.check()).toHaveLength(0);
-    // a new one, but within a day of the last message: waits
-    pool = [...held, { id: 'c', name: 'Turtle', style: 'swing', ret: 3, fit }];
-    t += 1000;
-    expect(a.check()).toHaveLength(1);
-    pool = [...pool, { id: 'd', name: 'Another', style: 'swing', ret: 3, fit }];
-    t += 1000;
-    expect(a.check()).toHaveLength(0);
-    // /stars says why nothing is offered
-    expect(a.starPool()[0].html).toMatch(/No star fits your account yet/);
-  });
-  it('the message is valid Telegram formatting', () => {
-    expect(tgHtmlProblem(heldText(held))).toBeNull();
-    expect(tgHtmlProblem(heldText(held, { all: true }))).toBeNull();
   });
 });

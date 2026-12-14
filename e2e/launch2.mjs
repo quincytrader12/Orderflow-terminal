@@ -54,7 +54,7 @@ async function fresh() {
   await seedDesktopLedger(userData);
   const logFile = join(userData, 'logs', 'novus.log');
   const readLog = () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '');
-  const env = { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' };
+  const env = { ...process.env, NOVUS_USER_DATA: userData };
   /** a click on Novus Ordo.exe: { proc, done: Promise<{ code, ms }> } */
   const click = (extra = {}) => {
     const t0 = Date.now();

@@ -24,7 +24,7 @@ const expect = (cond, msg) => {
   if (!cond) ok = false;
   console.error(`  ${cond ? '✓' : '✗'} ${msg}`);
 };
-const env = { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' };
+const env = { ...process.env, NOVUS_USER_DATA: userData };
 /** a second click on Novus Ordo.exe */
 const click = (extra = {}) =>
   new Promise((done) => {

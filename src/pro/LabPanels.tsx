@@ -16,8 +16,6 @@ import { startLabLink, useLab, type LabConfig, type LabTest } from '../lab/store
 import { Check, NumberInput, Select, Spacer, Toolbar, type PanelProps } from '../ui/controls';
 import { Bars, Fan, LineChart } from './charts';
 import { SpecOptimizer } from './Optimizer';
-import { FarmStrip } from './FarmPanel';
-import { openFunction } from './ProBar';
 
 const pct = (x: number, d = 0) => `${(x * 100).toFixed(d)}%`;
 const num = (x: number, d = 2) => (Number.isFinite(x) ? x.toFixed(d) : '—');
@@ -26,7 +24,7 @@ function NeedsDesktop() {
   return <div className="pro-empty">The Strategy Lab runs in the desktop app: it downloads years of candles and researches them in the background.</div>;
 }
 
-/** the Lab's status and last result — not the edge finder's state, which changes every few seconds (these panels do not show it) */
+/** the Lab's status and last result  */
 function useLabLink() {
   useEffect(() => startLabLink(), []);
   const status = useLab((s) => s.status);
@@ -516,7 +514,6 @@ export function LabResearch() {
   return (
     <div className="pro-panel">
       <ConfigBar cfg={status.cfg} running={status.running} />
-      <FarmStrip onOpen={() => openFunction('labfarm', 'lab')} />
       {p && (
         <div className="lab-progress">
           <span>{p.stage}</span>

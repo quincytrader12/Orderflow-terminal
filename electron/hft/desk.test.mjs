@@ -840,39 +840,6 @@ describe('the desk on its own: good strategies go on paper, the ready ones are o
   }, 30_000);
 });
 
-describe('the desk priority setting', () => {
-  it('defaults to sharing smartly, takes the four settings, ignores anything else, and is saved', () => {
-    const { desk, dir } = mkDesk();
-    expect(desk.cfg.priority).toBe('smart');
-    desk.setConfig({ priority: 'hft' });
-    expect(desk.cfg.priority).toBe('hft');
-    desk.setConfig({ priority: 'hftOnly' });
-    expect(desk.cfg.priority).toBe('hftOnly');
-    desk.setConfig({ priority: 'everything' });
-    expect(desk.cfg.priority).toBe('hftOnly');
-    desk.setConfig({ priority: 'share' });
-    expect(desk.cfg.priority).toBe('share');
-    desk.save?.(true);
-    const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
-    expect(again.cfg.priority).toBe('share');
-    void desk.stop();
-    void again.stop();
-  });
-
-  it('a saved HFT only from before the Forge becomes Share smartly once; a choice made since is kept', () => {
-    const { desk, dir } = mkDesk();
-    void desk.stop();
-    writeFileSync(join(dir, 'desk.json'), JSON.stringify({ v: 1, cfg: { priority: 'hftOnly' } }));
-    const old = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
-    expect(old.cfg.priority).toBe('smart');
-    old.setConfig({ priority: 'hftOnly' });
-    old.save?.(true);
-    void old.stop();
-    const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
-    expect(again.cfg.priority).toBe('hftOnly');
-    void again.stop();
-  });
-});
 
 describe('several strategies live at once', () => {
   it('sets the picked ones live on a trial (never armed by it), skips unknown ones, and puts them back on paper', () => {
@@ -899,10 +866,9 @@ describe('several strategies live at once', () => {
 });
 
 describe('the breeder pace', () => {
-  it('auto: a whole core while the edge finder is not running, gentle while it is; the old gentle default moves to auto', () => {
-    let busy = false;
+  it('auto: as much as the cores allow; the old gentle default moves to auto', () => {
     let cores = 8;
-    const { desk, dir } = mkDesk({ farmBusy: () => busy, cores: () => cores });
+    const { desk, dir } = mkDesk({ cores: () => cores });
     expect(desk.cfg.pace).toBe('auto');
     expect(desk.breedPace()).toBe('full');
     // a 4-core laptop: three quarters of a core, the rest for the windows and the feeds
@@ -914,7 +880,7 @@ describe('the breeder pace', () => {
     const sent = [];
     desk.worker = { postMessage: (m) => sent.push(m) };
     desk.refreshPace();
-    busy = true;
+    cores = 2;
     expect(desk.refreshPace()).toBe('gentle');
     expect(sent.at(-1)).toMatchObject({ type: 'config', cfg: { pace: 'gentle' } });
     const n = sent.length;

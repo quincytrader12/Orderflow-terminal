@@ -23,7 +23,7 @@ const listen = (set, fn) => {
 };
 const verifiedListeners = new Set();
 const cswarmListeners = { state: new Set(), event: new Set() };
-const labListeners = { state: new Set(), event: new Set(), farm: new Set() };
+const labListeners = { state: new Set(), event: new Set() };
 const hftListeners = new Set();
 ipcRenderer.on('hft:state', (_e, msg) => hftListeners.forEach((fn) => fn(msg)));
 const forgeListeners = { changed: new Set(), note: new Set() };
@@ -35,7 +35,7 @@ ipcRenderer.on('screens:dock', (_e, msg) => dockListeners.forEach((fn) => fn(msg
 // the main window is asked for its recorded order-book history (a popped-out heat map starts with it)
 const heatAskListeners = new Set();
 ipcRenderer.on('screens:heat-ask', (_e, id) => heatAskListeners.forEach((fn) => fn(id)));
-for (const ch of ['state', 'event', 'farm']) ipcRenderer.on(`lab:${ch}`, (_e, msg) => labListeners[ch].forEach((fn) => fn(msg)));
+for (const ch of ['state', 'event']) ipcRenderer.on(`lab:${ch}`, (_e, msg) => labListeners[ch].forEach((fn) => fn(msg)));
 for (const ch of ['state', 'event']) ipcRenderer.on(`cswarm:${ch}`, (_e, msg) => cswarmListeners[ch].forEach((fn) => fn(msg)));
 ipcRenderer.on('swarm:verified', (_e, msg) => verifiedListeners.forEach((fn) => fn(msg)));
 ipcRenderer.on('ccxt:event', (_e, msg) => {
@@ -124,15 +124,6 @@ contextBridge.exposeInMainWorld('novus', {
     authority: (id, a) => call('lab:authority', id, a),
     onState: (fn) => listen(labListeners.state, fn),
     onEvent: (fn) => listen(labListeners.event, fn),
-    farm: {
-      state: () => call('lab:farm-state'),
-      start: (patch) => call('lab:farm-start', patch),
-      stop: () => call('lab:farm-stop'),
-      pin: (id, on) => call('lab:farm-pin', id, on),
-      account: (usd, zar) => call('lab:farm-account', usd, zar),
-      deployArmy: (authority) => call('lab:army-deploy', authority),
-      onState: (fn) => listen(labListeners.farm, fn),
-    },
   },
   cswarm: {
     state: () => call('cswarm:state'),

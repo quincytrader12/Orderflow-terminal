@@ -26,7 +26,7 @@ const expect = (cond, msg) => {
   console.error(`  ${cond ? '✓' : '✗'} ${msg}`);
 };
 await seedDesktopLedger(userData);
-const env = { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' };
+const env = { ...process.env, NOVUS_USER_DATA: userData };
 
 console.error('• a start that freezes while opening the data');
 // started directly (a test tool attached to the app would freeze with it)

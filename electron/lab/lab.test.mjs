@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CryptoSwarm } from '../cswarm/cswarm.mjs';
 import { evaluate, research, scoreVariants } from '../../src/lab/research.ts';
 import { alignFunding, LabService } from './lab.mjs';
-import { createFarmRunner } from './farmLoop.mjs';
 import { FLOW_DEFAULT } from '../../src/lab/flow.ts';
 
 const HOUR = 3_600_000;
@@ -44,16 +43,6 @@ function inlineWorker() {
   return w;
 }
 
-/** the edge finder's thread, run in-process: the same loop farmWorker.mjs runs */
-function inlineFarmWorker() {
-  const w = new EventEmitter();
-  const runner = createFarmRunner((m) => setImmediate(() => w.emit('message', m)), { sleep: () => new Promise((r) => setImmediate(r)) });
-  w.postMessage = (msg) => void runner.onMessage(msg);
-  w.terminate = async () => {};
-  w.runner = runner;
-  return w;
-}
-
 /** hourly candles with slow trends a trend rule can ride */
 function trendWalk(n, now, seed) {
   let s = seed;
@@ -69,51 +58,6 @@ function trendWalk(n, now, seed) {
   });
 }
 
-describe('the edge finder service', () => {
-  it('starts, runs by itself, finds and keeps survivors, stops, and carries on after a restart', async () => {
-    const now = Date.UTC(2026, 10, 6, 12);
-    const ccxt = { history: vi.fn(async (_id, sym, _tf, since) => trendWalk(6000, now, sym.startsWith('BTC') ? 3 : 4).filter((b) => b.time >= since)), fundingHistory: vi.fn(async () => []) };
-    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
-    const pushed = [];
-    let worker;
-    const lab = new LabService({ ccxt, dir, emit: (ch, m) => ch === 'lab:farm' && pushed.push(m), makeWorker: inlineWorker, makeFarmWorker: () => (worker = inlineFarmWorker()), now: () => now });
-    // never started: wanted by default, nothing found yet
-    expect(lab.farmState()).toMatchObject({ running: false, wanted: true, tried: 0, top: [] });
-    await expect(lab.farmStart({ coins: [], styles: ['intraday'] })).rejects.toThrow(/at least one coin/);
-    const st = await lab.farmStart({ coins: ['btc', 'ETH'], styles: ['intraday'] });
-    expect(st.running).toBe(true);
-    expect(st.cfg.coins).toEqual(['BTC', 'ETH']);
-    expect(ccxt.history.mock.calls.every((c) => c[2] === '1h')).toBe(true);
-    // it runs on its own until it has survivors
-    for (let i = 0; i < 20000 && !(worker.runner.farm?.survivors.length >= 1 && worker.runner.farm?.tried > 10); i++) await new Promise((r) => setImmediate(r));
-    expect(worker.runner.farm.tried).toBeGreaterThan(10);
-    expect(worker.runner.farm.survivors.length).toBeGreaterThan(0);
-    await new Promise((r) => setTimeout(r, 1600));
-    expect(pushed.length).toBeGreaterThan(1);
-    expect(lab.farmState().tried).toBeGreaterThan(0);
-    // stop: it saves, and stays stopped when the terminal opens again
-    const stopped = await lab.farmStop();
-    expect(stopped).toMatchObject({ running: false, wanted: false });
-    const tried = stopped.tried;
-    expect(tried).toBeGreaterThan(10);
-    const lab2 = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => (worker = inlineFarmWorker()), now: () => now });
-    expect(lab2.farmState()).toMatchObject({ running: false, wanted: false });
-    expect(lab2.farmState().tried).toBe(tried);
-    expect(lab2.farmState().survivors).toBeGreaterThan(0);
-    // started again, it carries on from where it was
-    await lab2.farmStart();
-    await new Promise((r) => setTimeout(r, 50));
-    expect(worker.runner.farm.tried).toBeGreaterThanOrEqual(tried);
-    expect(worker.runner.farm.survivors.length).toBeGreaterThan(0);
-    // a strategy deployed is watched on fresh data
-    const s = worker.runner.farm.survivors[0];
-    const { buildSpec } = await import('../../src/lab/flow.ts');
-    lab2.deploy({ spec: buildSpec(s.flow).spec, tfH: 1, stats: { sharpe: 1, t: 2, dsr: 0.9, trades: 30, verdict: 'edge finder' } }, { crypto: true, meme: false }, ['BTC', 'ETH']);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(worker.runner.farm.fleet.length).toBe(1);
-    await lab2.farmStop();
-  }, 120_000);
-});
 
 describe('the edge finder heals itself', () => {
   const T0 = Date.UTC(2026, 10, 6, 12);
@@ -211,122 +155,8 @@ describe('the edge finder heals itself', () => {
     expect(got.bars.map((b) => b.time)).toEqual(want.map((b) => b.time));
   });
 
-  it('an outage does not stop it or drop a coin: it keeps its candles, tries again sooner and sooner-spaced, and heals when the exchange is back', async () => {
-    let now = T0;
-    const state = { down: false };
-    const ccxt = exchange(() => now, state);
-    let worker;
-    const lab = new LabService({ ccxt, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => (worker = inlineFarmWorker()), now: () => now, retryPause: 1 });
-    const st = await lab.farmStart({ coins: ['BTC', 'ETH'], styles: ['intraday'] });
-    expect(st.data).toMatchObject({ ok: true, stale: [], missing: [], tries: 0 });
-    expect(st.data.nextTryAt).toBe(now + 30 * 60_000);
-    await until(() => worker.runner.farm?.dataTo > 0);
-    const to0 = worker.runner.farm.dataTo;
-    // the exchanges go down for hours
-    state.down = true;
-    now += 3 * HOUR;
-    await lab.farmRefresh();
-    let s1 = lab.farmState();
-    expect(s1.running).toBe(true);
-    expect(s1.error).toBe('');
-    expect(s1.data).toMatchObject({ ok: false, stale: ['BTC 1h', 'ETH 1h'], missing: [], tries: 1 });
-    expect(s1.data.error).toMatch(/fetch failed/);
-    expect(s1.data.nextTryAt).toBe(now + 60_000);
-    // both coins are still there, on the candles it had
-    expect(lab.farmLast['1h'].map((m) => m.coin)).toEqual(['BTC', 'ETH']);
-    expect(worker.runner.farm.dataTo).toBe(to0);
-    // it keeps trying: 1, 2, 5, 10 minutes, then every 15 — for as long as it takes
-    const waits = [];
-    for (let i = 0; i < 6; i++) {
-      now += 60_000;
-      await lab.farmRefresh();
-      waits.push((lab.farmState().data.nextTryAt - now) / 60_000);
-    }
-    expect(waits).toEqual([2, 5, 10, 15, 15, 15]);
-    expect(lab.farmState().data.tries).toBe(7);
-    expect(lab.farmState().data.lastOkAt).toBe(T0);
-    // the exchange is back: fresh candles reach the farm, the problem is gone
-    state.down = false;
-    now += HOUR;
-    await lab.farmRefresh();
-    s1 = lab.farmState();
-    expect(s1.data).toMatchObject({ ok: true, stale: [], tries: 0, error: '' });
-    expect(s1.data.lastOkAt).toBe(now);
-    expect(await until(() => worker.runner.farm.dataTo > to0)).toBe(true);
-    expect(worker.runner.farm.dataTo).toBeGreaterThanOrEqual(to0 + 3 * HOUR);
-    // one coin fails for good while the farm runs: it stays in, on its old candles
-    state.down = false;
-    ccxt.history.mockImplementationOnce(async () => {
-      throw new Error('binance rate limit');
-    });
-    now += HOUR;
-    await lab.farmRefresh();
-    expect(lab.farmLast['1h'].map((m) => m.coin)).toEqual(['BTC', 'ETH']);
-    await lab.farmStop();
-    expect(lab.farmState().running).toBe(false);
-  }, 60_000);
 
-  it('if its thread dies or goes silent it is started again by itself, from what was saved — unless you stopped it', async () => {
-    let now = T0;
-    const ccxt = exchange(() => now, { down: false });
-    let worker;
-    const made = [];
-    const lab = new LabService({ ccxt, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => (made.push((worker = inlineFarmWorker())), worker), now: () => now, retryPause: 1, reviveDelays: [5, 5], farmSilence: 60_000, dogEvery: 5 });
-    await lab.farmStart({ coins: ['BTC', 'ETH'], styles: ['intraday'] });
-    await until(() => worker.runner.farm?.tried > 3);
-    const first = worker;
-    const stopLoop = (w) => w.runner.onMessage({ type: 'stop' });
-    // the thread crashes
-    first.emit('error', new Error('out of memory'));
-    await stopLoop(first);
-    expect(lab.farmState().running).toBe(false);
-    expect(lab.farmState().error).toMatch(/restarts by itself in/);
-    expect(await until(() => made.length === 2 && lab.farmState().running)).toBe(true);
-    expect(lab.farmState().error).toBe('');
-    // the thread hangs: nothing heard for longer than allowed
-    const second = worker;
-    await until(() => second.runner.farm?.tried > 0);
-    second.emit = () => false;
-    // a real hang: its loop no longer runs, so its heartbeat stops too
-    await stopLoop(second);
-    for (let i = 0; i < 14 && made.length < 3; i++) {
-      now += 10_000;
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    expect(await until(() => made.length === 3 && lab.farmState().running)).toBe(true);
-    // stopped by hand while a restart is pending: it stays stopped
-    const third = worker;
-    third.emit('exit', 1);
-    await stopLoop(third);
-    expect(lab.farmState().error).toMatch(/stopped unexpectedly/);
-    await lab.farmStop();
-    await new Promise((r) => setTimeout(r, 60));
-    expect(made.length).toBe(3);
-    expect(lab.farmState()).toMatchObject({ running: false, wanted: false });
-  }, 60_000);
 
-  it('a thread that is busy (its heartbeat moving) is never taken for a hang, and a computer that slept is not either', async () => {
-    let now = T0;
-    const ccxt = exchange(() => now, { down: false });
-    let worker;
-    const made = [];
-    const lab = new LabService({ ccxt, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => (made.push((worker = inlineFarmWorker())), worker), now: () => now, retryPause: 1, reviveDelays: [5, 5], farmSilence: 60_000, dogEvery: 5 });
-    await lab.farmStart({ coins: ['BTC', 'ETH'], styles: ['intraday'] });
-    await until(() => worker.runner.farm?.tried > 3);
-    // it sends nothing for three minutes, but keeps working
-    worker.emit = () => false;
-    for (let i = 0; i < 18; i++) {
-      now += 10_000;
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    expect(made.length).toBe(1);
-    // the laptop sleeps for an hour with the thread stopped: on waking it is not restarted for it
-    await worker.runner.onMessage({ type: 'stop' });
-    now += 3_600_000;
-    await new Promise((r) => setTimeout(r, 30));
-    expect(made.length).toBe(1);
-    await lab.farmStop();
-  }, 60_000);
 });
 
 describe('the optimizer and 15-minute history', () => {
@@ -521,18 +351,6 @@ describe('the Lab agent in the crypto swarm', () => {
 });
 
 describe('the desktop process stays free while the edge finder runs', () => {
-  it('candles go to the thread packed, and come out the same', async () => {
-    const { packMarkets } = await import('./lab.mjs');
-    const bars = walk(500, Date.UTC(2026, 10, 1), 9);
-    const { markets, transfer } = packMarkets({ '1h': [{ coin: 'BTC', tfH: 1, bars, funding: bars.map((_, i) => i * 1e-6) }] });
-    expect(transfer.length).toBe(2);
-    expect(markets['1h'][0].packed).toBeInstanceOf(Float64Array);
-    const runner = createFarmRunner(() => {}, { sleep: () => new Promise((r) => setImmediate(r)) });
-    await runner.onMessage({ type: 'start', cfg: { coins: ['BTC'], styles: ['intraday'] }, markets });
-    await runner.onMessage({ type: 'stop' });
-    const got = runner.farm.markets?.['1h']?.[0] ?? null;
-    if (got) expect(got.bars).toEqual(bars);
-  });
 
   it('candle files are read once, rewritten only when they change, and new candles appended', async () => {
     const { readFileSync, statSync } = await import('node:fs');
@@ -565,26 +383,6 @@ describe('the desktop process stays free while the edge finder runs', () => {
     expect(d.bars.map((x) => x.time)).toEqual(c.bars.map((x) => x.time));
   });
 
-  it('the screen is sent only what changed; saves are written as text and read back', async () => {
-    const now = Date.UTC(2026, 10, 6, 12);
-    const ccxt = { history: vi.fn(async (_id, sym, _tf, since) => trendWalk(6000, now, sym.startsWith('BTC') ? 3 : 4).filter((b) => b.time >= since)), fundingHistory: vi.fn(async () => []) };
-    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
-    const pushed = [];
-    let worker;
-    const lab = new LabService({ ccxt, dir, emit: (ch, m) => ch === 'lab:farm' && pushed.push(m), makeWorker: inlineWorker, makeFarmWorker: () => (worker = inlineFarmWorker()), now: () => now });
-    await lab.farmStart({ coins: ['BTC'], styles: ['intraday'] });
-    for (let i = 0; i < 4000 && !(worker.runner.farm?.tried > 5 && pushed.length > 6); i++) await new Promise((r) => setImmediate(r));
-    // later updates carry the counters but not lists that did not change
-    const later = pushed.slice(-3);
-    expect(later.some((m) => 'tried' in m && !('cfg' in m && 'tops' in m && 'teams' in m && 'blocks' in m && 'top' in m && 'kept' in m && 'fleet' in m))).toBe(true);
-    // what the screen holds after merging is the whole picture
-    const merged = pushed.reduce((a, m) => ({ ...a, ...m }), {});
-    expect(merged.tried).toBe(lab.farmState().tried);
-    await lab.farmStop();
-    const lab2 = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, now: () => now });
-    expect(lab2.farmState().tried).toBe(lab.farmState().tried);
-    expect(lab2.farmSavedObj()?.tried).toBe(lab.farmState().tried);
-  });
 });
 
 describe('v2.8.2: the edge finder keeps its candles small in memory', () => {
@@ -633,44 +431,7 @@ describe('v2.8.2: the edge finder keeps its candles small in memory', () => {
     expect(lab.barMem.size).toBe(1);
   });
 
-  it('the markets kept between refreshes are packed, and a fresher refresh still wins', async () => {
-    let now = Date.UTC(2026, 10, 6, 12);
-    const all = trendWalk(4000, now + 20 * HOUR, 3);
-    const ccxt = { history: vi.fn(async (_id, _sym, _tf, since) => all.filter((b) => b.time >= since && b.time + HOUR <= now)), fundingHistory: vi.fn(async () => []) };
-    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
-    const lab = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, now: () => now, retryPause: 1 });
-    const { newestOf } = await import('./lab.mjs');
-    const r = await lab.farmMarkets({ coins: ['BTC'], styles: ['intraday'], hl: false });
-    const tf = Object.keys(lab.farmLast)[0];
-    const kept = lab.farmLast[tf][0];
-    expect(kept.packed).toBeInstanceOf(Float64Array);
-    expect(kept.w).toBe(6);
-    expect(kept.bars).toBeUndefined();
-    expect(newestOf(kept)).toBe(newestOf(r.markets[tf][0]));
-    // the exchange fails: the kept (packed) market is used, and goes to the thread whole
-    ccxt.history.mockImplementation(async () => {
-      throw new Error('fetch failed');
-    });
-    lab.barMem.clear();
-    const { rmSync } = await import('node:fs');
-    rmSync(join(dir, 'cache'), { recursive: true, force: true });
-    now += HOUR;
-    const r2 = await lab.farmMarkets({ coins: ['BTC'], styles: ['intraday'], hl: false });
-    expect(r2.markets[tf][0]).toBe(kept);
-    const { packMarkets, unpackBars } = await import('./lab.mjs');
-    const sent = packMarkets(r2.markets).markets[tf][0];
-    expect(sent.w).toBe(6);
-    expect(unpackBars(sent.packed).map((b) => b.time)).toEqual(unpackBars(kept.packed).map((b) => b.time));
-  });
 
-  it('funding travels with a packed market too', async () => {
-    const { packMarkets, slimMarket } = await import('./lab.mjs');
-    const bars = walk(100, Date.UTC(2026, 10, 1), 2);
-    const m = slimMarket({ coin: 'BTC', tfH: 1, bars, funding: bars.map((_, i) => i * 1e-6) });
-    const sent = packMarkets({ '1h': [m] });
-    expect(Array.from(sent.markets['1h'][0].funding)).toEqual(bars.map((_, i) => i * 1e-6));
-    expect(sent.transfer.length).toBe(2);
-  });
 });
 
 describe('funding history is light on the exchanges', () => {
@@ -713,128 +474,8 @@ describe('funding history is light on the exchanges', () => {
     expect(hl[0].since).toBe(hlFrom - 2 * DAY);
   });
 
-  it('a market that only missed a refresh, with recent candles, is noted but not an alarm', () => {
-    const lab = new LabService({ ccxt: {}, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker });
-    const d = lab.farmHealth({ markets: { '1h': [] }, stale: [], missing: [], late: ['BTC 1h'], error: 'hyperliquid 429 Too Many Requests' });
-    expect(d).toMatchObject({ ok: true, late: ['BTC 1h'], limited: true });
-    const e = lab.farmHealth({ markets: { '1h': [] }, stale: ['BTC 1h'], missing: [], late: [], error: 'hyperliquid 429 Too Many Requests' });
-    expect(e).toMatchObject({ ok: false, limited: true });
-  });
 });
 
-describe('the high-frequency paces join saved settings', () => {
-  const saved = (cfg) => {
-    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
-    writeFileSync(join(dir, 'farm.json'), JSON.stringify({ cfg, wanted: false }));
-    return new LabService({ ccxt: {}, dir, emit: () => {}, makeWorker: inlineWorker, now: () => Date.UTC(2026, 10, 26) });
-  };
-  it('a farm that scalps also breeds on 1- and 5-minute candles; one that does not scalp is left as it is', () => {
-    const a = saved({ v: 3, coins: ['BTC', 'ETH'], styles: ['scalp15', 'intraday', 'swing'] });
-    expect(a.farmCfg.styles).toEqual(['flow10', 'scalp5', 'scalp1', 'scalp15', 'intraday', 'swing']);
-    expect(a.farmCfg.v).toBe(5);
-    const b = saved({ v: 3, coins: ['BTC'], styles: ['swing', 'position'] });
-    expect(b.farmCfg.styles).toEqual(['swing', 'position']);
-    // once saved under the new version, taking them off again sticks
-    const c = saved({ v: 4, coins: ['BTC'], styles: ['scalp15'] });
-    expect(c.farmCfg.styles).toEqual(['scalp15']);
-  });
-  it('a farm that scalps on 1- or 5-minute candles also breeds on the 10-second order-flow tape, once', () => {
-    expect(saved({ v: 4, coins: ['BTC'], styles: ['scalp1', 'swing'] }).farmCfg.styles).toEqual(['flow10', 'scalp1', 'swing']);
-    expect(saved({ v: 5, coins: ['BTC'], styles: ['scalp1', 'swing'] }).farmCfg.styles).toEqual(['scalp1', 'swing']);
-  });
-});
 
-describe('the 10-second order-flow pace', () => {
-  it('breeds on a coin with a day of order flow; a coin still building it is noted, never a data fault to retry', async () => {
-    const now = Date.UTC(2026, 11, 6);
-    const pack = (n) => {
-      const p = new Float64Array(n * 7);
-      for (let i = 0; i < n; i++) p.set([now - (n - i) * 10_000, 100, 100.1, 99.9, 100, 5, 2], i * 7);
-      return p;
-    };
-    const asked = [];
-    const lab = new LabService({ ccxt: {}, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: () => {}, makeWorker: inlineWorker, now: () => now, flowBars: async (coin, from) => (asked.push({ coin, from }), coin === 'BTC' ? pack(9000) : pack(1500)) });
-    const r = await lab.farmMarkets({ coins: ['BTC', 'ETH'], styles: ['flow10'], hl: false });
-    expect(r.markets['10s'].map((m) => m.coin)).toEqual(['BTC']);
-    expect(r.markets['10s'][0]).toMatchObject({ w: 7, funding: null });
-    expect(r.missing).toEqual([]);
-    expect(r.building).toEqual(['ETH 4 h']);
-    // fourteen days asked for
-    expect(asked[0].from).toBe(now - 14 * 86_400_000);
-    lab.farmHealth(r);
-    expect(lab.farmData).toMatchObject({ ok: true, tries: 0, building: ['ETH 4 h'] });
-  });
-});
 
-describe('v2.8: the starter army on paper', () => {
-  const flow = { ...FLOW_DEFAULT, style: 'scalp5', coins: 'BTC ETH', models: [], risks: [] };
-  const setup = () => {
-    const pushed = [];
-    const lab = new LabService({ ccxt: {}, dir: mkdtempSync(join(tmpdir(), 'lab-')), emit: (ch, m) => ch === 'lab:farm' && pushed.push(m), makeWorker: inlineWorker, now: () => T0 });
-    const posted = [];
-    lab.farmW = { postMessage: (m) => posted.push(m) };
-    const base = lab.farmState.bind(lab);
-    lab.farmState = () => ({
-      ...base(),
-      armyRecruits: [{ id: 'r1', name: 'Recruit · r1', flow, tfH: 1 / 12, regimes: { blocked: [] } }],
-      army: { ready: false, members: [{ id: 'm1', name: 'Member · m1', flow, tfH: 1 / 12, coins: ['BTC', 'ETH'], assigned: ['ETH'], regimes: { blocked: ['wild-range'] } }, { id: 'm2', name: 'Member · m2', flow, tfH: 0.25, coins: ['SOL'], regimes: { blocked: [] } }] },
-    });
-    return { lab, posted, pushed };
-  };
-  const T0 = Date.UTC(2026, 11, 8);
 
-  it('the members of an army not deployed yet are paper-traded beside the recruits, each on its own coins', () => {
-    const { lab } = setup();
-    const list = lab.armyShadow();
-    expect(list.map((x) => [x.id, x.coins ?? null, x.blocked])).toEqual([
-      ['r1', null, []],
-      ['army:m1', ['ETH'], ['wild-range']],
-      ['army:m2', ['SOL'], []],
-    ]);
-    // a deployed member trades for real: not on paper
-    lab.deployedList = [{ id: 'L1', on: true, spec: { name: 'Member · m2' }, targets: { crypto: true } }];
-    expect(lab.armyShadow().map((x) => x.id)).toEqual(['r1', 'army:m1']);
-  });
-
-  it('their paper records are shown, never sent to the edge finder (they do not count toward proven)', () => {
-    const { lab, posted, pushed } = setup();
-    const rec = { trades: 3, ret: 0.01, winRate: 2 / 3, sharpe: 1, days: 1, at: T0 };
-    lab.farmShadow({ r1: rec, 'army:m1': { ...rec, trades: 5 } });
-    expect(posted).toEqual([{ type: 'shadow', records: { r1: rec } }]);
-    expect(lab.farmState().starterPaper).toEqual({ m1: { ...rec, trades: 5 } });
-    expect(pushed.at(-1).starterPaper).toEqual({ m1: { ...rec, trades: 5 } });
-    // only the starter's: nothing to the edge finder
-    lab.farmShadow({ 'army:m2': rec });
-    expect(posted).toHaveLength(1);
-  });
-});
-
-describe('the edge finder gives way to the HFT desk', () => {
-  it('pauses without forgetting you want it, comes back, and waits at launch while HFT only is set', async () => {
-    const now = Date.UTC(2026, 10, 6, 12);
-    const ccxt = { history: vi.fn(async (_id, sym, _tf, since) => trendWalk(3000, now, sym.startsWith('BTC') ? 3 : 4).filter((b) => b.time >= since)), fundingHistory: vi.fn(async () => []) };
-    const dir = mkdtempSync(join(tmpdir(), 'lab-'));
-    const lab = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => inlineFarmWorker(), now: () => now });
-    await lab.farmStart({ coins: ['BTC', 'ETH'], styles: ['intraday'] });
-    const paused = await lab.farmYield('only 500 MB of memory free');
-    expect(paused).toMatchObject({ running: false, wanted: true, yielded: { why: 'only 500 MB of memory free' } });
-    expect(paused.note).toMatch(/Paused for the HFT desk/);
-    const back = await lab.farmResume();
-    expect(back).toMatchObject({ running: true, wanted: true, yielded: null });
-    await lab.farmStop();
-    // stopped by you: resume does nothing
-    expect(await lab.farmResume()).toMatchObject({ running: false, wanted: false });
-    // HFT only at launch: it waits, paused for the desk, rather than starting
-    const lab2 = new LabService({ ccxt, dir, emit: () => {}, makeWorker: inlineWorker, makeFarmWorker: () => inlineFarmWorker(), now: () => now });
-    await lab2.farmStart({ coins: ['BTC'], styles: ['intraday'] });
-    await lab2.farmYield('x');
-    lab2.farmYielded = null;
-    lab2.autoHold = () => 'HFT only is set';
-    lab2.farmAuto(0);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(lab2.farmState()).toMatchObject({ running: false, wanted: true, yielded: { why: 'HFT only is set' } });
-    lab2.autoHold = () => null;
-    expect((await lab2.farmResume()).running).toBe(true);
-    await lab2.farmStop();
-  }, 60_000);
-});

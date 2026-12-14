@@ -8,9 +8,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BotManager } from './amt/bots.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
-import { FlowRecorder } from './cswarm/flowRecorder.mjs';
 import { HftDesk } from './hft/desk.mjs';
-import { DEFAULT_PRIORITY, priorityStep } from './hft/priority.mjs';
 import { readyText, trialText, tapText, dailyText } from './hft/readyCard.mjs';
 import { LabService } from './lab/lab.mjs';
 import { ForgeDesk } from './forge/forge.mjs';
@@ -36,7 +34,6 @@ import { fromBot, fromSwarm, TradeJournal } from './care/journal.mjs';
 import { jnState, journalView } from './care/journalCard.mjs';
 import { renderCardPng } from './care/journalShot.mjs';
 import { Care } from './care/care.mjs';
-import { Approvals, ARMY_KEY } from './care/approve.mjs';
 import { Probation } from './care/probation.mjs';
 import { Retuner } from './care/retune.mjs';
 import { Remote } from './care/remote.mjs';
@@ -46,9 +43,6 @@ import { beatWaiter, claimWaiter, clearAlive, decide, judgeDrawing, readAlive, r
 import { handleOf, startTopmostWatch } from './topmostWatch.mjs';
 import { makeRecordQueue } from './recordQueue.mjs';
 import { extrasFailedBefore, failedBefore, lastStart, lowMemory, splashHtml, startStartup } from './startup.mjs';
-import { buildSpec } from '../src/lab/flow.ts';
-import { testedStats } from '../src/lab/live.ts';
-import { withRegimes } from '../src/lab/regime.ts';
 import { costsForTests, measureCosts } from './care/costs.mjs';
 import { journalCsv, ratesFromChart, taxCsv, taxYearOf, taxYearRange } from './care/tax.mjs';
 import { collectBackup, openBackup, passwordProblem, peekBackup, restoreBackup, sealBackup } from './care/backup.mjs';
@@ -88,7 +82,6 @@ const root = join(here, '..');
 // training worker: bundled next to main.mjs and kept outside the asar archive
 const trainWorkerPath = join(here, 'trainWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const labWorkerPath = join(here, 'labWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
-const farmWorkerPath = join(here, 'farmWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const hftWorkerPath = join(here, 'hftWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const forgeWorkerPath = join(here, 'forgeWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const dbWorkerPath = join(here, 'dbWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
@@ -269,7 +262,7 @@ function exitApp(code = 0) {
         /* the watchdog thread is still there */
       }
     }
-    for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => void hft?.stop(), () => forge?.stop(), () => lab?.shutdownFarm(), () => void dbw?.terminate(), () => db?.close()]) {
+    for (const stop of [() => care?.stop(), () => void hft?.stop(), () => forge?.stop(), () => void dbw?.terminate(), () => db?.close()]) {
       try {
         stop();
       } catch {
@@ -331,23 +324,12 @@ let ccxtSvc;
 let bots;
 let cswarm;
 let lab;
-/** the 10-second order flow for the edge finder's coins the swarm is not streaming (cswarm/flowRecorder.mjs) */
-let flowRec = null;
 /** the HFT desk (electron/hft): tick feeds, the tape, the breeder, live paper and — when you arm it — live orders */
 let hft = null;
 /** the Bot Forge (electron/forge): ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live only when you say */
 let forge = null;
 /** the memory governor's state (memGov.mjs) */
 let memGov = { st: {}, last: null };
-/** the HFT desk's priority (who gets the computer) — read from its save until the desk has started */
-function deskPriority() {
-  if (hft) return hft.cfg.priority;
-  try {
-    return JSON.parse(readFileSync(join(app.getPath('userData'), 'hft', 'desk.json'), 'utf8'))?.cfg?.priority ?? DEFAULT_PRIORITY;
-  } catch {
-    return DEFAULT_PRIORITY;
-  }
-}
 let screens = null;
 let services = null;
 /** every finished trade, kept for good (care/journal.mjs) */
@@ -385,8 +367,6 @@ async function journalReply(data = null) {
 let care = null;
 /** how the main window is doing, for the "still alive" checks */
 let screenState = 'ok';
-/** ready teams offered on Telegram with Deploy buttons (care/approve.mjs) */
-let approvals = null;
 let probation = null;
 let retuner = null;
 /** the swarm from the phone: /positions, /pause, /resume, /stop, /start (care/remote.mjs) */
@@ -1010,22 +990,6 @@ function registerIpc() {
   handle('lab:cancel', () => lab.cancel());
   handle('lab:test', (_e, spec, patch) => lab.test(spec, patch ?? {}));
   handle('lab:optimize', (_e, specs, patch) => lab.optimize(specs, patch ?? {}));
-  handle('lab:farm-state', () => lab.farmState());
-  handle('lab:farm-start', async (_e, patch) => {
-    // HFT only: the desk has the computer — the edge finder waits until the priority changes
-    if (deskPriority() === 'hftOnly' && hft?.running && hft.cfg.on !== false) throw new Error('HFT only is set on the HFT desk: change its priority to HFT first or Share to run the edge finder');
-    const r = await lab.farmStart(patch ?? {});
-    hft?.refreshPace();
-    return r;
-  });
-  handle('lab:farm-stop', async () => {
-    const r = await lab.farmStop(true);
-    hft?.refreshPace();
-    return r;
-  });
-  handle('lab:farm-pin', (_e, id, on) => lab.farmPin(String(id), Boolean(on)));
-  handle('lab:farm-account', (_e, usd, zar) => lab.farmAccount(usd, zar));
-  handle('lab:army-deploy', (_e, authority) => deployArmy(authority === 'council' ? 'council' : 'tested'));
   // candles from the Lab's own history cache (a year of hourly bars for the Quant desk's seasonality map)
   handle('lab:bars', async (_e, coin, tf, years) => {
     const c = String(coin ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
@@ -1090,7 +1054,7 @@ function registerIpc() {
         return 0;
       }
     };
-    const [hftHeap, forgeHeap, farmHeap] = await Promise.all([heapOf(hft?.worker), heapOf(forge?.worker), heapOf(lab?.farmW)]);
+    const [hftHeap, forgeHeap] = await Promise.all([heapOf(hft?.worker), heapOf(forge?.worker)]);
     let mainRss = process.memoryUsage().rss;
     let renderers = 0;
     let gpu = 0;
@@ -1106,11 +1070,9 @@ function registerIpc() {
       total: totalmem(),
       level: g.level,
       why: g.why,
-      farm: { state: lab?.farmW ? (g.farm === 'pause' ? 'pausing' : 'running') : lab?.farmYielded ? 'paused' : 'off', yielded: lab?.farmYielded?.why ?? null },
       forge: { state: forge?.worker ? (forge.pausedBy ? 'paused' : forge.workerPace === 'gentle' ? 'gentle' : 'running') : 'off' },
       hft: { state: hft?.worker ? 'running' : 'off' },
-      parts: memSplit({ mainRss, renderers, gpu, heaps: { hft: hftHeap, forge: forgeHeap, farm: farmHeap } }),
-      priority: deskPriority(),
+      parts: memSplit({ mainRss, renderers, gpu, heaps: { hft: hftHeap, forge: forgeHeap } }),
     };
   });
   handle('cswarm:state', () => cswarm.state());
@@ -1630,8 +1592,8 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     commandsFor = sig;
     commands = new TelegramCommands(s.fields.token, chat, () => ({ ...tgStatus, wallet: walletReply() }), fetch, (e) => console.warn('telegram', e?.message ?? e), {
       answerBasics: () => basicsOn,
-      command: async (cmd) => (cmd === '/log' || cmd === '/logs' ? [logReply(logFile())] : cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : cmd === '/forge' || cmd === '/bots' ? [{ html: forgeStatusText(forge?.view() ?? null) }] : remote.command(cmd)),
-      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : String(data).startsWith('hf:') ? (hft ? hft.tap(data) : tapText('lapsed')) : String(data).startsWith('fg:') ? (forge ? forge.tap(data) : forgeTapText('lapsed')) : approvals.tap(data)),
+      command: async (cmd) => (cmd === '/log' || cmd === '/logs' ? [logReply(logFile())] : cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/forge' || cmd === '/bots' ? [{ html: forgeStatusText(forge?.view() ?? null) }] : remote.command(cmd)),
+      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : String(data).startsWith('hf:') ? (hft ? hft.tap(data) : tapText('lapsed')) : String(data).startsWith('fg:') ? (forge ? forge.tap(data) : forgeTapText('lapsed')) : tapText('lapsed')),
     });
     void commands.run();
   };
@@ -1647,16 +1609,6 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
       log('warn', `re-tuner: ${err?.message ?? err}`);
     }
   }, 3 * 3_600_000).unref?.();
-  // every five minutes: a team that has become ready is offered on the phone, with its Deploy buttons
-  setInterval(async () => {
-    if (!care?.running || care.cfg.offers === false || !commands || !lab) return;
-    try {
-      const s = tg(care.cfg.secretId);
-      for (const r of approvals.check()) await (r.keyboard?.length ? tgSendKeyboard(s.fields.token, s.fields.chatId, r.html, r.keyboard) : tgSendLong(s.fields.token, s.fields.chatId, r.html));
-    } catch (err) {
-      log('warn', `team offer: ${err?.message ?? err}`);
-    }
-  }, 5 * 60_000).unref?.();
   handle('telegram:commands', (_e, id) => {
     basicsOn = Boolean(id);
     if (id) syncCareBot(id);
@@ -1787,14 +1739,13 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
       cancelId: 0,
       title: 'Restore a backup',
       message: `Restore the backup from ${new Date(head.created).toLocaleString()}?`,
-      detail: `It holds ${sum.keys ?? '?'} keys, ${sum.trades ?? '?'} journal trades and ${sum.strategies ?? '?'} deployed strategies.\n\nThe crypto swarm, the bots and the edge finder stop first (open live trades keep their exchange stops). Your settings, keys, strategies and the swarm's book are replaced by the backup's; trades in the journal are added to. Novus Ordo then restarts — the ledger key is the one in the backup.`,
+      detail: `It holds ${sum.keys ?? '?'} keys, ${sum.trades ?? '?'} journal trades and ${sum.strategies ?? '?'} deployed strategies.\n\nThe crypto swarm and the bots stop first (open live trades keep their exchange stops). Your settings, keys, strategies and the swarm's book are replaced by the backup's; trades in the journal are added to. Novus Ordo then restarts — the ledger key is the one in the backup.`,
     });
     if (ok.response !== 1) return null;
     care?.stop();
     care?.setWanted('swarm', false);
     await cswarm?.stop().catch(() => undefined);
     await bots?.stopAll('restoring a backup').catch?.(() => undefined);
-    lab?.shutdownFarm();
     const r = restoreBackup(contents, { sql: db.db, vault, journal, writeLab: (name, v) => writeFileSync(join(labDir(), name), JSON.stringify(v)) });
     // the swarm is stopped now: after the restart that is not a warning (start it again when you are ready)
     care?.setWanted('swarm', false);
@@ -1893,7 +1844,7 @@ app.whenReady().then(async () => {
       return tgSendLong(s.fields.token, s.fields.chatId, html);
     },
     swarm: () => cswarm?.state() ?? null,
-    lab: () => (lab ? { farm: lab.farmState(), deployed: lab.deployedList.map((d) => ({ id: d.id, name: d.spec.name, stats: d.stats, deployedAt: d.deployedAt, on: d.on })), labBook: cswarm?.labBook ?? {} } : null),
+    lab: () => (lab ? { deployed: lab.deployedList.map((d) => ({ id: d.id, name: d.spec.name, stats: d.stats, deployedAt: d.deployedAt, on: d.on })), labBook: cswarm?.labBook ?? {} } : null),
     bots: () => (bots ? bots.list().map((b) => ({ name: b.name, mode: b.mode, running: b.running, feed: b.feed })) : []),
     screen: () => screenState,
     delivery: () => delivery.state(),
@@ -1917,33 +1868,6 @@ app.whenReady().then(async () => {
   });
   probation = new Probation({ db, lab: () => lab });
   retuner = new Retuner({ db, lab: () => lab, log });
-  approvals = new Approvals({
-    db,
-    teams: () => lab?.farmState().teams ?? [],
-    deployed: () => (lab ? lab.deployedList.map((d) => d.spec.name) : []),
-    // deploying from the phone: the same as the edge finder's Deploy the team, one member at a time
-    deploy: async (m, authority) => {
-      await services;
-      const built = buildSpec(m.flow);
-      lab.deploy({ spec: withRegimes({ ...built.spec, name: m.name }, m.regimes), tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · ${m.via === 'star' ? 'star (over 200 % a year)' : 'team'} · ${m.stage} · from your phone` }, authority }, { crypto: true, meme: false }, m.coins);
-      log('info', `deployed "${m.name}" from Telegram (${authority})`);
-    },
-    // the scalping army: every member at once, with the swarm's coins and a slot for each
-    army: () => lab?.farmState().army ?? null,
-    recruits: () => lab?.farmState().armyRecruits ?? [],
-    starter: () => lab?.farmState().starterPaper ?? {},
-    deployArmy: (authority) => deployArmy(authority, 'phone'),
-    // rotation: a benched member (paused for drifting, or retired) is replaced by the next proven one, on your tap
-    deployments: () => (lab ? lab.deployedList : []),
-    swap: (m, authority, out) => swapArmyMember(m, authority, out),
-    bench: (names) => lab?.farmBench(names),
-    swarm: () => (cswarm ? { running: cswarm.running, mode: cswarm.mode } : null),
-    waiting: () => lab?.farmState().teamWait ?? [],
-    // proven on fresh data and over 200 % a year: offered one by one
-    stars: () => lab?.farmState().stars ?? [],
-    // too wide for your account: told about once, never offered
-    held: () => lab?.farmState().starsHeld ?? [],
-  });
   remote = new Remote({ db, swarm: () => cswarm, bots: () => bots, wanted: (on) => care?.setWanted('swarm', on) });
   // when this computer last saw Novus Ordo running (for the crash report), and — if you asked for it —
   // a fixed message that it has started and waits for the ledger key (nothing private in it)
@@ -2119,17 +2043,12 @@ app.whenReady().then(async () => {
         ccxt: ccxtSvc,
         dir: join(app.getPath('userData'), 'lab'),
         makeWorker: () => new Worker(labWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 1536 } }),
-        makeFarmWorker: () => new Worker(farmWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 1536 } }),
-        // the smoothness check loads fresh candles every few seconds, to catch any hold-up it causes
-        farmEvery: Number(process.env.NOVUS_FARM_EVERY) || null,
-        // the edge finder's engine died: said on the phone (it restarts by itself)
-        onTrouble: (why) => care?.error('farm-died', `The edge finder's engine stopped (${String(why).slice(0, 140)}). It restarts by itself from what it last saved.`),
         // tests charge what your live trades really cost, once there are enough of them (never less than assumed)
         costs: (assumed) => costsForTests(measureCosts(journal.list({ mode: 'live' }), { assumedFeeBps: assumed.feeBps }), assumed),
         // the 10-second order-flow candles, read (saved ones and the charts' recorded trades) on the database worker
         flowBars: (coin, from) => dbTask({ type: 'flow', coin, from }).then((m) => m?.packed ?? null),
-        // and which coins the recorder is building it for right now (the swarm builds its own)
-        flowRecording: () => ({ recorder: flowRec?.recording ?? [], swarm: cswarm?.running ? [...cswarm.coins.keys()] : [] }),
+        // and which coins are being recorded right now (the swarm builds its own)
+        flowRecording: () => ({ recorder: [], swarm: cswarm?.running ? [...cswarm.coins.keys()] : [] }),
         emit: (ch, payload) => {
           for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(ch, payload);
         },
@@ -2138,10 +2057,7 @@ app.whenReady().then(async () => {
         ccxt: ccxtSvc,
         db,
         labDeployed: () => lab.deployed('crypto'),
-        // the scalping army's recruits, paper-traded live on every coin; their records go back to the edge finder
-        labShadow: () => lab.armyShadow(),
-        onShadow: (records) => lab.farmShadow(records),
-        // the 10-second order-flow candles built from the trades it streams, saved for the edge finder
+        // the 10-second order-flow candles built from the trades it streams, saved for research
         onFlow: (coin, bars) => db.recordFlowBars(coin, bars),
         flowHistory: (coin, from) => db.flowBars(coin, from),
         emit: (ch, payload) => {
@@ -2174,28 +2090,6 @@ app.whenReady().then(async () => {
           log('warn', 'trade journal import failed', e);
         }
       }
-      // the edge finder carries on by itself a while after the terminal opens (unless it was stopped)
-      if (process.env.NOVUS_NO_FARM !== '1') {
-        // HFT only (the HFT desk's priority): the edge finder does not start with the terminal
-        lab.autoHold = () => (deskPriority() === 'hftOnly' ? 'HFT only is set' : null);
-        lab.farmAuto(90_000);
-      }
-      // the 10-second order flow is recorded for the edge finder's coins whether or not the swarm runs
-      // (the swarm records its own coins while it streams them); started once the app has settled
-      if (process.env.NOVUS_NO_FLOWREC !== '1') {
-        flowRec = new FlowRecorder({
-          ccxt: ccxtSvc,
-          save: (coin, bars) => db.recordFlowBars(coin, bars),
-          // only for an edge finder that is wanted: stopped (e.g. to give the HFT desk the computer), nothing is recorded for it
-          coins: () => (lab.farmWanted && !lab.farmYielded && lab.farmCfg?.styles?.includes('flow10') ? lab.farmCfg.coins : []),
-          covered: () => (cswarm.running ? [...cswarm.coins.keys()] : []),
-          log,
-        });
-        setTimeout(() => {
-          flowRec.sync();
-          setInterval(() => flowRec.sync(), 60_000);
-        }, 120_000);
-      }
       // the HFT desk: its own tick feeds and tape, the breeder thread, the deployed strategies on paper —
       // started once the app has settled; real orders only when you arm it
       // an HFT message to the phone, with its buttons (the bot's command poller answers them); plain when that fails
@@ -2216,7 +2110,6 @@ app.whenReady().then(async () => {
         setTimeout(() => {
           try {
             hft = new HftDesk({
-              farmBusy: () => !!(lab?.farmW || lab?.farmStarting),
               ccxt: ccxtSvc,
               dir: join(app.getPath('userData'), 'hft'),
               emit: (ch, payload) => {
@@ -2248,29 +2141,6 @@ app.whenReady().then(async () => {
               },
             });
             hft.start();
-            // HFT first: the edge finder gives way when the computer runs short of memory (priority.mjs)
-            const prio = setInterval(() => {
-              try {
-                if (!hft || !lab) return;
-                hft.refreshPace();
-                const y = lab.farmYielded;
-                const free = freemem();
-                const step = priorityStep({ mode: hft.cfg.priority, deskOn: hft.cfg.on !== false, free, farmOn: !!(lab.farmW || lab.farmStarting), yielded: !!y, wanted: lab.farmWanted, since: y ? Date.now() - y.at : 0 });
-                if (step === 'yield') {
-                  const why = hft.cfg.priority === 'hftOnly' ? 'HFT only is set' : `only ${Math.round(free / 1e6)} MB of memory free`;
-                  log('info', `edge finder paused for the HFT desk (${why})`);
-                  hft.say(`the edge finder paused to give the desk the computer (${why}) — ${hft.cfg.priority === 'hftOnly' ? 'it stays off while HFT only is set' : 'it comes back by itself when there is room'}`);
-                  void lab.farmYield(why).catch((e) => log('warn', 'edge finder pause failed', e));
-                } else if (step === 'resume') {
-                  log('info', `edge finder back after its pause for the HFT desk (${Math.round(free / 1e6)} MB free)`);
-                  hft.say(`the edge finder is back (${Math.round(free / 1e6)} MB of memory free)`);
-                  void lab.farmResume().catch((e) => log('warn', 'edge finder resume failed', e));
-                }
-              } catch (e) {
-                log('warn', 'HFT priority check failed', e);
-              }
-            }, 30_000);
-            prio.unref?.();
           } catch (e) {
             log('warn', 'HFT desk failed to start', e);
           }
@@ -2313,8 +2183,7 @@ app.whenReady().then(async () => {
             log('warn', 'Bot Forge failed to start', e);
           }
         }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 130_000);
-      // the memory governor: the HFT desk, the Forge and the edge finder share the computer (memGov.mjs);
-      // the edge finder's farm is handled by the priority check above, the Forge's breeder here
+      // the memory governor: the HFT desk and the Forge share the computer (memGov.mjs)
       const gov = setInterval(() => {
         try {
           const g = memGovern({ free: freemem(), total: totalmem() }, memGov.st);
@@ -2327,13 +2196,6 @@ app.whenReady().then(async () => {
         }
       }, 15_000);
       gov.unref?.();
-      // the army's recruits are paper-traded live while the swarm is stopped too (never an order):
-      // once a minute, on the swarm's coins — the running swarm does it itself
-      if (process.env.NOVUS_NO_IDLEPAPER !== '1')
-        setTimeout(() => {
-          void cswarm.paperIdle();
-          setInterval(() => void cswarm.paperIdle(), 60_000);
-        }, 150_000);
       log('info', 'exchange services ready');
     })
     .catch((e) => {
@@ -2568,72 +2430,6 @@ function rescueWindow(w, why, front = false) {
   }
 }
 
-/**
- * Deploy the scalping army (farm.ts): every member not deployed yet, each on its own tested coins
- * and each on probation; then the swarm trades every coin the army needs (the eight with the most
- * members) with a slot for each member — briefly stopped and started again if it is running (open
- * trades stay on the exchange with their stops and are picked up again).
- */
-async function deployArmy(authority = 'tested', via = 'screen') {
-  await services;
-  const army = lab.farmState().army;
-  if (!army?.members?.length) throw new Error('there is no scalping army yet — leave the edge finder running on the scalping paces');
-  const byName = new Map(lab.deployedList.map((d) => [d.spec.name, d.id]));
-  let added = 0;
-  const rec = [];
-  for (const m of army.members) {
-    let id = byName.get(m.name);
-    if (!id) {
-      id = deployMember(m, authority, `scalping army · ${m.stage}${via === 'phone' ? ' · from your phone' : ''}`);
-      added++;
-    }
-    rec.push({ name: m.name, labId: id, coins: m.assigned ?? m.coins });
-  }
-  // the deployed army, for rotation (approve.mjs): which deployment each member is
-  db.set(ARMY_KEY, { at: Date.now(), members: rec, out: [] });
-  const fit = await fitSwarmToArmy(rec);
-  log('info', `scalping army deployed (${via}, ${authority}): ${added} new of ${army.members.length} members, coins ${fit.coins.join(' ')}, up to ${fit.maxOpen} at once`);
-  return { added, members: army.members.length, ...fit };
-}
-
-/**
- * One army member deployed: on its own coins (shared out so members do not wait on each other for
- * a coin) and with the market regimes it sits out. Returns the deployment's id.
- */
-function deployMember(m, authority, verdict) {
-  const built = buildSpec(m.flow);
-  return lab.deploy({ spec: withRegimes({ ...built.spec, name: m.name }, m.regimes), tfH: m.tfH, stats: { sharpe: m.oos.sharpe, t: m.oos.t, dsr: m.dsr, trades: m.oos.trades, ...testedStats(m.oos, m.tfH), verdict: `edge finder · ${verdict}` }, authority: authority === 'council' ? 'council' : 'tested' }, { crypto: true, meme: false }, m.assigned?.length ? m.assigned : m.coins);
-}
-
-/** the swarm trades every coin the army's members need (the eight most shared first) with a slot for each member */
-async function fitSwarmToArmy(members) {
-  const count = new Map();
-  for (const m of members) for (const c of m.coins ?? []) count.set(c, (count.get(c) ?? 0) + 1);
-  const armyCoins = [...count.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => c);
-  const cur = cswarm.cfg;
-  const coins = [...new Set([...armyCoins, ...cur.coins])].slice(0, 8);
-  const maxOpen = Math.max(cur.risk.maxOpen ?? 2, Math.min(8, members.length));
-  if (coins.join() !== cur.coins.join() || maxOpen !== cur.risk.maxOpen) {
-    const was = cswarm.running;
-    if (was) await cswarm.stop();
-    cswarm.setConfig({ coins, risk: { maxOpen } });
-    if (was) await cswarm.start();
-  }
-  return { coins, maxOpen };
-}
-
-/** rotation: a proven member takes a benched one's place in the army (after your tap on the phone) */
-async function swapArmyMember(m, authority, out) {
-  await services;
-  const id = deployMember(m, authority, `scalping army · ${m.stage} · stepped in for ${String(out.name).split(' · ')[0]} · from your phone`);
-  const rec = db.get(ARMY_KEY) ?? { at: Date.now(), members: [], out: [] };
-  const members = [...rec.members.filter((x) => x.labId !== out.labId), { name: m.name, labId: id, coins: m.assigned ?? m.coins }];
-  db.set(ARMY_KEY, { ...rec, members, out: [...new Set([...(rec.out ?? []), out.name])] });
-  const fit = await fitSwarmToArmy(members);
-  log('info', `army rotation: "${m.name}" in for "${out.name}" (${out.why}, ${authority})`);
-  return fit;
-}
-
 /** start this copy again as the open one (at most once per click, so it can never loop) */
 function restartSelf(reason) {
   const n = Number((process.argv.find((a) => a.startsWith('--novus-relaunched=')) ?? '').split('=')[1] || 0);
@@ -2797,14 +2593,13 @@ app.on('will-quit', () => {
     clearAlive(userDataDir);
   }
   // nothing writes to the database once it is closed (the messages and the recorder used to, in the last second)
-  for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => forge?.stop()]) {
+  for (const stop of [() => care?.stop(), () => forge?.stop()]) {
     try {
       stop();
     } catch {
       /* closing anyway */
     }
   }
-  lab?.shutdownFarm();
   void dbw?.terminate();
   db?.close();
 });

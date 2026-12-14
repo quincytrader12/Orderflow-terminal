@@ -4,7 +4,6 @@
 import { describe, expect, it } from 'vitest';
 import { backtest, COSTS, costsFor, type StrategySpec } from './backtest';
 import { buildSpec, FLOW_DEFAULT, STRATEGIES, STYLE_MAP, type Flow } from './flow';
-import { FARM_DEFAULTS, PACES, paceIdOf } from './farm';
 import { ctxOf, nyHour, SIGNAL_MAP, type Market } from './library';
 import { PAPERS } from './papers';
 import { rngOf } from './ml';
@@ -152,12 +151,6 @@ describe('the 5-minute pace', () => {
     expect(s.tfH).toBeCloseTo(1 / 12, 9);
     expect(Math.round(s.years * 365)).toBe(120);
     expect(s.like).toBe('scalp15');
-    expect(paceIdOf('scalp5')).toBe('scalp');
-    expect(PACES.find((p) => p.id === 'scalp')!.styles).toEqual(['flow10', 'scalp1', 'scalp5', 'scalp15', 'scalp']);
   });
 
-  it('the edge finder breeds on 1- and 5-minute candles unless told not to', () => {
-    expect(FARM_DEFAULTS.styles).toContain('scalp1');
-    expect(FARM_DEFAULTS.styles).toContain('scalp5');
-  });
 });

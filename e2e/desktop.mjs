@@ -53,8 +53,7 @@ await seedDesktopLedger(userData);
 const app = await electron.launch({
   executablePath: require('electron'),
   args: ['.', '--no-sandbox'],
-  // the edge finder is started by hand below, not by itself after a minute and a half
-  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000', NOVUS_NO_FORGE: '1' },
+  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_HFT_DELAY_MS: '2000', NOVUS_NO_FORGE: '1' },
 });
 try {
   const page = await terminalWindow(app);
@@ -277,142 +276,24 @@ try {
   expect(riskChips.some((t) => /kelly/i.test(t)), `Kelly sizing from the desk joined the bot’s risk block (${riskChips.join(', ')})`);
   await page.screenshot({ path: `${OUT}desktop-bridge.png` });
   await page.click('.bb2-arrived button');
-  // the edge finder: started by hand, it breeds and tests bots by itself; a survivor opens in the bot builder and deploys
-  step('the edge finder (FARM)');
+  // the automated desks: one panel, the Bot Forge and the HFT desk, headed by function codes, not emoji
+  step('the automated desks (BOTS)');
   await page.click('.pro-cmd-input');
-  await page.keyboard.type('FARM');
+  await page.keyboard.type('BOTS');
   await page.keyboard.press('Enter');
-  await page.waitForSelector('[data-farm]', { timeout: 10_000 });
-  // the panel opens on the Bot Forge: the edge finder is a tab beside it
-  await page.click('[data-farm] [data-view] button:has-text("Edge finder")');
-  await page.waitForSelector('[data-stage]', { timeout: 10_000 });
-  expect(/Stopped/.test(await page.locator('.farm-title').innerText()) && (await page.locator('[data-stage]').count()) === 10, 'FARM: the edge finder, stopped, with its ten-step gauntlet (steady, double costs and the vault among them)');
-  expect((await page.locator('[data-farm] [data-status] > div').count()) === 4, 'a status strip at the top: the engine, its data, what is standing, the search');
-  {
-    // the scalping army sits at the top: forming (nothing proven yet), with the switch that points the search at scalping
-    const army = page.locator('[data-farm] [data-army]');
-    const txt = (await army.count()) ? await army.innerText() : '';
-    expect(/THE SCALPING ARMY/i.test(txt) && (await page.locator('[data-farm] [data-army-focus]').count()) === 1 && /No proven scalping strategy yet|forming|member/i.test(txt), 'the scalping army is at the top of the edge finder, with the Scalping focus switch');
-  }
-  await page.click('[data-farm] button:has-text("Settings")');
-  await page.fill('.farm-settings input', 'BTC');
-  // the 1- and 5-minute scalping paces are on by default: this run has seeded only hourly and 15-minute candles
-  expect((await page.locator('.farm-settings [data-style="scalp1"].active').count()) === 1 && (await page.locator('.farm-settings [data-style="scalp5"].active').count()) === 1, 'the 1- and 5-minute scalping paces are bred by default');
-  for (const id of ['swing', 'position', 'scalp1', 'scalp5']) if (await page.locator(`.farm-settings [data-style="${id}"].active`).count()) await page.click(`.farm-settings [data-style="${id}"]`);
-  if (!(await page.locator('.farm-settings [data-style="intraday"].active').count())) await page.click('.farm-settings [data-style="intraday"]');
-  await page.click('.farm-settings .chip:has-text("Full")');
-  // the HFT desk comes first by default (HFT only): to run the edge finder beside it, its priority is changed
-  await page.waitForFunction(() => window.novus.hft.state().then((s) => !!s), null, { timeout: 60_000, polling: 500 });
-  await page.evaluate(() => window.novus.hft.config({ priority: 'share' }));
-  await page.click('.farm-settings button:has-text("Apply and run")');
-  await page.waitForFunction(() => /Running · generation/.test(document.querySelector('.farm-title')?.textContent ?? ''), null, { timeout: 60_000 }).catch(async (e) => {
-    const st = await page.evaluate(() => window.novus.lab.farm.state());
-    console.error('  farm state:', JSON.stringify({ running: st.running, starting: st.starting, error: st.error, note: st.note, cfg: st.cfg }));
-    throw e;
-  });
-  expect(true, 'it starts from its settings (BTC, intraday pace, full speed) and runs by itself');
-  await page.waitForFunction(() => document.querySelectorAll('[data-farm] [data-survivor]').length > 0, null, { timeout: 240_000 });
-  const farm0 = await page.evaluate(() => window.novus.lab.farm.state());
-  expect(farm0.running && farm0.tried > 0 && farm0.funnel.bred === farm0.tried && farm0.survivors > 0, `it bred and tested ${farm0.tried} bots; ${farm0.survivors} survived the checks, one of each kind (${farm0.kinds} kinds tested, ${farm0.dupes} copies skipped)`);
-  const stagesOk = ['holdout', 'steady', 'costs', 'random', 'nudge', 'shuffle', 'vault'].every((k, i, a) => farm0.funnel[k] <= (i ? farm0.funnel[a[i - 1]] : farm0.funnel.trained));
-  expect(stagesOk, 'the gauntlet narrows step by step: each check passes no more than the one before');
-  await page.locator('[data-farm] [data-survivor]').first().click();
-  await page.waitForSelector('[data-farm] [data-detail]', { timeout: 10_000 });
-  const det = await page.locator('[data-farm] [data-detail]').innerText();
-  expect(/100 random bots/.test(det) && /Settings nudged/.test(det) && /1,000 shuffles/.test(det) && /Significant/.test(det) && /Enters/.test(det), 'a survivor shows its rules in words, its curve and every check it passed');
-  expect(/Steady/.test(det) && /of 3 thirds/.test(det) && /Double costs/.test(det) && /odds it is a fluke/.test(det), 'the new checks are shown with their numbers: steady, double costs, and the fluke odds after every kind tried');
-  expect(/The vault/.test(det) && /most recent days of the history, which nothing was bred or checked on/.test(det), 'a survivor has a fresh-data result the moment it is found: its trades in the vault');
-  // your account: typed in rand, the strategies judged for it (Hyperliquid's $10 smallest order)
-  await page.click('[data-farm] button:has-text("💰")');
-  await page.waitForSelector('[data-account]', { timeout: 5000 });
-  await page.click('[data-account] .chip:has-text("Dollars")');
-  await page.fill('[data-account] input', '55');
-  await page.click('[data-account] button:has-text("Judge strategies for this account")');
-  await page.waitForFunction(() => window.novus.lab.farm.state().then((s) => s.cfg.accountUsd === 55), null, { timeout: 10_000 });
-  await page.keyboard.press('Escape');
-  await page.mouse.click(5, 5);
-  await page.waitForFunction(() => [...document.querySelectorAll('[data-farm] [data-fit]')].some((x) => x.getAttribute('data-fit') !== 'unknown'), null, { timeout: 60_000 });
-  const fits = await page.evaluate(() => [...document.querySelectorAll('[data-farm] [data-fit]')].map((x) => `${x.getAttribute('data-fit')}:${x.textContent}`));
-  const fitDet = await page.locator('[data-farm] [data-detail]').innerText();
-  expect(fits.length > 0 && fits.every((x) => /^(yes:✓ \d+%|no:✗ needs \$[\d,]+|unknown:…)$/.test(x)) && /account: \d+ % of its trades can be placed on Hyperliquid|too wide for your \$55 account/.test(fitDet), `each strategy says how much of it fits a $55 account (${[...new Set(fits)].slice(0, 4).join(', ')})`);
-  // a top five for each pace, each survivor on the ladder at once, the data's health in the strip
-  const boards0 = await page.evaluate(() => window.novus.lab.farm.state().then((s) => ({ tops: s.tops.map((b) => ({ id: b.id, rows: b.rows.map((r) => ({ id: r.id, stage: r.stage, style: r.style, vault: r.vault })) })), data: s.data, styles: s.cfg.styles, dupes: s.dupes, kinds: s.kinds })));
-  expect(boards0.styles.includes('scalp') && boards0.styles.includes('intraday') && boards0.tops.map((b) => b.id).join() === 'scalp,intraday' && (await page.locator('[data-farm] [data-board]').count()) === 2, `scalping is bred beside intraday, and each pace has its own top five (${boards0.tops.map((b) => `${b.id}: ${b.rows.length}`).join(', ')})`);
-  expect(boards0.tops.flatMap((b) => b.rows).every((r) => r.vault && r.stage !== 'faded'), 'every listed survivor has its vault result and stands on the ladder');
-  expect(boards0.data && boards0.data.ok === true && boards0.data.nextTryAt > Date.now() && (await page.locator('[data-farm] [data-data="ok"]').count()) === 1, 'the data tile: up to date, with the time of the next check');
-  // the lists hold still while the farm runs flat out: watched for eight seconds, the rows change at most once (the 20-second clock) and the strategy on show stays on show
-  await page.evaluate(() => document.querySelector('[data-farm] .pro-scroll')?.scrollTo(0, 0));
-  await page.waitForTimeout(300);
-  await page.screenshot({ path: `${OUT}desktop-farm-top.png` });
-  const shownBefore = await page.locator('[data-farm] [data-detail] .pro-section').first().innerText();
-  const seen = [];
-  for (let i = 0; i < 16; i++) {
-    seen.push(await page.evaluate(() => [...document.querySelectorAll('[data-farm] [data-survivor]')].map((r) => r.getAttribute('data-survivor')).join()));
-    await page.waitForTimeout(500);
-  }
-  // a reshuffle: a listed strategy drops out, or two that stay swap places (a new one joining a list that is still filling is not one)
-  const reshuffled = (a, b) => {
-    const A = a.split(',').filter(Boolean);
-    const B = b.split(',').filter(Boolean);
-    if (A.some((id) => !B.includes(id))) return true;
-    return B.filter((id) => A.includes(id)).join() !== A.join();
-  };
-  const changes = seen.filter((x, i) => i && reshuffled(seen[i - 1], x)).length;
-  const grew = seen.filter((x, i) => i && x !== seen[i - 1]).length - changes;
-  const triedNow = (await page.evaluate(() => window.novus.lab.farm.state())).tried;
-  expect(changes <= 1 && triedNow > farm0.tried, `steady lists: ${changes} reshuffle${changes === 1 ? '' : 's'} in eight seconds (${grew} new arrival${grew === 1 ? '' : 's'} to lists still filling) while ${triedNow - farm0.tried} more bots were tried`);
-  expect((await page.locator('[data-farm] [data-detail] .pro-section').first().innerText()).replace(/^[A-Z ]+#\d+ — |^NO LONGER LISTED — /, '') === shownBefore.replace(/^[A-Z ]+#\d+ — |^NO LONGER LISTED — /, ''), 'the strategy on show stays on show until another is clicked');
-  // the search itself: the overfit meter, the kinds of bot kept, what is working
-  await page.waitForFunction(() => document.querySelectorAll('[data-farm] [data-blocks] tbody tr').length > 0, null, { timeout: 120_000 });
-  const farmS = await page.evaluate(() => window.novus.lab.farm.state());
-  expect((await page.locator('[data-farm] [data-search]').count()) === 1 && farmS.niches > 0 && farmS.entrants === farmS.funnel.trained && farmS.blocks.length > 0, `the search reads itself: ${farmS.niches} niches kept, ${farmS.entrants} bots of ${farmS.kinds} kinds reached the unseen data, overfit meter ${farmS.pbo === null ? 'not yet measured' : `${Math.round(farmS.pbo * 100)} %`}, ${farmS.blocks.length} blocks ranked by what they produced`);
-  // the team: survivors that fit together (it needs two of different kinds; the run goes on until there are)
-  const teamUp = await page.waitForFunction(() => document.querySelectorAll('[data-farm] [data-team] [data-member]').length >= 2, null, { timeout: 180_000 }).then(() => true, () => false);
-  if (teamUp) {
-    const tm = (await page.evaluate(() => window.novus.lab.farm.state())).team;
-    const wsum = tm.members.reduce((a, m) => a + m.weight, 0);
-    await page.locator('[data-farm] [data-team]').scrollIntoViewIfNeeded();
-    await page.waitForTimeout(400);
-    await page.screenshot({ path: `${OUT}desktop-farm-team.png` });
-    await page.locator('[data-farm] [data-blocks]').scrollIntoViewIfNeeded();
-    await page.waitForTimeout(300);
-    await page.screenshot({ path: `${OUT}desktop-farm-blocks.png` });
-    // the whole screen from the top, now that the boards have filled
-    await page.evaluate(() => document.querySelector('[data-farm] .pro-scroll')?.scrollTo(0, 0));
-    await page.waitForTimeout(400);
-    await page.screenshot({ path: `${OUT}desktop-farm-boards.png` });
-    await page.locator('[data-farm] .farm-funnel').scrollIntoViewIfNeeded();
-    expect(tm.members.length >= 2 && Math.abs(wsum - 1) < 1e-6 && new Set(tm.members.map((m) => m.name)).size === tm.members.length, `the team: ${tm.members.length} survivors of different kinds, shares of risk summing to 100 %, Sharpe ${tm.sharpe.toFixed(2)} together against ${tm.solo.sharpe.toFixed(2)} for the best alone`);
-  } else expect(true, 'the team: not formed in this short run (it needs two unlike survivors) — covered by the unit tests');
-  await page.screenshot({ path: `${OUT}desktop-farm.png` });
-  const survivorName = (await page.locator('[data-farm] [data-detail] .pro-section').first().innerText()).replace(/^[A-Z ]+#\d+ — |^NO LONGER LISTED — /, '');
-  await page.click('[data-farm] .farm-open');
-  await page.waitForSelector('.bb2-arrived:has-text("the edge finder")', { timeout: 15_000 });
-  const bchips = await page.locator('.bb-node[data-block="strategy"] .bb2-chip').allInnerTexts();
-  expect(bchips.length >= 1, `“Open in the bot builder”: the survivor opens block by block (${bchips.join(', ')})`);
-  await page.click('.bb2-arrived button');
-  await page.click('.pro-cmd-input');
-  await page.keyboard.type('FARM');
-  await page.keyboard.press('Enter');
-  await page.waitForSelector('[data-farm] [data-detail]', { timeout: 10_000 });
-  await page.click('[data-farm] [data-detail] .chip:has-text("Trade as tested")');
-  await page.click('[data-farm] .farm-deploy');
-  await page.waitForSelector('[data-farm] .farm-deploy:has-text("Deployed")', { timeout: 15_000 });
-  const dep2 = (await page.evaluate(() => window.novus.lab.state())).deployed;
-  expect(dep2.some((d) => d.authority === 'tested' && /edge finder/.test(d.stats.verdict)), `deployed from the edge finder to the crypto swarm, to trade as tested (${survivorName.slice(0, 50)})`);
-  await page.waitForSelector('[data-farm] .farm-fleet [data-fleet]', { timeout: 20_000 });
-  expect(true, 'the live fleet: the deployed strategy is watched on fresh data');
-  await page.click('[data-farm] .farm-stop');
-  await page.waitForFunction(() => /Stopped/.test(document.querySelector('.farm-title')?.textContent ?? ''), null, { timeout: 30_000 });
-  const farm1 = await page.evaluate(() => window.novus.lab.farm.state());
-  expect(!farm1.running && farm1.wanted === false && farm1.survivors > 0 && farm1.tried >= farm0.tried, 'Stop: it stops, keeps everything it found, and stays stopped until started again');
-  await page.evaluate((ids) => Promise.all(ids.map((id) => window.novus.lab.undeploy(id))), dep2.map((d) => d.id));
-  // the research screen shows it at a glance
+  await page.waitForSelector('[data-farm] [data-view]', { timeout: 10_000 });
+  const deskTabs = await page.locator('[data-farm] [data-view] .desk-tab').allInnerTexts();
+  expect(deskTabs.length === 2 && /FRG/.test(deskTabs[0]) && /Bot Forge/.test(deskTabs[0]) && /HFT/.test(deskTabs[1]) && (await page.locator('[data-farm] [data-view-forge][aria-selected="true"]').count()) === 1, `BOTS opens on the Bot Forge, the HFT desk beside it (${deskTabs.map((t) => t.replace(/\s+/g, ' ')).join(' | ')})`);
+  const deskHead = await page.locator('[data-farm] .farm-head').innerText();
+  expect(!/\p{Extended_Pictographic}/u.test(deskHead) && !/edge finder/i.test(deskHead), 'no emoji and no edge finder in the header');
+  expect(await page.evaluate(() => !('farm' in window.novus.lab)), 'the edge finder is gone from the desktop bridge');
+  await page.screenshot({ path: `${OUT}desktop-bots.png` });
+  // the research screen no longer carries an edge finder strip
   await page.click('.pro-cmd-input');
   await page.keyboard.type('RSCH');
   await page.keyboard.press('Enter');
-  await page.waitForSelector('[data-farm-strip]', { timeout: 10_000 });
-  expect(/Edge finder/.test(await page.locator('[data-farm-strip]').innerText()), 'the research screen shows the edge finder and its top five at a glance');
+  await page.waitForSelector('.flexlayout__tab_button--selected:has-text("RSCH")', { timeout: 10_000 });
+  expect((await page.locator('[data-farm-strip]').count()) === 0, 'the research screen has no edge finder strip');
   await page.keyboard.press('F3');
   await page.waitForSelector('.pro-ws-tab.active:has-text("QUANT DESK")', { timeout: 10_000 });
   await page.selectOption('.pro-theme-select', 'pro-eikon');

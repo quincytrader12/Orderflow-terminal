@@ -2,7 +2,7 @@
 // generation's children drawn from the island's best — mutated one or two genes, or crossed with
 // another parent — and a share of fresh random bots so the search never stops exploring. Parents are
 // chosen on the training window only; the held-out window is looked at only by the gauntlet.
-import { MODEL_IDS, randomGenes, mutate, cross, STRUCT, engineKey, fixGenes } from './models.mjs';
+import { modelsFor, randomGenes, mutate, cross, STRUCT, engineKey, fixGenes } from './models.mjs';
 import { runMany, slice } from './backtest.mjs';
 import { statsOf, FORGE_COSTS } from './sim.mjs';
 import { windows, trainScore, passesTrained, judge, stageAt } from './gauntlet.mjs';
@@ -15,11 +15,12 @@ export class Breeder {
    * @param o.style  'scalp' | 'intraday'
    * @param o.models the models to breed (all by default)
    */
-  constructor({ datas, style = 'scalp', models = MODEL_IDS, costs = FORGE_COSTS, seed = Date.now(), perGen = 72 } = {}) {
+  constructor({ datas, style = 'scalp', models = modelsFor(style), costs = FORGE_COSTS, seed = Date.now(), perGen = 72 } = {}) {
     this.datas = datas;
     this.style = style;
     this.costs = costs;
-    this.perGen = perGen;
+    // every island gets at least two children a generation: the generation grows with the models
+    this.perGen = Math.max(perGen, models.length * 3);
     let s = seed >>> 0 || 1;
     this.rnd = () => {
       s = (s * 1664525 + 1013904223) >>> 0;

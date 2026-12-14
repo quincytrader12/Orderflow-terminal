@@ -20,7 +20,6 @@ import { TickState } from './state.mjs';
 import { Runner, statsOf, lifeOf, pnlOf, HFT_COSTS } from './runner.mjs';
 import { FAMILIES, describe } from './families.mjs';
 import { RiskGate, GATE_DEFAULTS, GATE_OLD_DEFAULTS } from './riskGate.mjs';
-import { DEFAULT_PRIORITY, PRIORITIES } from './priority.mjs';
 import { HFT_MIN_PER_DAY, HFT_STAGES, stageRank } from './gauntlet.mjs';
 import { hostSeries, biasLookup } from './bias.mjs';
 import { PAPERS } from '../../src/lab/papers.ts';
@@ -38,7 +37,7 @@ export const DESK_DEFAULTS = {
   /** the market that moves first: 'binance' (its perpetuals) or 'off' */
   leader: 'binance',
   breed: true,
-  /** 'auto': a whole core while the edge finder is not running, gentle while it is; or 'gentle', 'balanced', 'full' */
+  /** 'auto': as much as the computer's cores allow without the screens stuttering; or 'gentle', 'balanced', 'full' */
   pace: 'auto',
   /** the breeder reads the newest this many days of tape */
   breedDays: 2,
@@ -52,8 +51,6 @@ export const DESK_DEFAULTS = {
   autoStage: 'nudge',
   /** the desk's places: the top 12 strategies on paper (yours count too) */
   autoMax: 12,
-  /** who gets the computer (priority.mjs): 'hft' — the edge finder pauses when memory is short; 'hftOnly'; 'share' */
-  priority: DEFAULT_PRIORITY,
   /** the tests' slippage and queue follow what live fills measure (calibrate.mjs) */
   calAuto: true,
   /** the fees in the tests are your account's own (volume tier, staking, referral), read from Hyperliquid */
@@ -136,7 +133,7 @@ export class HftDesk {
    * @param o.onReady (info) => a strategy's paper record just proved it ready for live (once per strategy; info.keyboard: its buttons)
    * @param o.onTrial (info) => a live trial ended: info.kind 'paused' (with buttons) or 'graduated'
    */
-  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, onDaily = () => {}, farmBusy = () => false, cores = () => availableParallelism() }) {
+  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, onDaily = () => {}, cores = () => availableParallelism() }) {
     this.ccxt = ccxt;
     this.dir = dir;
     this.tapeDir = join(dir, 'tape');
@@ -150,7 +147,6 @@ export class HftDesk {
     this.onReady = onReady;
     this.onTrial = onTrial;
     this.onDaily = onDaily;
-    this.farmBusy = farmBusy;
     this.cores = cores;
     if (!existsSync(this.tapeDir)) mkdirSync(this.tapeDir, { recursive: true });
     const saved = this.load();
@@ -162,13 +158,10 @@ export class HftDesk {
     }
     // coins you chose yourself before the desk could pick them stay yours (the pick is off for you)
     if (saved.cfg && saved.cfg.autoCoins === undefined && Array.isArray(saved.cfg.coins) && saved.cfg.coins.join() !== DESK_DEFAULTS.coins.join()) this.cfg.autoCoins = false;
-    // v2.11.1: HFT only was the old default — the desk now shares the computer smartly with the Forge and
-    // the edge finder (memGov.mjs); a setting you chose yourself after this stays yours
-    if (!(this.cfg.prioV >= 2)) {
-      if (this.cfg.priority === 'hftOnly') this.cfg.priority = 'smart';
-      this.cfg.prioV = 2;
-    }
-    // the breeder's old default (gentle) becomes auto: a whole core whenever the edge finder is not running
+    // the edge finder is gone: its priority setting with it
+    delete this.cfg.priority;
+    delete this.cfg.prioV;
+    // the breeder's old default (gentle) becomes auto
     if (!(this.cfg.paceV >= 2)) {
       if (this.cfg.pace === 'gentle') this.cfg.pace = 'auto';
       this.cfg.paceV = 2;
@@ -1144,7 +1137,6 @@ export class HftDesk {
     if (Number.isFinite(patch.breedDays)) next.breedDays = Math.min(4, Math.max(1, Math.round(patch.breedDays)));
     if (Number.isFinite(patch.minPerDay)) next.minPerDay = Math.min(200, Math.max(1, patch.minPerDay));
     if (typeof patch.autoPaper === 'boolean') next.autoPaper = patch.autoPaper;
-    if (PRIORITIES.includes(patch.priority)) next.priority = patch.priority;
     if (typeof patch.autoStage === 'string' && stageRank(patch.autoStage) >= stageRank('holdout')) next.autoStage = patch.autoStage;
     if (Number.isFinite(patch.autoMax)) next.autoMax = Math.min(30, Math.max(0, Math.round(patch.autoMax)));
     // the measured delay on: a delay sent along with the rest of the settings is not yours to keep
@@ -1198,19 +1190,12 @@ export class HftDesk {
   }
 
   // ----- the breeder -----
-  /** the pace the breeder runs at now: auto is a whole core unless the edge finder is running */
+  /** the pace the breeder runs at now: auto is as much as the computer can give without the screens stuttering */
   breedPace() {
     if (this.cfg.pace !== 'auto') return this.cfg.pace;
-    let busy = false;
-    try {
-      busy = !!this.farmBusy();
-    } catch {
-      busy = false;
-    }
-    // the edge finder off: as much as the computer can give without the screens stuttering
-    return busy ? 'gentle' : freePace(this.cores());
+    return freePace(this.cores());
   }
-  /** the edge finder started or stopped: the breeder's auto pace follows */
+  /** the pace changed (a setting): the breeder follows */
   refreshPace() {
     const pace = this.breedPace();
     if (pace === this.sentPace || !this.worker) return pace;
@@ -2117,7 +2102,7 @@ export class HftDesk {
  * a sixty-fourth of the computer's memory, between 24 and 192 MB — about 60 MB on a 4 GB computer
  */
 /**
- * The auto pace with the edge finder off, by the computer's cores: a whole core with 6 or more, three
+ * The auto pace, by the computer's cores: a whole core with 6 or more, three
  * quarters of one with 3–5 (a 4 GB laptop: the windows and the live feeds keep the rest), gentle on 2.
  */
 export const freePace = (n) => (n >= 6 ? 'full' : n >= 3 ? 'balanced' : 'gentle');

@@ -64,7 +64,7 @@ function RuleRow({ r }: { r: AlertRule }) {
           }}
           title="Browser notification"
         >
-          🔔
+          Notify
         </Chip>
         <input className="ctl" placeholder="note" value={r.note ?? ''} onChange={(e) => set({ note: e.target.value })} style={{ width: 90 }} />
       </div>

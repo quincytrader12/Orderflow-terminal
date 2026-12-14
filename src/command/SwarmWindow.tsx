@@ -1,5 +1,5 @@
 // The crypto swarm in a window of its own: the swarm view on one side (or one screen), the terminal
-// with the edge finder, charts and the rest on the other — both at once. The swarm itself runs in
+// with the Bot Forge, charts and the rest on the other — both at once. The swarm itself runs in
 // the desktop process, so this window only shows it: opening or closing it never starts, stops or
 // restarts anything, and only the main window sends the Telegram messages.
 import { useEffect, useLayoutEffect, useState } from 'react';

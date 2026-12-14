@@ -108,7 +108,7 @@ export function TradeJournal({ config, setConfig: onConfig }: PanelProps<TradeJo
           </span>
         ))}
         {ft && (
-          <span className="journal-tot" data-costs title="The Strategy Lab, the bot builder and the edge finder test with these costs">
+          <span className="journal-tot" data-costs title="The Strategy Lab and the bot builder test with these costs">
             <b>Real costs</b> {ft.why}
             {ft.measured && ` (tests use ${ft.feeBps} bps fees + ${ft.slipBps} bps slippage a fill)`}
           </span>
@@ -178,7 +178,7 @@ function JournalLine({ r, open, onOpen, onNote }: { r: JournalRow; open: boolean
           <span className="muted"> {r.r === null ? '' : `${r.r >= 0 ? '+' : ''}${r.r.toFixed(2)}R`}</span>
         </td>
         <td className="l journal-cut muted" title={r.why ?? ''}>
-          {r.note ? <span title={r.note}>📝 </span> : null}
+          {r.note ? <span className="mono muted" title={r.note}>NOTE </span> : null}
           {r.reason ? <b className="journal-reason">{r.reason}</b> : null} {r.why ?? '—'}
         </td>
       </tr>
@@ -194,7 +194,7 @@ function JournalLine({ r, open, onOpen, onNote }: { r: JournalRow; open: boolean
                   <ul>
                     {d.votes.map((v, i) => (
                       <li key={i}>
-                        {v.stance === 'for' ? '✓' : v.stance === 'against' ? '✗' : v.stance === 'veto' ? '⛔' : '–'} <i>{AGENT[v.bot] ?? v.bot}:</i> {v.why}
+                        {v.stance === 'for' ? '✓' : v.stance === 'against' ? '✗' : v.stance === 'veto' ? 'VETO' : '–'} <i>{AGENT[v.bot] ?? v.bot}:</i> {v.why}
                       </li>
                     ))}
                   </ul>

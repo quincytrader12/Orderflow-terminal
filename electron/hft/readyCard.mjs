@@ -64,7 +64,7 @@ export function tapText(kind, { o, armed, usd, full, gaps, why } = {}) {
   const name = o ? `<b>${esc(o.name)}</b>` : '';
   switch (kind) {
     case 'lapsed':
-      return card([head('⌛', 'That message has lapsed'), note('Look under Edge finder → ⚡ HFT desk in Novus Ordo.')]);
+      return card([head('⌛', 'That message has lapsed'), note('Look under BOTS → HFT desk in Novus Ordo.')]);
     case 'answered':
       return card([head('ℹ️', 'Already answered', esc(o.done))]);
     case 'gone':
@@ -78,7 +78,7 @@ export function tapText(kind, { o, armed, usd, full, gaps, why } = {}) {
         head('⚡', 'Set to live — on trial', name),
         armed
           ? note(`<b>The desk is armed: it sends real orders from its next signal</b>, at $${usd} an order until its trial passes (then $${full}). Every order goes through the risk gate; the kill switch is on the desk.`)
-          : note(`It sends real orders only once you arm the desk (Edge finder → ⚡ HFT desk → Arm live): $${usd} an order until its trial passes, then $${full}.`),
+          : note(`It sends real orders only once you arm the desk (BOTS → HFT desk → Arm live): $${usd} an order until its trial passes, then $${full}.`),
       ]);
     case 'retired':
       return card([head('🗑', 'Retired', name), note('Taken off the desk; it will not be put on paper again by itself.')]);

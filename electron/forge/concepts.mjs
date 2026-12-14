@@ -21,12 +21,21 @@
 //   CRT            the higher-timeframe candle as a range: the next candle's raid on one side and close back
 //   SMT            divergence with a correlated market (bitcoin for alts, ether for bitcoin): one sweeps a
 //                  level, the other fails to — the precision swing point of Quarterly Theory
-import { nyOffset, quarters, inKillzone, inSilverBullet, ny } from './time.mjs';
+//   windows        opening ranges (New York 9:30, London, midnight, 00:00 UTC), the Asian range, the CBDR
+//                  and flout, the Venom pre-open range, the 4-hour CRT candles (1, 5, 9 am …), UTC days
+//   days           the last ten trading days: NR4 / NR7, inside days, the average range, Crabel's stretch
+//   opening gaps   crypto never closes, so ICT's gaps are the CME ones: the Friday 17:00 New York price
+//                  against the Sunday 18:00 open (NWOG — "the CME gap"), and 17:00 against 18:00 each day
+//                  (NDOG); filled when price trades through, with their consequent encroachment
+//   BPR            balanced price range: a gap overlapping an opposing gap left just before it
+import { nyOffset, quarters, inKillzone, inSilverBullet, inMacro, ny, WINDOWS, WINDOW_IDS } from './time.mjs';
 
 const MIN = 60_000;
 const H = 3_600_000;
 const KEEP_LEVELS = 80;
 const KEEP_ZONES = 24;
+const DAY = 24 * H;
+const WIN = WINDOW_IDS.map((id) => [id, WINDOWS[id][0] === 'ny', WINDOWS[id][1], WINDOWS[id][2]]);
 
 /** the start of the bar of `ms` that t falls in; 4-hour and daily bars anchored per `anchor` */
 export function bucketOf(t, ms, anchor = 'utc') {
@@ -114,6 +123,21 @@ export class Engine {
     this.lastT = 0;
     this.n1 = 0;
     this.ev = null;
+    // session windows, the trading days behind, the current week's days, the opening gaps
+    this.W = Object.fromEntries(WINDOW_IDS.map((id) => [id, { cur: null, prev: null }]));
+    this.days = [];
+    this.dstat = null;
+    this.weekDays = [];
+    this.utcMon = null;
+    this.gaps = [];
+    this.bprs = [];
+    this.close1659 = NaN;
+    this.fri1659 = NaN;
+  }
+
+  /** the average range of the last ten trading days (the day's ATR) — NaN until there is a day */
+  get dayAtr() {
+    return this.dstat?.atr10 ?? NaN;
   }
 
   get i() {
@@ -179,12 +203,21 @@ export class Engine {
         this.prevDay = { ...this.day };
         this.addLevel(this.prevDay.h, 1, 'pdh', t);
         this.addLevel(this.prevDay.l, -1, 'pdl', t);
+        this.endDay(this.prevDay);
       }
-      this.day = { t: q.dayStart, o, h, l, c };
+      // the opening gaps: yesterday's 17:00 price against this 18:00 open; a new week's against Friday's
+      if (this.day && Number.isFinite(this.close1659)) this.addGap('ndog', this.close1659, o, t);
+      if (q.wq === 0 && Number.isFinite(this.fri1659)) {
+        this.addGap('nwog', this.fri1659, o, t);
+        this.fri1659 = NaN;
+      }
+      this.close1659 = NaN;
+      this.day = { t: q.dayStart, o, h, l, c, wq: q.wq };
       this.dq = [null, null, null, null];
       this.midnightOpen = NaN;
     }
     if (!this.week || this.week.t !== q.weekTrue - 24 * H) {
+      this.weekDays = [];
       if (this.week) {
         this.prevWeek = { ...this.week };
         this.addLevel(this.prevWeek.h, 1, 'pwh', t);
@@ -246,6 +279,84 @@ export class Engine {
     if (t >= q.sessTrue && t < q.sessTrue + MIN) this.sessTrueOpen = o;
     if (t >= q.true90 && t < q.true90 + MIN) this.trueOpen90 = o;
     if (t >= q.weekTrue && t < q.weekTrue + MIN) this.weekTrueOpen = o;
+    // the 16:59 New York minute: the CME close the next open is measured from
+    if (t + MIN === q.dayStart + 23 * H) {
+      this.close1659 = c;
+      if (q.wq === 4) this.fri1659 = c;
+    }
+    this.windows(t, o, h, l, c);
+  }
+
+  /** the session windows, minute by minute */
+  windows(t, o, h, l, c) {
+    const local = t + nyOffset(t);
+    const nyM = Math.floor((((local % DAY) + DAY) % DAY) / MIN);
+    const utM = Math.floor((((t % DAY) + DAY) % DAY) / MIN);
+    for (const [id, isNy, st, len] of WIN) {
+      const off = ((isNy ? nyM : utM) - st + 1440) % 1440;
+      if (off >= len) continue;
+      const w = this.W[id];
+      let x = w.cur;
+      const t0 = t - off * MIN;
+      if (!x || x.t0 !== t0) {
+        if (x && x.done) w.prev = x;
+        x = w.cur = { t0, t1: t0 + len * MIN, o, h, l, c, bh: Math.max(o, c), bl: Math.min(o, c), done: false, partial: off > 0, dow: id === 'utcDay' ? new Date(t0).getUTCDay() : -1 };
+      } else {
+        if (h > x.h) x.h = h;
+        if (l < x.l) x.l = l;
+        x.c = c;
+        const bh = Math.max(o, c);
+        const bl = Math.min(o, c);
+        if (bh > x.bh) x.bh = bh;
+        if (bl < x.bl) x.bl = bl;
+      }
+      if (off === len - 1) {
+        x.done = true;
+        if (id === 'utcDay' && x.dow === 1 && !x.partial) this.utcMon = x;
+      }
+    }
+  }
+
+  /** a window's latest finished instance (the one in progress, once done; else the one before) */
+  win(id) {
+    const w = this.W[id];
+    if (!w) return null;
+    return w.cur?.done ? w.cur : w.prev;
+  }
+
+  /** a trading day ended: the history behind NR4 / NR7, inside days, the day's ATR and Crabel's stretch */
+  endDay(d) {
+    this.days.push(d);
+    if (this.days.length > 12) this.days.shift();
+    if (Number.isInteger(d.wq) && d.wq <= 4) this.weekDays.push(d);
+    const D = this.days;
+    const n = D.length;
+    const rng = (x) => x.h - x.l;
+    const last = D[n - 1];
+    const narrowest = (k) => n >= k && D.slice(n - k).every((x) => rng(x) >= rng(last));
+    const ten = D.slice(-10);
+    this.dstat = {
+      nr4: narrowest(4),
+      nr7: narrowest(7),
+      inside: n >= 2 && last.h <= D[n - 2].h && last.l >= D[n - 2].l,
+      atr10: ten.reduce((a, x) => a + rng(x), 0) / ten.length,
+      // Crabel's stretch: the average of the smaller excursion from each day's open
+      stretch10: ten.reduce((a, x) => a + Math.min(x.h - x.o, x.o - x.l), 0) / ten.length,
+      // Fisher's pivot range from the last day
+      pivot: (() => {
+        const P = (last.h + last.l + last.c) / 3;
+        const d2 = Math.abs(P - (last.h + last.l) / 2);
+        return { hi: P + d2, lo: P - d2, p: P };
+      })(),
+    };
+  }
+
+  addGap(kind, a, b, t) {
+    if (!(a > 0 && b > 0) || a === b) return;
+    const top = Math.max(a, b);
+    const bot = Math.min(a, b);
+    this.gaps.push({ kind, top, bot, ce: (top + bot) / 2, t, up: b > a, filled: false, ceHit: false });
+    if (this.gaps.length > 12) this.gaps.shift();
   }
 
   addLevel(px, side, kind, t) {
@@ -337,7 +448,7 @@ export class Engine {
     const h = s.h[i];
     const l = s.l[i];
     const c = s.c[i];
-    const ev = (this.ev = { i, t: s.t[i] + this.tfMs, sweeps: [], mss: null, bos: null, cisd: 0, fvg: null, ob: null, breaker: null, idmSwept: false, crt: this.crtClose ?? null });
+    const ev = (this.ev = { i, t: s.t[i] + this.tfMs, sweeps: [], mss: null, bos: null, cisd: 0, fvg: null, ob: null, breaker: null, idmSwept: false, bpr: null, crt: this.crtClose ?? null });
     this.crtClose = null;
     const tr = i > 0 ? Math.max(h - l, Math.abs(h - s.c[i - 1]), Math.abs(l - s.c[i - 1])) : h - l;
     this.atr = Number.isFinite(this.atr) ? this.atr + (tr - this.atr) / 14 : tr;
@@ -366,6 +477,25 @@ export class Engine {
       const minSize = this.fvgMin * atr;
       if (l > s.h[i - 2] && l - s.h[i - 2] >= minSize) ev.fvg = this.addZone(this.fvgs, { dir: 1, top: l, bot: s.h[i - 2], i: i - 1, t: s.t[i - 1], body: Math.abs(s.c[i - 1] - s.o[i - 1]) / (atr || 1) });
       else if (h < s.l[i - 2] && s.l[i - 2] - h >= minSize) ev.fvg = this.addZone(this.fvgs, { dir: -1, top: s.l[i - 2], bot: h, i: i - 1, t: s.t[i - 1], body: Math.abs(s.c[i - 1] - s.o[i - 1]) / (atr || 1) });
+    }
+    // balanced price range: this gap overlaps an opposing one left in the last 24 bars
+    if (ev.fvg) {
+      const z = ev.fvg;
+      const o2 = this.fvgs.filter((x) => x.dir === -z.dir && x !== z && x.i >= i - 24 && x.bot < z.top && x.top > z.bot).pop();
+      if (o2) {
+        const top = Math.min(o2.top, z.top);
+        const bot = Math.max(o2.bot, z.bot);
+        if (top > bot) {
+          ev.bpr = { dir: z.dir, top, bot, ce: (top + bot) / 2, i, gapI: i - o2.i, oldI: o2.i };
+          this.bprs.push(ev.bpr);
+          if (this.bprs.length > KEEP_ZONES) this.bprs.shift();
+        }
+      }
+    }
+    for (const g of this.gaps) {
+      if (g.filled) continue;
+      if (l <= g.ce && h >= g.ce) g.ceHit = true;
+      if (l <= g.bot && h >= g.top) g.filled = true;
     }
     for (const z of this.fvgs) {
       if (z.i >= i - 1) continue;
@@ -667,6 +797,9 @@ export class Engine {
   }
   inSB() {
     return inSilverBullet((this.ev?.t ?? this.lastT) - 1);
+  }
+  inMacro(set) {
+    return inMacro((this.ev?.t ?? this.lastT) - 1, set);
   }
   get nyMin() {
     return ny(this.ev?.t ?? this.lastT).min;

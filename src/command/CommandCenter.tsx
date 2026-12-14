@@ -681,7 +681,7 @@ export function CommandCenter({ inWindow = false }: { inWindow?: boolean } = {})
           <button
             className="chip cc-own-window"
             onClick={() => void openSwarmWindow().then((ok) => ok && switchUi('pro'))}
-            title="Open the swarm in a window of its own — put it on another screen or beside the terminal, and keep the terminal (edge finder, charts) open here at the same time. The swarm keeps running either way."
+            title="Open the swarm in a window of its own — put it on another screen or beside the terminal, and keep the terminal (the Bot Forge, charts) open here at the same time. The swarm keeps running either way."
           >
             ⧉ Own window
           </button>

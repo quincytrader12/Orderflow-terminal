@@ -3,7 +3,6 @@
 import { describe, expect, it } from 'vitest';
 import { ctxOf, SIGNAL_MAP, type Market } from './library';
 import { PAPERS } from './papers';
-import { Farm, paceIdOf } from './farm';
 import { STRATEGIES, STYLE_MAP } from './flow';
 import { rngOf } from './ml';
 import type { Bar } from './series';
@@ -73,7 +72,7 @@ describe('order-flow rules on 10-second candles', () => {
     }
   });
 
-  it('each is a listed strategy with its research, at the 10-second pace only, in the scalping army', () => {
+  it('each is a listed strategy with its research, at the 10-second pace only', () => {
     for (const id of ['absorb', 'fsweep', 'ddiv']) {
       const sig = SIGNAL_MAP[id];
       expect(sig.needsFlow).toBe(true);
@@ -81,19 +80,6 @@ describe('order-flow rules on 10-second candles', () => {
       expect(STRATEGIES.find((s) => s.signal === id)?.suits).toEqual(['flow10']);
     }
     expect(STYLE_MAP.flow10).toMatchObject({ timeframe: '10s', farmOnly: true });
-    expect(paceIdOf('flow10')).toBe('scalp');
   });
 
-  it('the edge finder breeds 10-second bots from the order-flow rules alone, and never uses them on other candles', () => {
-    const farm = new Farm({ coins: ['ETH'], styles: ['flow10', 'scalp1'] }, { seed: 1 });
-    const oneMin: Market = { coin: 'ETH', tfH: 1 / 60, bars: tape(3000).map(({ buyVol: _, ...x }, i) => ({ ...x, time: T0 + i * 60_000 })), funding: null };
-    farm.setMarkets({ '10s': [mk(tape(9000))], '1m': [oneMin] });
-    const pool = (style: 'flow10' | 'scalp1') => (farm as unknown as { pool: (s: string) => { strategies: string[] } }).pool(style).strategies;
-    const fast = pool('flow10');
-    expect(fast.length).toBe(3);
-    expect(fast.every((id) => SIGNAL_MAP[STRATEGIES.find((s) => s.id === id)!.signal].needsFlow)).toBe(true);
-    const slow = pool('scalp1');
-    expect(slow.length).toBeGreaterThan(5);
-    expect(slow.some((id) => SIGNAL_MAP[STRATEGIES.find((s) => s.id === id)!.signal].needsFlow)).toBe(false);
-  });
 });

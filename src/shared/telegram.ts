@@ -207,11 +207,6 @@ export const HELP_TEXT = [
   '<b>🤖 The Bot Forge</b>',
   '/forge — the bots training on paper on Hyperliquid: their records, which are confirmed, what each still needs (also /bots)',
   '',
-  '<b>🔬 The edge finder</b>',
-  '/stars — proven strategies over 200 % a year, to deploy',
-  '/army — the scalping army: proven scalpers that trade together, to deploy as one',
-  '/teams — proven teams of three, to deploy',
-  '',
   '<b>📡 Market</b>',
   '/price — the main instrument’s price',
   '/status — price, funding, open interest and feeds',
@@ -271,9 +266,9 @@ export async function tgSendKeyboard(token: string, chatId: string, html: string
 
 /** what the poller does besides the read-only commands */
 export interface TelegramHandlers {
-  /** answer /price, /status, /wallet (the Telegram panel's tick-box); /teams and buttons are always answered */
+  /** answer /price, /status, /wallet (the Telegram panel's tick-box); the app's own commands and buttons are always answered */
   answerBasics?: () => boolean;
-  /** a command the app answers itself (e.g. /teams): a reply, with buttons and a picture if any, or null */
+  /** a command the app answers itself (e.g. /forge): a reply, with buttons and a picture if any, or null */
   command?: (cmd: string) => Promise<TgReply[] | null>;
   /**
    * a button was tapped: the reply to send (its buttons are then removed: they work once), or a

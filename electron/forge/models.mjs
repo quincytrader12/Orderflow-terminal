@@ -26,7 +26,13 @@
 //   smt       SMT divergence on a swing sweep, then a change in delivery
 //   ifvg      the inversion fair value gap: a gap closed through after a sweep, retested from the other side
 //   mtf       the higher timeframe's gap as the place, the lower timeframe's shift as the trigger
+//
+// and the deeper schools in schools.mjs: CRT 1/5/9 am, daily/weekly CRT, the Monday model; ICT's first
+// presented FVG, opening-range raids (Venom), macros, the market maker models, CBDR deviations, weekly
+// profiles, BPR, opening gaps; SMC's CHoCH, mitigation, quasimodo, flips, supply and demand, Wyckoff,
+// rejection blocks; and the opening range breakouts (classic, first candle, volatility, ACD).
 import { KZ_IDS } from './time.mjs';
+import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES } from './schools.mjs';
 
 const MIN = 60_000;
 
@@ -52,22 +58,23 @@ const LIQ = ['any', 'session', 'swing', 'eq'];
 const SESSION_KINDS = new Set(['pdh', 'pdl', 'pwh', 'pwl', 'asiaH', 'asiaL', 'londonH', 'londonL', 'nyamH', 'nyamL', 'nypmH', 'nypmL', 'q90H', 'q90L', 'htfH', 'htfL']);
 
 export const MODELS = {
-  crt: {
+  crt: { school: 'CRT',
     name: 'CRT',
     title: 'Candle Range Theory',
     genes: { confirm: ['close', 'cisd', 'mss'], ctgt: ['mid', 'far', 'liq'], key: ['none', 'liq', 'pd', 'htfFvg'], at: ['mkt', 'fvg'] },
   },
-  ict2022: { name: 'ICT 2022', title: 'ICT 2022 model', genes: { liq: LIQ, within: [3, 6, 12, 24], at: ['edge', 'ce'], smt: [false, true] } },
-  silver: { name: 'Silver Bullet', title: 'ICT Silver Bullet', genes: { needSweep: [false, true], at: ['edge', 'ce'] } },
-  po3: { name: 'Power of 3', title: 'Power of Three / Judas swing', genes: { sess: ['london', 'ny', 'both'], trig: ['cisd', 'mss'], mo: ['off', 'judas', 'entry'], ptgt: ['range', 'liq', 'rr'], late: [6, 18, 36] } },
-  ote: { name: 'OTE', title: 'Optimal trade entry', genes: { fib: [0.62, 0.705, 0.79], legK: [1.5, 2.5, 4], otgt: ['leg', 'ext27', 'ext62', 'liq'], needSweep: [false, true] } },
-  smcOb: { name: 'SMC OB', title: 'SMC order block', genes: { needIdm: [false, true], needFvg: [false, true], needSweep: [false, true], at: ['edge', 'mt'] } },
-  breaker: { name: 'Breaker', title: 'Breaker block', genes: { unicorn: [false, true], needSweep: [true, false], at: ['edge', 'ce'] } },
-  turtle: { name: 'Turtle Soup', title: 'Turtle soup / liquidity raid', genes: { level: ['any', 'eq', 'session', 'swing', 'htf'], confirm: ['raid', 'cisd'] } },
-  qt: { name: 'Quarterly', title: 'Quarterly Theory (Daye)', genes: { cycle: ['day', 'sess'], phase: ['q2', 'q23'], trig: ['cisd', 'close', 'mss'], trueOpen: [false, true], psp: [false, true], qtgt: ['q1', 'liq', 'rr'] } },
-  smt: { name: 'SMT', title: 'SMT divergence', genes: { trig: ['cisd', 'mss'], within: [3, 6, 12], raidOnly: [false, true] } },
-  ifvg: { name: 'iFVG', title: 'Inversion fair value gap', genes: { needSweep: [true, false], at: ['edge', 'ce'] } },
-  mtf: { name: 'HTF gap', title: 'HTF gap + LTF shift', genes: { trig: ['mss', 'cisd'], stopAt: ['ltf', 'htf'] } },
+  ict2022: { school: 'ICT', name: 'ICT 2022', title: 'ICT 2022 model', genes: { liq: LIQ, within: [3, 6, 12, 24], at: ['edge', 'ce'], smt: [false, true] } },
+  silver: { school: 'ICT', ownTime: true, name: 'Silver Bullet', title: 'ICT Silver Bullet', genes: { needSweep: [false, true], at: ['edge', 'ce'] } },
+  po3: { school: 'ICT', name: 'Power of 3', title: 'Power of Three / Judas swing', genes: { sess: ['london', 'ny', 'both'], trig: ['cisd', 'mss'], mo: ['off', 'judas', 'entry'], ptgt: ['range', 'liq', 'rr'], late: [6, 18, 36] } },
+  ote: { school: 'ICT', name: 'OTE', title: 'Optimal trade entry', genes: { fib: [0.62, 0.705, 0.79], legK: [1.5, 2.5, 4], otgt: ['leg', 'ext27', 'ext62', 'liq'], needSweep: [false, true] } },
+  smcOb: { school: 'SMC', name: 'SMC OB', title: 'SMC order block', genes: { needIdm: [false, true], needFvg: [false, true], needSweep: [false, true], at: ['edge', 'mt'] } },
+  breaker: { school: 'ICT', name: 'Breaker', title: 'Breaker block', genes: { unicorn: [false, true], needSweep: [true, false], at: ['edge', 'ce'] } },
+  turtle: { school: 'ICT', name: 'Turtle Soup', title: 'Turtle soup / liquidity raid', genes: { level: ['any', 'eq', 'session', 'swing', 'htf'], confirm: ['raid', 'cisd'] } },
+  qt: { school: 'QT', name: 'Quarterly', title: 'Quarterly Theory (Daye)', genes: { cycle: ['day', 'sess'], phase: ['q2', 'q23'], trig: ['cisd', 'close', 'mss'], trueOpen: [false, true], psp: [false, true], qtgt: ['q1', 'liq', 'rr'] } },
+  smt: { school: 'ICT', name: 'SMT', title: 'SMT divergence', genes: { trig: ['cisd', 'mss'], within: [3, 6, 12], raidOnly: [false, true] } },
+  ifvg: { school: 'ICT', name: 'iFVG', title: 'Inversion fair value gap', genes: { needSweep: [true, false], at: ['edge', 'ce'] } },
+  mtf: { school: 'ICT', name: 'HTF gap', title: 'HTF gap + LTF shift', genes: { trig: ['mss', 'cisd'], stopAt: ['ltf', 'htf'] } },
+  ...SCHOOL_MODELS,
 };
 export const MODEL_IDS = Object.keys(MODELS);
 
@@ -158,7 +165,8 @@ export class Bot {
     const fn = DECIDE[this.model];
     const o = fn ? fn(e, g, this.st, ev) : null;
     if (!o) return null;
-    if (g.kz !== 'any' && !e.inKz(g.kz) && this.model !== 'silver') return null;
+    // models with their own clock (the Silver Bullet hours, the opening ranges, the CRT candles) skip the killzone gene
+    if (g.kz !== 'any' && !MODELS[this.model]?.ownTime && !e.inKz(g.kz)) return null;
     if (g.bias !== 'none' && e.bias(g.bias) !== o.dir) return null;
     return finish(e, g, o);
   }
@@ -182,7 +190,7 @@ function finish(e, g, o) {
   if ((entry - stop) * dir < minRisk) stop = entry - dir * minRisk;
   const risk = (entry - stop) * dir;
   if (!(risk > 0) || risk / entry > 0.03) return null;
-  let target = o.target;
+  let target = o.far ? entry + dir * risk * 8 : o.target;
   if (!(target > 0) || (target - entry) * dir <= 0) {
     if (g.tgt === 'liq') {
       const lv = e.liquidity(dir, entry, risk * g.minRR);
@@ -198,7 +206,7 @@ function finish(e, g, o) {
     entry,
     stop,
     target,
-    hold: g.hold,
+    hold: Number.isFinite(o.hold) ? Math.max(5, Math.min(1440, o.hold)) : g.hold,
     ttl: e.ev.t + g.ttl * e.tfMs,
     be: g.be,
     why: o.why ?? '',
@@ -446,6 +454,7 @@ const DECIDE = {
     return null;
   },
 };
+Object.assign(DECIDE, SCHOOL_DECIDE);
 
 // ----- words
 
@@ -503,12 +512,12 @@ export function describe(model, g) {
     case 'mtf':
       out.push(`${tfWord(g.htf)} gap`, `${g.trig.toUpperCase()} trigger`, g.stopAt === 'htf' ? 'stop past the HTF gap' : 'stop at the LTF swing');
       break;
+    default:
+      out.push(...(schoolWords(model, g) ?? []));
   }
-  if (KZW[g.kz]) out.push(KZW[g.kz]);
+  if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
-  if (!['crt', 'po3', 'qt', 'ote'].includes(model) || (model === 'po3' && g.ptgt !== 'rr') || (model === 'qt' && g.qtgt !== 'rr')) {
-    if (!(model === 'po3' || model === 'qt')) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
-  }
+  if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };
@@ -528,6 +537,12 @@ export const SOURCES = {
   smt: 'ICT SMT divergence: correlated markets disagree at a swing — one takes liquidity, the other does not.',
   ifvg: 'ICT inversion fair value gap: a gap closed through flips sides.',
   mtf: 'Top-down: a higher-timeframe gap as the point of interest, a lower-timeframe shift as the entry.',
+  ...SCHOOL_SOURCES,
 };
+
+/** the models a style breeds: the weekly ones only intraday (a scalper's hold cannot reach the week's other side) */
+export function modelsFor(style) {
+  return MODEL_IDS.filter((m) => !MODELS[m].styles || MODELS[m].styles.includes(style));
+}
 
 export { MIN };

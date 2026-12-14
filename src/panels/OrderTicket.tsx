@@ -148,7 +148,7 @@ export function OrderTicket({ config: c, setConfig }: PanelProps<TicketConfig>) 
         : !info
           ? 'Loading market…'
           : !info.trading
-            ? 'Trading is off for this key — edit it in 🔌 Connect and tick “Allow trading”'
+            ? 'Trading is off for this key — edit it in Connections and tick “Allow trading”'
             : !(req.size > 0)
               ? 'Enter a size'
               : isLimit && !req.price
@@ -217,7 +217,7 @@ export function OrderTicket({ config: c, setConfig }: PanelProps<TicketConfig>) 
         />
         {!keys.length && (
           <Chip onClick={openConnections} title="Connect an exchange API key">
-            🔌 Connect
+            Connections
           </Chip>
         )}
         <Chip active={c.follow} onClick={() => setConfig({ follow: !c.follow, symbol: c.symbol || followed || '' })} title="Trade the market shown on the chart">

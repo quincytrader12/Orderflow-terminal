@@ -1,7 +1,7 @@
 // The Strategy Lab in the terminal: its state from the desktop process (the
 // research runs there, in a worker), the last result, and the deployed list.
 import { create } from 'zustand';
-import { desktop, type FarmView } from '../desktop/bridge';
+import { desktop } from '../desktop/bridge';
 import type { StrategySpec } from './backtest';
 import type { DeciderTest, Diag, Parts, Periods, ResearchResult } from './research';
 import type { MonteCarlo, Perf } from './stats';
@@ -88,11 +88,9 @@ interface LabStore {
   status: LabStatus | null;
   result: ResearchResult | null;
   loaded: boolean;
-  /** the edge finder: the strategy farm running in the desktop process */
-  farm: FarmView | null;
 }
 
-export const useLab = create<LabStore>(() => ({ status: null, result: null, loaded: false, farm: null }));
+export const useLab = create<LabStore>(() => ({ status: null, result: null, loaded: false }));
 
 const api = () => desktop?.lab;
 
@@ -112,34 +110,6 @@ export function startLabLink() {
   L.onEvent((e) => {
     if (e.kind === 'done') void L.result().then((result) => useLab.setState({ result }));
   });
-  if (L.farm) {
-    const F = L.farm;
-    let asking = false;
-    const whole = () => {
-      if (asking) return;
-      asking = true;
-      F.state()
-        .then((farm) => useLab.setState({ farm }))
-        .catch(() => {})
-        .finally(() => (asking = false));
-    };
-    whole();
-    // only what changed arrives (see farmPush in lab.mjs): merged, so the lists that did not change keep their identity and are not redrawn
-    L.farm.onState((part) => useLab.setState((s) => mergeFarm(s.farm, part, whole)));
-  }
-}
-
-/**
- * A part of the edge finder's state onto what the window holds. A part that arrives before the
- * whole picture (the desktop process busy, the window just opened) is not a picture on its own —
- * taken as one, the panel had no lists to show and crashed ("reading '0'"): the whole is asked
- * for again, and the part waits for it.
- */
-export function mergeFarm(cur: FarmView | null, part: Partial<FarmView>, askWhole: () => void): { farm: FarmView | null } {
-  if (cur) return { farm: { ...cur, ...part } as FarmView };
-  if (Array.isArray((part as FarmView).top)) return { farm: part as FarmView };
-  askWhole();
-  return { farm: null };
 }
 
 export const labApi = api;

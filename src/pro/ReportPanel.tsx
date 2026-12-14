@@ -203,8 +203,7 @@ export function ReportPanel({ config: c, setConfig }: PanelProps<ReportConfig>) 
   const btc = useKlines(venue, ['BTC'], '1d', 500);
   const tickers = useTickers(venue);
   const news = useNews((s) => s.items);
-  // the edge finder's top list and what is deployed (the rest of its state changes every few seconds and is not shown here)
-  const farmTop = useLab((s) => s.farm?.top);
+  // what is deployed from the Strategy Lab
   const labStatus = useLab((s) => s.status);
   const [q, setQ] = useState('');
   const [tick, setTick] = useState(0);
@@ -268,7 +267,6 @@ export function ReportPanel({ config: c, setConfig }: PanelProps<ReportConfig>) 
   };
   const listed = useMemo(() => Array.from(new Set(tickers.rows.map((t) => t.base))).sort(), [tickers.rows]);
   const err = daily.errors[base] || hourly.errors[base];
-  const farmHits = (farmTop ?? []).filter((s) => s.coins.includes(base));
   const deployed = (labStatus?.deployed ?? []).filter((d) => d.coins.includes(base));
   const loading = (daily.loading || hourly.loading) && !rep;
 
@@ -305,14 +303,14 @@ export function ReportPanel({ config: c, setConfig }: PanelProps<ReportConfig>) 
         {!rep ? (
           <div className="pro-empty">{err ? `Could not load ${base}: ${err}. Try its ticker (e.g. AVAX) or another coin.` : loading ? `Gathering ${base}: a year and a half of daily candles, six weeks of hourly ones, the live feed and the news…` : `No candles for ${base}.`}</div>
         ) : (
-          <Report rep={rep} D={D} explain={c.explain} fitting={Hh.length >= 400 && candle?.coin !== base} farmHits={farmHits} deployed={deployed} />
+          <Report rep={rep} D={D} explain={c.explain} fitting={Hh.length >= 400 && candle?.coin !== base} deployed={deployed} />
         )}
       </div>
     </div>
   );
 }
 
-function Report({ rep, D, explain, fitting, farmHits, deployed }: { rep: InstrumentReport; D: Bar[]; explain: boolean; fitting: boolean; farmHits: { id: string; name: string; oos: { sharpe: number; cagr: number; maxDD: number }; stage: string }[]; deployed: { id: string; name: string; on: boolean; stats: { sharpe: number } }[] }) {
+function Report({ rep, D, explain, fitting, deployed }: { rep: InstrumentReport; D: Bar[]; explain: boolean; fitting: boolean; deployed: { id: string; name: string; on: boolean; stats: { sharpe: number } }[] }) {
   const r = rep;
   const ch24 = r.perf[1].pct;
   const shown = D.slice(-240);
@@ -551,15 +549,8 @@ function Report({ rep, D, explain, fitting, farmHits, deployed }: { rep: Instrum
         </Card>
 
         <Card title="IN THE STRATEGY LAB">
-          {farmHits.length || deployed.length ? (
+          {deployed.length ? (
             <div className="ask-lab">
-              {farmHits.map((s) => (
-                <div key={s.id} className="ask-lab-row">
-                  <span>Edge finder · {s.stage}</span>
-                  <b>{s.name}</b>
-                  <span className="mono">Sharpe {s.oos.sharpe.toFixed(2)} unseen · {pct(s.oos.cagr, 0)} a year · worst fall {pctU(s.oos.maxDD)}</span>
-                </div>
-              ))}
               {deployed.map((d) => (
                 <div key={d.id} className="ask-lab-row">
                   <span>Deployed{d.on ? '' : ' (off)'}</span>
@@ -569,11 +560,11 @@ function Report({ rep, D, explain, fitting, farmHits, deployed }: { rep: Instrum
               ))}
             </div>
           ) : (
-            <p className="muted ask-why">No tested strategy trades {r.coin} yet. The edge finder can search for one — add {r.coin} to its coins.</p>
+            <p className="muted ask-why">No deployed strategy trades {r.coin} yet. The Bot Forge breeds and paper-trades bots on it once {r.coin} is in its coins.</p>
           )}
           <div className="ask-actions">
             <button className="btn" onClick={() => openFunction('labfarm', 'lab')}>
-              Open the edge finder
+              Bot Forge (BOTS)
             </button>
             <button className="btn" onClick={() => openFunction('historical', 'markets')}>
               Chart (GP)

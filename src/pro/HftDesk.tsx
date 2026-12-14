@@ -1,4 +1,4 @@
-// The HFT desk, inside the edge finder: the market read tick by tick, the tape it records, the
+// The HFT desk (BOTS panel, beside the Bot Forge): the market read tick by tick, the tape it records, the
 // strategies the breeder finds (with every number, like any other strategy), the ones deployed on
 // paper or live, the risk gate and the kill switch. Real orders only when a strategy is set to live
 // AND the desk is armed — both your call.
@@ -69,7 +69,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
       <div className="hft-bar">
         <span className={`farm-dot ${s.running ? "on" : ""}`} />
         <div className="farm-title">
-          <b>⚡ HFT desk</b>
+          <b className="desk-name">HFT DESK</b>
           <span className="muted">
             {s.running ? `Watching ${Object.keys(s.coins).join(", ")} tick by tick · tape ${gb(s.tapeBytes)}${s.breeder.on ? ` · breeder${s.breeder.pace ? ` (${s.breeder.pace === "full" ? "full speed" : s.breeder.pace})` : ""}: ${s.breeder.note || "starting"}` : " · breeder off"}` : "Off"}
           </span>
@@ -906,7 +906,7 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
     </label>
   );
   return (
-    <Popover label="⚙ HFT settings" title="Coins, the leader market, costs and the risk gate" align="right">
+    <Popover label="Settings" title="Coins, the leader market, costs and the risk gate" align="right">
       <div className="farm-settings hft-settings">
         <label className="check">
           <input type="checkbox" checked={autoCoins} onChange={(e) => setAutoCoins(e.target.checked)} data-hft-autocoins /> Pick the coins by themselves (liquid, cheap to cross, moving, following the leader; re-checked every 6 hours, a coin with a strategy on it stays)
@@ -975,7 +975,7 @@ function HftSettings({ s, busy, onApply }: { s: HftView; busy: boolean; onApply:
         <label>
           <span>Breeder pace</span>
           <select className="ctl" value={pace} onChange={(e) => setPace(e.target.value as typeof pace)}>
-            <option value="auto">Auto (as fast as the computer allows while the edge finder is off)</option>
+            <option value="auto">Auto (as fast as the cores allow without the screens stuttering)</option>
             <option value="gentle">Gentle (about 40 % of a core)</option>
             <option value="balanced">Balanced</option>
             <option value="full">Full (a whole core)</option>

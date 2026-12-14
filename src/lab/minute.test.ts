@@ -3,8 +3,7 @@
 // assumes hourly or 15-minute candles.
 import { describe, expect, it } from 'vitest';
 import { backtest, COSTS, costsFor, type StrategySpec } from './backtest';
-import { buildSpec, FLOW_DEFAULT, STRATEGIES, STYLE_MAP, type Flow } from './flow';
-import { Farm, PACES, paceIdOf } from './farm';
+import { buildSpec, FLOW_DEFAULT, STYLE_MAP, type Flow } from './flow';
 import { ctxOf, type Market } from './library';
 import { rngOf } from './ml';
 
@@ -30,8 +29,6 @@ describe('the 1-minute pace', () => {
     expect(s.tfH).toBeCloseTo(1 / 60, 9);
     expect(Math.round(s.years * 365)).toBe(30);
     expect(s.like).toBe('scalp15');
-    expect(paceIdOf('scalp1')).toBe('scalp');
-    expect(PACES.find((p) => p.id === 'scalp')!.styles).toContain('scalp1');
   });
 
   it('charges double slippage on 1-minute candles, and only there', () => {
@@ -55,17 +52,4 @@ describe('the 1-minute pace', () => {
     expect(total(doubled)).toBeGreaterThan(total(asIfDoubledTwice));
   });
 
-  it('every entry rule builds on it, and the edge finder breeds and tests on 1-minute candles', () => {
-    for (const st of STRATEGIES) {
-      const b = buildSpec({ ...FLOW_DEFAULT, style: 'scalp1', coins: 'BTC', strategies: [st.id], models: [], risks: [] });
-      expect(b.timeframe, st.id).toBe('1m');
-    }
-    const farm = new Farm({ coins: ['BTC', 'ETH'], styles: ['scalp1'] }, { seed: 5 });
-    farm.setMarkets({ '1m': [minuteMarket('BTC', 12_000, 7), minuteMarket('ETH', 12_000, 8)] });
-    for (let i = 0; i < 40; i++) farm.step();
-    const st = farm.state(true, '', '');
-    expect(st.tried).toBeGreaterThan(0);
-    expect(st.funnel.bred).toBeGreaterThan(0);
-    expect(st.error).toBeFalsy();
-  }, 120_000);
 });

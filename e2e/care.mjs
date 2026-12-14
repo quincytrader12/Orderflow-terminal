@@ -53,7 +53,7 @@ writeFileSync(
   sql.close();
 }
 
-const app = await electron.launch({ executablePath: require('electron'), args: ['.', '--no-sandbox'], env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' } });
+const app = await electron.launch({ executablePath: require('electron'), args: ['.', '--no-sandbox'], env: { ...process.env, NOVUS_USER_DATA: userData } });
 const open = async (page, panel, ws) => {
   await page.evaluate(([p, w]) => window.dispatchEvent(new CustomEvent('novus:open-panel', { detail: { panel: p, ws: w } })), [panel, ws]);
   await page.waitForTimeout(1500);

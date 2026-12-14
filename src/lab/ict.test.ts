@@ -118,42 +118,6 @@ describe('ICT', () => {
   });
 });
 
-describe('the edge finder breeds them, and shows what an edge is worth sized up', () => {
-  it('ICT and CRT blocks are drawn into new bots, beside the quant ones', async () => {
-    const { Farm, sizedUp } = await import('./farm');
-    const farm = new Farm({ coins: ['BTC', 'ETH'], styles: ['intraday', 'scalp'] }, { seed: 3 });
-    const t0 = Date.UTC(2025, 0, 1);
-    const walk = (seed: number) => {
-      let s = seed;
-      let p = 100;
-      return Array.from({ length: 3000 }, (_, i) => {
-        s = (s * 16807) % 2147483647;
-        const r = (s / 2147483647 - 0.5) * 0.01;
-        const o = p;
-        p *= 1 + r;
-        return { time: t0 + i * HOUR, open: o, high: Math.max(o, p) * 1.002, low: Math.min(o, p) * 0.998, close: p, volume: 100 };
-      });
-    };
-    farm.setMarkets({ '1h': [{ coin: 'BTC', tfH: 1, bars: walk(3), funding: null }, { coin: 'ETH', tfH: 1, bars: walk(5), funding: null }] } as never);
-    const seen = new Set<string>();
-    const models = new Set<string>();
-    for (let i = 0; i < 3000; i++) {
-      const f = farm.randomFlow();
-      if (!f) continue;
-      f.strategies.forEach((x) => seen.add(x));
-      f.models.forEach((x) => models.add(x));
-    }
-    for (const id of ['crt4', 'crtd', 'sweep', 'fvg', 'mss', 'judas', 'monday', 'crt4ny', 'crt-break', 'london-break', 'nyrev', 'ob', 'breaker', 'ote', 'eqhl', 'smt', 'insidebar', 'engulf', 'pinbar', 'nr7', 'round', 'spring']) expect(seen.has(id)).toBe(true);
-    for (const id of ['kz', 'pd', 'bias-day', 'kz-london', 'bias-yday']) expect(models.has(id)).toBe(true);
-    // a steady 9 % a year with a 0.8 % worst drop: 5× (the cap) for 45 % with a 4 % drop
-    const a = sizedUp(0.09, 0.008);
-    expect([a.lev, a.ret, a.maxDD].map((x) => Math.round(x * 1e9) / 1e9)).toEqual([5, 0.45, 0.04]);
-    // a jumpy 30 % with a 30 % drop: halved to a 15 % drop
-    const b = sizedUp(0.3, 0.3);
-    expect([b.lev, b.ret, b.maxDD].map((x) => Math.round(x * 1e9) / 1e9)).toEqual([0.5, 0.15, 0.15]);
-  });
-});
-
 describe('more ICT, Candle Range Theory and price action', () => {
   const t0 = Date.UTC(2026, 0, 5);
   it('CRT: the expansion style follows a close beyond the last candle; weekly and New York candles are their own ranges', () => {
@@ -336,7 +300,7 @@ describe('Smart Money Concepts and Wyckoff', () => {
     expect(at(SIGNAL_MAP.effort.compute(ctx(vol(bars(t0, [...flat(60), [99.8, 99.9, 99.2, 99.7]]))), { lookback: 24, v: 1.5 }))).toEqual([]);
   });
 
-  it('every new block is in the bot builder, cites its sources, says it is a practitioner method, runs fast, and is bred', async () => {
+  it('every new block is in the bot builder, cites its sources, says it is a practitioner method, and runs fast', () => {
     const ids = ['bos', 'choch', 'idm', 'sdzone', 'wysos', 'climax', 'effort'];
     for (const id of ids) {
       const sig = SIGNAL_MAP[id];
@@ -370,33 +334,10 @@ describe('Smart Money Concepts and Wyckoff', () => {
     }
     expect(performance.now() - started).toBeLessThan(8000);
     expect(fired).toBeGreaterThan(10);
-    // the edge finder draws them
-    const { Farm } = await import('./farm');
-    const farm = new Farm({ coins: ['BTC', 'ETH'], styles: ['intraday', 'scalp'] }, { seed: 5 });
-    const w = (seed: number) => {
-      let q = seed;
-      let px = 100;
-      return Array.from({ length: 3000 }, (_, i) => {
-        q = (q * 16807) % 2147483647;
-        const o = px;
-        px *= 1 + (q / 2147483647 - 0.5) * 0.01;
-        return { time: t0 + i * HOUR, open: o, high: Math.max(o, px) * 1.002, low: Math.min(o, px) * 0.998, close: px, volume: 100 + (q % 50) };
-      });
-    };
-    farm.setMarkets({ '1h': [{ coin: 'BTC', tfH: 1, bars: w(3), funding: null }, { coin: 'ETH', tfH: 1, bars: w(5), funding: null }] } as never);
-    const seen = new Set<string>();
-    const models = new Set<string>();
-    for (let i = 0; i < 3000; i++) {
-      const f = farm.randomFlow();
-      f?.strategies.forEach((x) => seen.add(x));
-      f?.models.forEach((x) => models.add(x));
-    }
-    for (const id of ['bos', 'choch', 'idm', 'sdzone', 'wysos', 'wylps', 'climax', 'effort']) expect(seen.has(id)).toBe(true);
-    expect(models.has('structure')).toBe(true);
   });
 });
 
-describe('the edge finder keeps its memory in bounds', () => {
+describe('the strategy library keeps its memory in bounds', () => {
   it('kept series stay under the budget, the least recently used going first, and are worked out again when needed', async () => {
     const { setCacheCap, cacheUse, releaseCtx } = await import('./library');
     setCacheCap(2_000_000);

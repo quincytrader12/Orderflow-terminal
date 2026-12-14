@@ -460,7 +460,7 @@ function BackupSettings() {
     <div className="ledger-settings" data-backup>
       <div className="section-title">Backup</div>
       <div className="muted" style={{ fontSize: 11, lineHeight: 1.5, marginBottom: 6 }}>
-        One file with everything: your keys (exchanges, Telegram, wallets), settings and layouts, the Strategy Lab and the edge finder's progress, deployed strategies, the crypto swarm's book and what it learned, the trade journal and the bots. Recorded tick history and downloaded candles are left out (they come back from the exchanges). It is locked with your password — <b>nobody can open it without the password, and the password cannot be recovered</b>. Keep the file and the password somewhere safe, apart from this computer.
+        One file with everything: your keys (exchanges, Telegram, wallets), settings and layouts, the Strategy Lab, the Bot Forge and the HFT desk, deployed strategies, the crypto swarm's book and what it learned, the trade journal and the bots. Recorded tick history and downloaded candles are left out (they come back from the exchanges). It is locked with your password — <b>nobody can open it without the password, and the password cannot be recovered</b>. Keep the file and the password somewhere safe, apart from this computer.
       </div>
       <div className="form-row">
         <span>Backup password</span>

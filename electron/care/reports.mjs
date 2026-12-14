@@ -52,9 +52,6 @@ export function problemsOf(s) {
       if (c.feed !== 'open') out.push({ key: `feed:${c.coin}`, after: 5 * 60_000, text: `No live prices for <b>${e(c.coin)}</b> (${e(c.feed ?? 'no feed')}${c.feedError ? `: ${e(String(c.feedError).slice(0, 120))}` : ''}). The swarm cannot trade it until the feed is back; it keeps reconnecting.` });
   for (const m of sw?.mismatch ?? []) out.push({ key: `pos:${m.key}`, after: 0, text: `⚖️ ${e(m.text)}` });
   if (sw?.running && sw.book?.pausedUntil > s.now) out.push({ key: 'swarm-paused', after: 0, info: true, text: `The swarm's risk rules have <b>paused new trades until ${clock(sw.book.pausedUntil)}</b> (a daily loss limit or a losing streak). Open trades are still managed.` });
-  const f = s.farm;
-  if (f?.wanted && !f.running && !f.starting) out.push({ key: 'farm-down', after: 15 * 60_000, text: `The edge finder is <b>not running</b>${f.error ? ` (${e(String(f.error).slice(0, 140))})` : ''}. It restarts itself; if this stays, open FARM and press Start.` });
-  if (f?.running && f.data && f.data.ok === false) out.push({ key: 'farm-data', after: 6 * HOUR, text: `The edge finder's candles are <b>out of date</b> (last good download ${f.data.lastOkAt ? ago(s.now - f.data.lastOkAt) : 'never'}). It keeps trying every exchange, and keeps testing on what it has.` });
   if (s.screen && s.screen !== 'ok') out.push({ key: 'screen', after: 2 * 60_000, text: s.screen === 'gone' ? 'The terminal\'s window <b>crashed</b>. Trading goes on in the background; open Novus Ordo to bring the window back.' : 'The terminal\'s window has <b>stopped responding</b>. Trading goes on in the background.' });
   for (const err of s.errors ?? []) out.push({ key: `err:${err.key}`, after: 0, text: `⛔ ${e(err.text)}` });
   return out;
@@ -64,7 +61,6 @@ export function problemsOf(s) {
 export function dailyText(s) {
   const probs = s.problems ?? [];
   const sw = s.swarm;
-  const f = s.farm;
   const eq = sw?.equity;
   const d = s.equityDayAgo;
   const change = Number.isFinite(eq) && Number.isFinite(d) && d > 0 ? eq - d : null;
@@ -93,15 +89,6 @@ export function dailyText(s) {
         : 'No trades closed.',
     ]),
     health.length ? section(`🧭 Deployed strategies — ${health.length}`, Object.entries(hc).map(([k, v]) => `${DOT[k]} ${v} ${HEALTH_WORDS[k]}`)) : null,
-    f
-      ? section(`🔬 Edge finder — ${f.running ? 'running' : f.wanted ? 'starting' : 'stopped'}`, [
-          table([
-            ['Bots tried', n(f.tried)],
-            ['Survivors', String(f.survivors ?? 0)],
-            ...(f.data ? [['Data', f.data.ok ? 'up to date' : `out of date${f.data.lastOkAt ? ` (${ago(s.now - f.data.lastOkAt)})` : ''}`]] : []),
-          ]),
-        ])
-      : null,
     bots.length ? section('⚙️ Bots', bots.map((b) => `• ${e(b.name)} · ${b.mode === 'live' ? 'live' : 'paper'}${b.feed && b.feed !== 'open' ? ` · feed ${e(b.feed)}` : ''}`)) : null,
     sw?.coins?.length ? section('📡 Prices', [sw.coins.map((c) => `${e(c.coin)} ${c.feed === 'open' ? '✅' : '❌'}`).join('   ')]) : null,
     note(`Next check-in ${s.nextAt ? `${dayName(s.nextAt)} at ${clock(s.nextAt)}` : 'tomorrow'}. You will hear sooner if anything stops.`),
@@ -115,7 +102,7 @@ export function warningText(p, s) {
   return p.info ? card([head('ℹ️', 'For your information', clock(s.now)), p.text]) : card([head('⚠️', 'Novus Ordo needs a look', clock(s.now)), p.text]);
 }
 export function clearedText(keys, s) {
-  const what = { 'swarm-stopped': 'the crypto swarm is running again', 'farm-down': 'the edge finder is running again', 'farm-data': "the edge finder's candles are up to date again", screen: 'the window is responding again' };
+  const what = { 'swarm-stopped': 'the crypto swarm is running again', screen: 'the window is responding again' };
   const words = keys.map((k) => what[k] ?? (k.startsWith('feed:') ? `prices for ${k.slice(5)} are back` : null)).filter(Boolean);
   return words.length ? card([head('✅', 'Back to normal', clock(s.now)), bullets(words.map((w) => `${w[0].toUpperCase()}${w.slice(1)}`)).join('\n')]) : '';
 }
@@ -158,7 +145,7 @@ export function healthText(h) {
 
 /**
  * The weekly report card.
- * @param s {{ now, from, rows, health, equityStart, equityNow, mode, costs, farm, farmWeek }}
+ * @param s {{ now, from, rows, health, equityStart, equityNow, mode, costs }}
  */
 export function weeklyText(s) {
   const rows = s.rows ?? [];
@@ -197,8 +184,6 @@ export function weeklyText(s) {
       const mark = exp === null ? '' : got >= exp - 0.15 ? ' ✓' : got >= 0 ? ' ↓' : ' ✗';
       return [`${AGENT[name] ?? name}${mark}`, `${a.n}`, signedR(got), exp === null ? '—' : signedR(exp)];
     });
-  const f = s.farm;
-  const tops = f ? (f.tops ?? []).map((b) => (b.rows?.[0] ? `<b>${e(b.name ?? b.id)}:</b> ${e(b.rows[0].name.split(' · ')[0])}` : null)).filter(Boolean) : [];
   let bestWorst = null;
   if (rows.length >= 2) {
     const best = rows.reduce((a, b) => (b.pnl > a.pnl ? b : a));
@@ -234,7 +219,6 @@ export function weeklyText(s) {
       : null,
     ...extras,
     bestWorst,
-    f ? section('🔬 Edge finder', [table([['Bots tried', s.farmWeek !== null && s.farmWeek !== undefined ? `${n(s.farmWeek)} this week` : n(f.tried)], ['Survivors', String(f.survivors ?? 0)]]), ...(tops.length ? ['Best of each pace:', ...bullets(tops)] : [])]) : null,
     s.costs ? section('💸 Real trading costs', [e(s.costs.why)]) : null,
     fine('Paper trades are practice on real prices; live trades are real money. Nothing here is a reason to change anything by itself — the decisions stay yours.'),
   ]);

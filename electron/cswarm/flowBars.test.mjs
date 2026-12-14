@@ -1,8 +1,6 @@
 // The 10-second order-flow candles: built from trades, quiet stretches flat, stretches not covered left out.
 import { describe, expect, it } from 'vitest';
 import { FLOW_MS, FlowBars, flowFromTrades, joinFlow } from './flowBars.mjs';
-import { packMarkets } from '../lab/lab.mjs';
-import { unpack } from '../lab/farmLoop.mjs';
 
 const T0 = 1_700_000_000_000 - (1_700_000_000_000 % FLOW_MS);
 
@@ -58,15 +56,5 @@ describe('flowFromTrades (the recorded trades) and joinFlow', () => {
     const b = [{ time: 2, close: 20 }, { time: 3, close: 3 }];
     expect(joinFlow(a, b).map((x) => x.close)).toEqual([1, 20, 3]);
     expect(joinFlow([], b)).toBe(b);
-  });
-  it('travel to the edge finder packed seven numbers a candle, buying included', () => {
-    const packed = Float64Array.from([T0, 1, 2, 0.5, 1.5, 10, 7, T0 + FLOW_MS, 1.5, 1.6, 1.4, 1.5, 4, 1]);
-    const { markets, transfer } = packMarkets({ '10s': [{ coin: 'BTC', tfH: FLOW_MS / 3_600_000, packed, w: 7 }] });
-    expect(transfer.length).toBe(1);
-    expect(markets['10s'][0].packed).not.toBe(packed);
-    const bars = unpack(markets['10s'][0].packed, 7);
-    expect(bars[0]).toEqual({ time: T0, open: 1, high: 2, low: 0.5, close: 1.5, volume: 10, buyVol: 7 });
-    expect(bars[1].buyVol).toBe(1);
-    expect(unpack(Float64Array.from([T0, 1, 1, 1, 1, 1]))[0].buyVol).toBeUndefined();
   });
 });

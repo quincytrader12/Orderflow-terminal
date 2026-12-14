@@ -20,7 +20,7 @@ const expect = (cond, msg) => {
   console.error(`  ${cond ? '✓' : '✗'} ${msg}`);
 };
 await seedDesktopLedger(userData);
-const app = await electron.launch({ executablePath: require('electron'), args: ['.', '--no-sandbox'], env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1' } });
+const app = await electron.launch({ executablePath: require('electron'), args: ['.', '--no-sandbox'], env: { ...process.env, NOVUS_USER_DATA: userData } });
 try {
   const page = await terminalWindow(app);
   await unlock(page);

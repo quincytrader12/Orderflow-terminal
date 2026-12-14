@@ -111,7 +111,7 @@ export function AccountsPanel({ config: c, setConfig }: PanelProps<AccountsConfi
             Connect an exchange (Binance, Coinbase, Bybit, OKX…) to see balances, positions and orders.
             <div style={{ marginTop: 10 }}>
               <button className="btn" onClick={openConnections}>
-                🔌 Connect an exchange
+                Connect an exchange
               </button>
             </div>
           </Empty>

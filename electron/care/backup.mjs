@@ -4,7 +4,7 @@
 // In it: your keys (exchanges, Telegram, wallets — the vault on this computer
 // is locked to this computer, so they are re-encrypted with your backup
 // password), your settings and layouts, the Strategy Lab (its research, the
-// strategies you deployed, the edge finder's survivors and progress), the
+// strategies you deployed and the Lab's progress), the
 // crypto swarm's book and what its forest learned, the trade journal, the bots
 // and their trade log. Not in it: the recorded tick history and downloaded
 // candles (they come back from the exchanges).

@@ -162,3 +162,77 @@ export function inSilverBullet(t) {
 }
 
 export const KZ_WORD = { any: 'any time', london: 'the London killzone', ny: 'the New York killzone', londonNy: 'the London and New York killzones', pm: 'the New York PM session', all: 'the killzones' };
+
+/**
+ * ICT's macros: the 20–30 minute windows New York time when the algorithm is said to seek liquidity or
+ * rebalance a gap (2:33–3:00 and 4:03–4:30 London; 8:50–9:10, 9:50–10:10, 10:50–11:10, 11:50–12:10
+ * New York AM; 13:10–13:40 and 15:15–15:45 PM).
+ */
+export const MACROS = {
+  london: [
+    [153, 180],
+    [243, 270],
+  ],
+  am: [
+    [530, 550],
+    [590, 610],
+    [650, 670],
+    [710, 730],
+  ],
+  pm: [
+    [790, 820],
+    [915, 945],
+  ],
+};
+MACROS.all = [...MACROS.london, ...MACROS.am, ...MACROS.pm];
+
+/** is t inside a macro of the set ('all', 'london', 'am', 'pm') */
+export function inMacro(t, set = 'all') {
+  const m = ny(t).min;
+  return (MACROS[set] ?? MACROS.all).some((z) => m >= z[0] && m < z[1]);
+}
+
+/**
+ * Session windows tracked minute by minute: [clock, start minute of the day, length in minutes].
+ *   opening ranges   New York 9:30 (the stock open), London 3:00 New York (8:00 London), midnight New
+ *                    York (ICT's day open), 00:00 UTC (crypto's daily candle): 5, 15, 30, 60 minutes
+ *   asia             20:00–24:00 New York, the Asian range
+ *   cbdr             14:00–20:00 New York, ICT's central bank dealers range
+ *   flout            14:00–24:00 New York, the CBDR and the Asian range together
+ *   venom            8:00–9:30 New York, the range before the open the Venom model raids
+ *   k17 … k13        the 4-hour candles on the New York 17:00 grid (5 pm, 9 pm, 1 am, 5 am, 9 am, 1 pm):
+ *                    the candles the CRT 1 am / 5 am / 9 am models read
+ *   utcDay           the UTC day (crypto's daily and Monday candles)
+ */
+export const WINDOWS = {
+  'ny930·5': ['ny', 570, 5],
+  'ny930·15': ['ny', 570, 15],
+  'ny930·30': ['ny', 570, 30],
+  'ny930·60': ['ny', 570, 60],
+  'ldn·5': ['ny', 180, 5],
+  'ldn·15': ['ny', 180, 15],
+  'ldn·30': ['ny', 180, 30],
+  'ldn·60': ['ny', 180, 60],
+  'mid·5': ['ny', 0, 5],
+  'mid·15': ['ny', 0, 15],
+  'mid·30': ['ny', 0, 30],
+  'mid·60': ['ny', 0, 60],
+  'utc·5': ['utc', 0, 5],
+  'utc·15': ['utc', 0, 15],
+  'utc·30': ['utc', 0, 30],
+  'utc·60': ['utc', 0, 60],
+  asia: ['ny', 1200, 240],
+  cbdr: ['ny', 840, 360],
+  flout: ['ny', 840, 600],
+  venom: ['ny', 480, 90],
+  k17: ['ny', 1020, 240],
+  k21: ['ny', 1260, 240],
+  k1: ['ny', 60, 240],
+  k5: ['ny', 300, 240],
+  k9: ['ny', 540, 240],
+  k13: ['ny', 780, 240],
+  utcDay: ['utc', 0, 1440],
+};
+export const WINDOW_IDS = Object.keys(WINDOWS);
+/** the 4-hour candle after each (CRT: C1 → C2) */
+export const K_NEXT = { k17: 'k21', k21: 'k1', k1: 'k5', k5: 'k9', k9: 'k13', k13: 'k17' };

@@ -87,7 +87,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       <div className="hft-bar">
         <span className={`farm-dot ${b.on && !b.paused ? "on" : ""}`} />
         <div className="farm-title">
-          <b>🤖 Bot Forge</b>
+          <b className="desk-name">BOT FORGE</b>
           <span className="muted">
             {s.cfg.on === false
               ? "Off"
@@ -136,7 +136,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       <MemGauge />
       {explain && (
         <p className="muted hft-explain">
-          Each bot is one trade model from the concepts you named — Candle Range Theory, the ICT 2022 model, Silver Bullet, Power of Three, OTE, order blocks and breakers, inversion gaps, turtle soup, SMT divergence, Quarterly Theory — with its own timeframes, killzone, bias filter, stop and target. The breeder tries thousands, each on several coins at once with the same settings. Any bot that shows signs of life — it passed parameter optimisation — goes straight on paper on Hyperliquid's live minutes with the same code, while the rest of the gauntlet keeps scoring it: profit on data it never saw, steady across the months, still positive at worse fills, better than random entries, its neighbours in profit too, and — for the last step — a walk-forward test, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. It is dropped only if it stops passing parameter optimisation on the newest data. A bot is offered to you for live only when its paper record confirms its test.
+          Each bot is one of 34 trade models from five schools — ICT (2022 model, Silver Bullet, Power of Three, OTE, breakers and unicorns, inversion gaps, turtle soup, SMT, the first presented FVG, opening-range raids and the Venom model, macros, the market maker buy and sell models, CBDR deviations, weekly profiles, balanced price ranges, CME opening gaps), SMC (order blocks with inducement, change of character at extreme and decisional blocks, mitigation blocks, quasimodo, SR flips, supply and demand, Wyckoff springs, rejection blocks), CRT (the range candle at any timeframe, the 1 am / 5 am / 9 am models, daily and weekly CRT, the Monday model), Quarterly Theory, and opening range breakouts (the classic ORB on every session open and the Asian range, the first-candle ORB, Crabel and Williams volatility breakouts with NR4 / NR7 days, Fisher's ACD) — with its own timeframes, killzone, bias filter, stop and target. The breeder tries thousands, each on several coins at once with the same settings. Any bot that shows signs of life — it passed parameter optimisation — goes straight on paper on Hyperliquid's live minutes with the same code, while the rest of the gauntlet keeps scoring it: profit on data it never saw, steady across the months, still positive at worse fills, better than random entries, its neighbours in profit too, and — for the last step — a walk-forward test, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. It is dropped only if it stops passing parameter optimisation on the newest data. A bot is offered to you for live only when its paper record confirms its test.
         </p>
       )}
       <h4 className="hft-h">The gauntlet</h4>
@@ -236,12 +236,22 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
   );
 }
 
+/** the schools the models come from, in the order the desk shows them */
+const SCHOOLS: [string, string][] = [
+  ["ICT", "Inner Circle Trader"],
+  ["SMC", "Smart money concepts"],
+  ["CRT", "Candle range theory"],
+  ["QT", "Quarterly theory"],
+  ["ORB", "Opening range breakouts"],
+];
+
 /** the breeder's islands: one per model, how many tried, how many passed training, the best fitness */
 function Islands({ s }: { s: ForgeView }) {
   const [style, setStyle] = useState<"scalp" | "intraday">("scalp");
   const rows = s.breeder.islands[style] ?? [];
   if (!rows.length && !(s.breeder.islands.intraday ?? []).length) return null;
   const name = (id: string) => s.models.find((m) => m.id === id)?.title ?? id;
+  const school = (id: string) => s.models.find((m) => m.id === id)?.school;
   return (
     <div className="forge-islands" data-forge-islands>
       <div className="hft-found-bar">
@@ -254,15 +264,31 @@ function Islands({ s }: { s: ForgeView }) {
           ))}
         </div>
       </div>
-      <div className="forge-island-grid">
-        {rows.map((r) => (
-          <div key={r.model} className={`forge-island${r.passed > 0 ? " on" : ""}`} title={`${name(r.model)}: ${r.tried} tried, ${r.passed} passed training; best training fitness ${f(r.best, 2)}`}>
-            <span className="forge-island-k">{name(r.model)}</span>
-            <b className="mono">{r.tried.toLocaleString("en-US")}</b>
-            <span className={`mono${r.passed ? " pass" : ""}`}>{r.passed} passed</span>
+      {SCHOOLS.map(([id, word]) => {
+        const list = rows.filter((r) => (school(r.model) ?? "ICT") === id);
+        if (!list.length) return null;
+        const passed = list.reduce((a, r) => a + r.passed, 0);
+        return (
+          <div key={id} className="forge-school" data-forge-school={id}>
+            <div className="forge-school-h">
+              <span className="forge-school-code">{id}</span>
+              <span className="forge-school-word">{word}</span>
+              <span className="mono muted">
+                {list.length} models · {passed} passed
+              </span>
+            </div>
+            <div className="forge-island-grid">
+              {list.map((r) => (
+                <div key={r.model} className={`forge-island${r.passed > 0 ? " on" : ""}`} title={`${name(r.model)}: ${r.tried} tried, ${r.passed} passed training; best training fitness ${f(r.best, 2)}`}>
+                  <span className="forge-island-k">{name(r.model)}</span>
+                  <b className="mono">{r.tried.toLocaleString("en-US")}</b>
+                  <span className={`mono${r.passed ? " pass" : ""}`}>{r.passed} passed</span>
+                </div>
+              ))}
+            </div>
           </div>
-        ))}
-      </div>
+        );
+      })}
     </div>
   );
 }
@@ -708,7 +734,7 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
     </label>
   );
   return (
-    <Popover label="⚙ Forge settings" title="The basket, the breeder, the paper desk and the live gate" align="right">
+    <Popover label="Settings" title="The basket, the breeder, the paper desk and the live gate" align="right">
       <div className="farm-settings hft-settings" data-forge-settings>
         <label className="check">
           <input type="checkbox" checked={on} onChange={(e) => setOn(e.target.checked)} /> The Forge is on (candles, paper bots)

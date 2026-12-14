@@ -5,7 +5,7 @@
 // filled — latency and the spread included. Fees are the exchange's own, when
 // it reports them; otherwise the assumed rate is all there is.
 //
-// The Strategy Lab and the edge finder test with these numbers once there are
+// The Strategy Lab tests with these numbers once there are
 // enough live trades — but never cheaper than their own assumption: a few lucky
 // fills do not make every future test rosier.
 
