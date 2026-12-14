@@ -1,7 +1,7 @@
 // Novus Ordo desktop shell (Electron main process).
-import { app, BrowserWindow, clipboard, crashReporter, dialog, globalShortcut, ipcMain, Menu, powerMonitor, powerSaveBlocker, safeStorage, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, crashReporter, dialog, globalShortcut, ipcMain, Menu, net, powerMonitor, powerSaveBlocker, safeStorage, screen, shell } from 'electron';
 import { card as tgCard, head as tgHead, note as tgNote } from '../src/shared/tgcard.ts';
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { basename, dirname, join, sep } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -12,6 +12,7 @@ import { HftDesk } from './hft/desk.mjs';
 import { readyText, trialText, tapText, dailyText } from './hft/readyCard.mjs';
 import { LabService } from './lab/lab.mjs';
 import { ForgeDesk } from './forge/forge.mjs';
+import { Calendar, refreshCalendar, setNews } from './forge/news.mjs';
 import { readyText as forgeReadyText, trialText as forgeTrialText, dailyText as forgeDailyText, tapText as forgeTapText, statusText as forgeStatusText } from './forge/cards.mjs';
 import { govern as memGovern, split as memSplit } from './memGov.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
@@ -328,6 +329,54 @@ let lab;
 let hft = null;
 /** the Bot Forge (electron/forge): ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live only when you say */
 let forge = null;
+/** the economic calendar (electron/forge/news.mjs): the Calendar panel and the Forge's news filter read it */
+let calendar = null;
+let calBusy = null;
+const calendarOf = () => {
+  if (!calendar) {
+    const dir = join(app.getPath('userData'), 'forge');
+    mkdirSync(dir, { recursive: true });
+    calendar = new Calendar(join(dir, 'calendar.json'));
+    setNews(calendar.book());
+  }
+  return calendar;
+};
+/** a public page's body through Chromium's network stack (the system proxy applies) */
+async function calFetchText(url) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 20_000);
+  try {
+    const res = await net.fetch(httpsOnly(url), { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return await res.text();
+  } finally {
+    clearTimeout(t);
+  }
+}
+/** read the calendar's sources when due (ForexFactory every four hours, the Fed daily; `force`: the panel's button) */
+function refreshCal(force = false) {
+  if (calBusy) return calBusy;
+  const cal = calendarOf();
+  calBusy = refreshCalendar(cal, calFetchText, Date.now(), { force })
+    .then((changed) => {
+      if (changed) {
+        setNews(cal.book());
+        const st = cal.status();
+        log('info', `Economic calendar: ${st.events} events, ${st.fomc} FOMC decisions${st.next ? ` — next high-impact US: ${st.next.title}` : ''}`);
+        for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send('calendar:changed', st);
+      }
+      if (cal.error) log('warn', `Economic calendar: ${cal.error}`);
+      return changed;
+    })
+    .catch((err) => {
+      log('warn', 'Economic calendar failed', err);
+      return false;
+    })
+    .finally(() => {
+      calBusy = null;
+    });
+  return calBusy;
+}
 /** the memory governor's state (memGov.mjs) */
 let memGov = { st: {}, last: null };
 let screens = null;
@@ -1022,6 +1071,13 @@ function registerIpc() {
   handle('hft:kill', () => desk().kill());
   handle('hft:chart', (_e, id, minutes) => desk().chart(String(id), Number(minutes) || 30));
   handle('hft:resetKill', () => desk().resetKill());
+  // the economic calendar
+  handle('calendar:view', () => calendarOf().view());
+  handle('calendar:refresh', async () => {
+    await refreshCal(true);
+    return calendarOf().view();
+  });
+  handle('calendar:openFolder', () => shell.openPath(dirname(calendarOf().file)));
   // the Bot Forge
   const fg = () => {
     if (!forge) throw new Error('the Bot Forge starts about two minutes after the app');
@@ -1926,6 +1982,9 @@ app.whenReady().then(async () => {
     ]),
   );
   registerIpc();
+  // the economic calendar: read soon after start, then every quarter hour (refreshCalendar keeps each source's pace)
+  setTimeout(() => void refreshCal(), 8000).unref?.();
+  setInterval(() => void refreshCal(), 15 * 60_000).unref?.();
   // the window first, everything heavy after it
   say('main window', 'opening the terminal');
   createWindow();
@@ -2161,6 +2220,9 @@ app.whenReady().then(async () => {
               // Hyperliquid keeps one position a coin: the Forge keeps off what the HFT desk or the swarm holds live
               othersHold: (coin) => !!hft?.holdsLive?.(coin) || (cswarm?.mode === 'live' && !!cswarm.openOn(coin)),
               secretOf: () => cswarm?.secretId ?? '',
+              // the app's economic calendar behind the news filter (read by refreshCal)
+              calendar: calendarOf(),
+              fetchText: calFetchText,
               onReady: async (info) => {
                 const sent = await hftPhone(forgeReadyText(info), info.keyboard, 'Forge ready-for-live');
                 log('info', `Bot Forge: "${info.d.name}" is confirmed${sent ? ' — sent to Telegram' : ' — no Telegram bot to tell (set one up on the Telegram panel)'}`);

@@ -1000,12 +1000,36 @@ export interface ForgeView {
   };
   feeds: Record<string, { state: string; error: string | null; last: number; lastT: number }>;
   history: { busy: boolean; coins: Record<string, { state: string; rows: number; error: string | null; at: number; first?: number; last?: number }> };
+  /** the economic calendar behind the news filter (electron/forge/news.mjs) */
+  news?: { events: number; fomc: number; since: number | null; weeks: number; ffEvents: number; next: { t: number; title: string; ccy: string } | null; ffAt: number | null; fomcAt: number | null; error: string | null };
   live: { open: { id: string; name: string; coin: string; dir: number; state: string; entry: number; stop: number; target: number; size: number; riskUsd: number; at: number; error: string | null }[]; day: { day: string; lossUsd: number; trades: number; usd: number } };
   notes: { at: number; text: string; level: string }[];
   stages: { id: string; word: string }[];
   models: { id: string; name: string; title: string; school?: string; source: string }[];
   confirm: { scalp: { trades: number; hours: number }; intraday: { trades: number; hours: number }; pf: number; t: number; keep: number; stage: string };
   minTrades: { scalp: number; intraday: number };
+}
+/** one scheduled release in the economic calendar (electron/forge/news.mjs) */
+export interface CalendarEvent {
+  t: number;
+  ccy: string;
+  impact: string;
+  title: string;
+  /** 'ff' ForexFactory, 'fed' the Federal Reserve's FOMC calendar */
+  src: string;
+  fc?: string;
+  prev?: string;
+  /** the news-filter levels it counts at: 'fomc', 'high', 'major' */
+  levels: string[];
+}
+export interface CalendarView {
+  now: number;
+  file: string;
+  size: number;
+  status: NonNullable<ForgeView['news']>;
+  cover: [number, number][];
+  sources: { id: string; name: string; url: string; every: number; at: number | null; events: number; what: string }[];
+  events: CalendarEvent[];
 }
 /** the memory gauge (electron/memGov.mjs) */
 export interface MemState {
@@ -1173,6 +1197,13 @@ export interface NovusApi {
     onTrain(fn: (m: { progress: number }) => void): () => void;
     onStatus(fn: (s: AmtSnapshot) => void): () => void;
     onEvent(fn: (e: AmtEvent) => void): () => void;
+  };
+  calendar: {
+    view(): Promise<CalendarView>;
+    /** read the sources now (at most once every five minutes each) */
+    refresh(): Promise<CalendarView>;
+    openFolder(): Promise<string>;
+    onChanged(fn: (s: NonNullable<ForgeView['news']>) => void): () => void;
   };
   db: {
     info(): Promise<DbInfo>;

@@ -40,6 +40,7 @@ import { KZ_IDS } from './time.mjs';
 import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES, barAt } from './schools.mjs';
 import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
 import { MORE3_MODELS, MORE3_DECIDE, more3Words, MORE3_OWN_TARGET, MORE3_SOURCES } from './schools3.mjs';
+import { NEWS_LEVELS, NEWS_WORD, currentNews } from './news.mjs';
 
 const MIN = 60_000;
 
@@ -59,6 +60,9 @@ const COMMON = {
   ttl: [2, 4, 8, 12],
   minStop: [6, 10, 15, 25],
   wknd: [true, false],
+  // the economic calendar (news.mjs): no new entries within nwin minutes of an event of that level
+  news: NEWS_LEVELS,
+  nwin: [15, 30, 60],
 };
 const HOLD = { scalp: [15, 30, 60, 120, 240], intraday: [120, 240, 480, 960, 1440] };
 const LIQ = ['any', 'session', 'swing', 'eq'];
@@ -177,6 +181,8 @@ export class Bot {
     // models with their own clock (the Silver Bullet hours, the opening ranges, the CRT candles) skip the killzone gene
     if (g.kz !== 'any' && !MODELS[this.model]?.ownTime && !e.inKz(g.kz)) return null;
     if (g.bias !== 'none' && e.bias(g.bias) !== o.dir) return null;
+    // bots bred before the news genes have none: off
+    if (g.news && g.news !== 'off' && (e.news ?? currentNews()).blocks(ev.t, g.news, g.nwin ?? 30)) return null;
     return finish(e, g, o);
   }
 }
@@ -551,6 +557,7 @@ export function describe(model, g) {
   }
   if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
+  if (NEWS_WORD[g.news]) out.push(`${NEWS_WORD[g.news]} (±${g.nwin ?? 30}m)`);
   if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);

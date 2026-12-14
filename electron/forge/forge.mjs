@@ -23,10 +23,24 @@ import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.m
 import { mergeBars, readRows, barsFile, pairOf } from './bars.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
+import { Calendar, refreshCalendar, setNews } from './news.mjs';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
+
+/** a public page's body (20 s limit) */
+async function defaultFetchText(url) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 20_000);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal, headers: { Accept: 'application/json, text/html;q=0.9, */*;q=0.5' } });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return await res.text();
+  } finally {
+    clearTimeout(t);
+  }
+}
 
 export const FORGE_DEFAULTS = {
   on: true,
@@ -112,8 +126,10 @@ export class ForgeDesk {
    * @param o.makeWorker () => Worker running forgeWorker.mjs
    * @param o.othersHold (coin) => true when the HFT desk or the swarm holds or is entering a live position there
    * @param o.secretOf () => the Hyperliquid key id to trade with
+   * @param o.fetchText (url) => the body of a public page (the economic calendar)
+   * @param o.calendar the app's economic calendar (news.mjs), when the app keeps it; else the desk keeps its own
    */
-  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, othersHold = () => false, secretOf = () => '', onReady = () => {}, onTrial = () => {}, onDaily = () => {}, onTrade = () => {}, live = null } = {}) {
+  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, othersHold = () => false, secretOf = () => '', onReady = () => {}, onTrial = () => {}, onDaily = () => {}, onTrade = () => {}, live = null, fetchText = defaultFetchText, calendar = null } = {}) {
     this.ccxt = ccxt;
     this.dir = dir;
     this.barsDir = join(dir, 'bars');
@@ -128,6 +144,12 @@ export class ForgeDesk {
     this.onDaily = onDaily;
     this.onTrade = onTrade;
     mkdirSync(this.barsDir, { recursive: true });
+    // the economic calendar behind the news filter, shared with the breeder thread through its file
+    this.fetchText = fetchText;
+    this.calendar = calendar ?? new Calendar(join(dir, 'calendar.json'));
+    this.ownCalendar = !calendar;
+    this.calFile = this.calendar.file;
+    setNews(this.calendar.book());
     const s = this.load();
     this.cfg = { ...FORGE_DEFAULTS, ...(s.cfg ?? {}), gate: { ...FORGE_DEFAULTS.gate, ...(s.cfg?.gate ?? {}) }, basket: { ...FORGE_DEFAULTS.basket, ...(s.cfg?.basket ?? {}) }, costs: { ...FORGE_DEFAULTS.costs, ...(s.cfg?.costs ?? {}) } };
     // v2: the paper desk loads every bot with signs of life (48 places, not the old 12)
@@ -248,6 +270,11 @@ export class ForgeDesk {
     // history: the basket's candles, and Hyperliquid's own candles over any gap in the live minutes
     every(10 * MIN, () => this.topUp());
     every(30 * MIN, () => this.flushAll());
+    // the calendar: ForexFactory's week every four hours, the Fed's meetings daily (refreshCalendar keeps the pace)
+    if (this.ownCalendar) {
+      every(15 * MIN, () => this.refreshNews());
+      setTimeout(() => void this.refreshNews(), 5000).unref?.();
+    }
     setTimeout(() => void this.topUp().catch((err) => this.log('warn', 'Forge history failed', err)), 3000).unref?.();
     if (this.cfg.breed) setTimeout(() => this.startBreeder(), 20_000).unref?.();
   }
@@ -264,11 +291,30 @@ export class ForgeDesk {
     this.started = false;
   }
 
+  async refreshNews() {
+    if (!this.fetchText || this.newsBusy) return;
+    this.newsBusy = true;
+    try {
+      const had = this.calendar.error;
+      if (await refreshCalendar(this.calendar, this.fetchText, this.now())) {
+        setNews(this.calendar.book());
+        const st = this.calendar.status(this.now());
+        this.say(`economic calendar: ${st.events} events (${st.fomc} FOMC decisions)${st.next ? ` — next high-impact US: ${st.next.title}` : ''}`);
+      }
+      if (this.calendar.error && this.calendar.error !== had) this.say(`economic calendar: ${this.calendar.error} — trying again in 30 minutes`, 'warn');
+    } catch (err) {
+      this.log('warn', 'Forge calendar failed', err);
+    } finally {
+      this.newsBusy = false;
+    }
+  }
+
   // ----- the breeder thread
 
   workerCfg() {
     return {
       dir: this.barsDir,
+      calendar: this.calFile,
       basket: Object.fromEntries((this.cfg.styles ?? []).map((s) => [s, this.cfg.basket[s] ?? []])),
       styles: this.cfg.styles,
       days: this.cfg.days,
@@ -1240,6 +1286,7 @@ export class ForgeDesk {
       breeder: { on: !!this.worker, note: this.workerNote, pace: this.workerPace ?? this.cfg.pace, paused: this.pausedBy ?? null, heap: this.workerHeap, stats: this.stats, islands: this.summary },
       feeds: Object.fromEntries([...this.feeds.entries()].map(([c, f]) => [c, { state: f.state, error: f.error, last: f.last, lastT: f.lastT }])),
       history: { busy: this.history.busy, coins: this.history.coins },
+      news: this.calendar.status(this.now()),
       live: { open: liveOpen, day: this.liveDay },
       notes: this.notes.slice(-30),
       stages: STAGES.map((s) => ({ id: s, word: STAGE_WORD[s] })),

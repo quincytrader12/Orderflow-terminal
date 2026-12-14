@@ -22,6 +22,7 @@ import { TradeJournal, TRADE_JOURNAL_DEFAULTS } from './TradeJournal';
 import { LiquidityHeatmap, HEATMAP_DEFAULTS } from './LiquidityHeatmap';
 import { Liquidations, LIQ_DEFAULTS } from './Liquidations';
 import { NewsFeed, NEWS_DEFAULTS } from './NewsFeed';
+import { EconomicCalendar, ECOCAL_DEFAULTS } from './EconomicCalendar';
 import { OpenInterest, OI_DEFAULTS } from './OpenInterest';
 import { OptionsFlow, OPTIONS_DEFAULTS } from './OptionsFlow';
 import { Orderbook, ORDERBOOK_DEFAULTS } from './Orderbook';
@@ -110,6 +111,7 @@ export const PANELS: PanelDef[] = [
   { id: 'watchlist', title: 'Watchlist', category: 'Market', component: Watchlist, defaults: { ...WATCHLIST_DEFAULTS }, description: 'Prices for any symbol on any supported venue.' },
   { id: 'yahoo', title: 'Yahoo Finance', category: 'Market', component: YahooPanel, defaults: { ...YAHOO_DEFAULTS }, description: 'Stocks, indices, futures, FX and crypto from Yahoo Finance: quote board, search and candles.' },
   { id: 'news', title: 'News', category: 'Market', component: NewsFeed, defaults: { ...NEWS_DEFAULTS }, description: 'Real-time headlines (Tree of Alpha) filtered by coin.' },
+  { id: 'ecocal', title: 'Economic Calendar', category: 'Market', component: EconomicCalendar, defaults: { ...ECOCAL_DEFAULTS }, description: 'Scheduled macro releases — CPI, jobs, PPI, retail sales, GDP, PCE, FOMC — with impact, forecast, previous and a countdown; the Bot Forge news filter state; where the calendar is stored and each source’s last read (ForexFactory weekly calendar, Federal Reserve FOMC calendar).' },
   { id: 'ticket', title: 'Order Ticket', category: 'Account', component: OrderTicket, defaults: { ...TICKET_DEFAULTS }, description: 'Place market, limit, stop and stop-limit orders on any CCXT exchange, with value cap, confirmation and an order log. Click a DOM level to set the price.' },
   { id: 'accounts', title: 'Exchange Accounts', category: 'Account', component: AccountsPanel, defaults: { ...ACCOUNTS_DEFAULTS }, description: 'Balances, positions, open orders and fills from any CCXT exchange using keys in your vault.' },
   { id: 'wallet', title: 'Phantom Wallet', category: 'Account', component: WalletPanel, defaults: { ...WALLET_DEFAULTS }, description: 'Connect Phantom (signed proof of ownership) or watch any Solana address: SOL, tokens and USD value.' },

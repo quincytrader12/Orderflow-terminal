@@ -27,6 +27,8 @@ const labListeners = { state: new Set(), event: new Set() };
 const hftListeners = new Set();
 ipcRenderer.on('hft:state', (_e, msg) => hftListeners.forEach((fn) => fn(msg)));
 const forgeListeners = { changed: new Set(), note: new Set() };
+const calendarListeners = new Set();
+ipcRenderer.on('calendar:changed', (_e, msg) => calendarListeners.forEach((fn) => fn(msg)));
 for (const ch of ['changed', 'note']) ipcRenderer.on(`forge:${ch}`, (_e, msg) => forgeListeners[ch].forEach((fn) => fn(msg)));
 const screenListeners = new Set();
 ipcRenderer.on('screens:changed', (_e, msg) => screenListeners.forEach((fn) => fn(msg)));
@@ -91,6 +93,15 @@ contextBridge.exposeInMainWorld('novus', {
     resetKill: () => call('hft:resetKill'),
     chart: (id, minutes) => call('hft:chart', id, minutes),
     onState: (fn) => listen(hftListeners, fn),
+  },
+  calendar: {
+    view: () => call('calendar:view'),
+    refresh: () => call('calendar:refresh'),
+    openFolder: () => call('calendar:openFolder'),
+    onChanged: (fn) => {
+      calendarListeners.add(fn);
+      return () => calendarListeners.delete(fn);
+    },
   },
   forge: {
     state: () => call('forge:state'),

@@ -418,6 +418,9 @@ try {
   expect(info.db.file.startsWith(userData), `database lives in user data (${info.db.file})`);
   expect(['os', 'local'].includes(info.vaultBackend), `vault backend: ${info.vaultBackend}`);
   expect((await app.evaluate(({ app }) => app.getName())).length > 0, 'electron app name');
+  // the economic calendar (its sources may be unreachable here: only the API and the file's place are checked)
+  const cal = await page.evaluate(() => window.novus.calendar.view());
+  expect(cal.file.startsWith(userData) && cal.file.endsWith('calendar.json') && Array.isArray(cal.events) && cal.sources.length === 2, `economic calendar answers (${cal.events.length} events in ${cal.file})`);
 
   step('chart-centred default layout');
   const tabs = await page.$$eval('.flexlayout__tab_button_content', (els) => els.map((e) => e.textContent));

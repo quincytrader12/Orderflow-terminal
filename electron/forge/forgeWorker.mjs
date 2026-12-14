@@ -9,6 +9,7 @@ import { loadBasket, fileInfo } from './bars.mjs';
 import { Breeder, retune } from './breed.mjs';
 import { judge } from './gauntlet.mjs';
 import { runMany } from './backtest.mjs';
+import { newsFromFile } from './news.mjs';
 
 let cfg = null;
 let states = {};
@@ -33,6 +34,8 @@ const heap = () => {
 // the basket's data, read again only when the files changed
 const baskets = new Map();
 function basket(style) {
+  // the desk's economic calendar (re-read only when the file changed)
+  newsFromFile(cfg?.calendar);
   const coins = cfg?.basket?.[style] ?? [];
   const sig = coins.map((c) => `${c}:${fileInfo(cfg.dir, c).mtime}`).join('|');
   const had = baskets.get(style);

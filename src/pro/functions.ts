@@ -52,6 +52,7 @@ export const FUNCTIONS: Fn[] = [
   { code: 'SCRN', name: 'Screener', panel: 'screener', ws: 'markets', desc: 'Every perpetual on a venue' },
   { code: 'WL', name: 'Watchlist', panel: 'watchlist', ws: 'markets', desc: 'Your symbols on any venue' },
   { code: 'TOP', name: 'Top news', panel: 'news', ws: 'markets', desc: 'Real-time headlines by coin' },
+  { code: 'ECO', name: 'Economic calendar', panel: 'ecocal', ws: 'markets', desc: 'Macro releases, FOMC, impact and countdown; the news filter; the calendar data' },
   { code: 'WEI', name: 'World markets', panel: 'yahoo', ws: 'markets', desc: 'Stocks, indices, FX, futures (Yahoo Finance)' },
   // strategy lab
   { code: 'BOTS', name: 'Bot Forge & HFT desk', panel: 'labfarm', ws: 'lab', desc: 'ICT, SMC, CRT, Quarterly Theory and opening range bots bred and trained on paper; tick-level HFT strategies' },
@@ -95,7 +96,7 @@ export const FN_MAP = Object.fromEntries(FUNCTIONS.map((f) => [f.code, f]));
 
 /** the function keys shown for each workspace */
 export const KEYS: Record<Workspace, string[]> = {
-  markets: ['ASK', 'MON', 'GP', 'GIP', 'BOOK', 'TAS', 'HMAP', 'CORR', 'HVOL', 'GV', 'FCST', 'FUND', 'OI', 'LIQ', 'TOP'],
+  markets: ['ASK', 'MON', 'GP', 'GIP', 'BOOK', 'TAS', 'HMAP', 'CORR', 'HVOL', 'GV', 'FCST', 'FUND', 'OI', 'LIQ', 'TOP', 'ECO'],
   lab: ['BOTS', 'BOT', 'LIB', 'RSCH', 'BT', 'DEPL', 'VAR', 'VTGT', 'REGM', 'GV', 'FCST'],
   quant: ['VAR', 'CAPM', 'EF', 'KELLY', 'NNET', 'PAIR', 'SEAS', 'MC', 'DHG', 'VTGT', 'MOM', 'REGM', 'GV'],
 };
