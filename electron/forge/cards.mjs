@@ -80,7 +80,7 @@ export function dailyText({ rows, live, stats, armed, riskUsd }) {
     section('Paper, the last 24 h', [`${trades} trades, ${signedR(day)} in all — ${signedUsd(day * riskUsd)} at $${riskUsd} risk a trade.`, best.length ? table([...best.slice(0, 3), ...best.slice(-2).filter((r) => !best.slice(0, 3).includes(r))].map(line), { header: ['', 'Trades', 'Day', 'Since on'] }) : null]),
     section('Live', [live?.trades ? `${live.trades} trades today, ${signedUsd(live.usd)}.` : 'No live trades today.', armed ? 'The Forge is armed.' : 'The Forge is not armed: no real orders.']),
     confirmed.length ? section('Confirmed, waiting on you', [confirmed.join(', ')]) : null,
-    fine(esc(`The breeder has tested ${stats?.tested ?? 0} bots in ${stats?.gens ?? 0} generations; ${stats?.found ?? 0} passed the held-out test.`)),
+    fine(esc(`The breeder has tested ${stats?.tested ?? 0} bots in ${stats?.gens ?? 0} generations; ${stats?.found ?? 0} passed parameter optimisation (signs of life).`)),
   ]);
 }
 
@@ -96,10 +96,10 @@ export function statusText(v) {
   const b = v.breeder ?? {};
   return card([
     head('🤖', 'Bot Forge', `${ds.length} bot${ds.length === 1 ? '' : 's'} on paper · ${v.armed ? 'ARMED' : 'not armed'}`),
-    ds.length ? section('On paper', [table(ds.slice(0, 12).map(line), { header: ['', '', 'Trades', 'R'] }), `${trades} trades, ${signedR(sum)} in all — ${signedUsd(sum * risk)} at $${risk} risk a trade.`]) : section('On paper', ['Nothing yet: bots go on paper once they pass the held-out test.']),
+    ds.length ? section('On paper', [table(ds.slice(0, 12).map(line), { header: ['', '', 'Trades', 'R'] }), `${trades} trades, ${signedR(sum)} in all — ${signedUsd(sum * risk)} at $${risk} risk a trade.`]) : section('On paper', ['Nothing yet: a bot goes on paper as soon as it passes parameter optimisation.']),
     waiting.length ? section('Before they are confirmed', waiting.map((d) => `• ${esc(d.name)}: <i>${esc(d.gaps.slice(0, 2).join('; '))}</i>`)) : null,
     v.live?.open?.length ? section('Live now', v.live.open.map((p) => `• ${esc(p.name)} ${p.dir > 0 ? 'long' : 'short'} ${esc(p.coin)} (${esc(p.state)})`)) : null,
-    fine(esc(`The breeder: ${b.on ? (b.paused ? 'waiting for memory' : 'running') : 'off'} — ${b.stats?.tested ?? 0} bots tested in ${b.stats?.gens ?? 0} generations, ${b.stats?.found ?? 0} passed the held-out test. A confirmed bot is sent here with buttons; nothing goes live by itself.`)),
+    fine(esc(`The breeder: ${b.on ? (b.paused ? 'waiting for memory' : 'running') : 'off'} — ${b.stats?.tested ?? 0} bots tested in ${b.stats?.gens ?? 0} generations, ${b.stats?.found ?? 0} passed parameter optimisation (signs of life). A confirmed bot is sent here with buttons; nothing goes live by itself.`)),
   ]);
 }
 

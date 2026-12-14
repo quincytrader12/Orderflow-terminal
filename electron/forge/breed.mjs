@@ -113,7 +113,7 @@ export class Breeder {
    * One generation: breed, test on the training window, keep the best as parents, and take every bot
    * with the barest result through the gauntlet. Returns the bots that reached at least 'holdout'.
    */
-  step({ shouldStop = null, minStage = 'holdout' } = {}) {
+  step({ shouldStop = null, minStage = 'trained' } = {}) {
     const kids = this.children();
     const res = runMany(this.datas, kids, { costs: this.costs, shouldStop });
     if (!res) return null;
@@ -174,6 +174,7 @@ export function retune(datas, bot, { costs = FORGE_COSTS, rnd = Math.random, rec
   const st = new Map(cands.map((c) => [c.id, { rec: statsOf(slice(res.get(c.id), t0, w.tTo)), all: statsOf(slice(res.get(c.id), w.tFrom, w.tTo)) }]));
   const val = (x) => (x.rec.trades >= 5 ? x.rec.avgR : -1) * 0.6 + (x.all.trades >= 10 ? x.all.avgR : -1) * 0.4;
   const me = st.get('me');
+  const style = bot.style ?? 'scalp';
   let best = null;
   let bestV = val(me);
   for (const c of cands.slice(1)) {
@@ -185,5 +186,21 @@ export function retune(datas, bot, { costs = FORGE_COSTS, rnd = Math.random, rec
       bestV = v;
     }
   }
-  return { changed: !!best, g: best ? best.g : bot.g, before: { rec: me.rec.avgR, all: me.all.avgR }, after: best ? { rec: st.get(best.id).rec.avgR, all: st.get(best.id).all.avgR } : null };
+  // the optimisation must still pass: enough trades, in profit, profit factor and t as in training, over
+  // the whole window with the newest data. If the pick does not, the best of the rest that does is taken.
+  const ok = (id) => passesTrained(st.get(id).all, style);
+  if (!ok(best ? best.id : 'me')) {
+    const alt = cands.filter((c) => ok(c.id)).sort((a, b) => val(st.get(b.id)) - val(st.get(a.id)))[0];
+    if (alt) best = alt.id === 'me' ? null : alt;
+  }
+  const pick = best ? best.id : 'me';
+  const pa = st.get(pick).all;
+  return {
+    changed: !!best,
+    passes: ok(pick),
+    best: { trades: pa.trades, avgR: pa.avgR, pf: pa.pf, t: pa.t },
+    g: best ? best.g : bot.g,
+    before: { rec: me.rec.avgR, all: me.all.avgR },
+    after: best ? { rec: st.get(best.id).rec.avgR, all: st.get(best.id).all.avgR } : null,
+  };
 }

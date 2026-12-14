@@ -63,6 +63,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
   const [sel, setSel] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
+  const [allCharts, setAllCharts] = useState(false);
   const api = desktop?.forge;
   const source = useCallback<ChartSource>((id, minutes, coin) => api!.chart(id, minutes, coin) as Promise<HftChart>, [api]);
   if (!api) return <div className="pro-empty">The Bot Forge runs in the desktop app.</div>;
@@ -80,6 +81,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
   const live = s.deployed.filter((d) => d.mode === "live");
   const loading = Object.values(s.history.coins).filter((h) => h.state === "loading").length;
   const b = s.breeder;
+  const chartsN = s.cfg.chartsN ?? 12;
   return (
     <div className="hft forge" data-forge>
       <div className="hft-bar">
@@ -134,7 +136,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       <MemGauge />
       {explain && (
         <p className="muted hft-explain">
-          Each bot is one trade model from the concepts you named — Candle Range Theory, the ICT 2022 model, Silver Bullet, Power of Three, OTE, order blocks and breakers, inversion gaps, turtle soup, SMT divergence, Quarterly Theory — with its own timeframes, killzone, bias filter, stop and target. The breeder tries thousands, each on several coins at once with the same settings, and only those that survive the whole gauntlet reach paper: profit on data they never saw, steady across the months, still positive at worse fills, better than random entries, their neighbours in profit too, and — for the last step — a walk-forward test, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. On paper they trade Hyperliquid's live minutes with the same code; a bot is offered to you only when its paper record confirms its test.
+          Each bot is one trade model from the concepts you named — Candle Range Theory, the ICT 2022 model, Silver Bullet, Power of Three, OTE, order blocks and breakers, inversion gaps, turtle soup, SMT divergence, Quarterly Theory — with its own timeframes, killzone, bias filter, stop and target. The breeder tries thousands, each on several coins at once with the same settings. Any bot that shows signs of life — it passed parameter optimisation — goes straight on paper on Hyperliquid's live minutes with the same code, while the rest of the gauntlet keeps scoring it: profit on data it never saw, steady across the months, still positive at worse fills, better than random entries, its neighbours in profit too, and — for the last step — a walk-forward test, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. It is dropped only if it stops passing parameter optimisation on the newest data. A bot is offered to you for live only when its paper record confirms its test.
         </p>
       )}
       <h4 className="hft-h">The gauntlet</h4>
@@ -144,7 +146,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       {!s.cands.length ? (
         <div className="muted hft-empty">
           {Object.values(s.history.coins).some((h) => h.rows > 14400)
-            ? "None has passed the held-out test yet. The breeder keeps going — most never pass: after fees, most rule sets lose, and the gauntlet is built to say so."
+            ? "None has passed parameter optimisation yet. The breeder keeps going — after fees most rule sets lose; the first one that shows signs of life goes straight on paper."
             : "The breeder starts once ten days of 1-minute candles are on disk for the basket (the first download takes a few minutes). Leave the app running."}
         </div>
       ) : (
@@ -153,24 +155,31 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       {pick && <CandDetail c={pick} s={s} busy={busy} onDeploy={() => act(api.deploy(pick.id), `${pick.name} is on paper on Hyperliquid — its charts are below.`)} stageName={stageName} />}
       <div className="hft-dep-bar">
         <h4 className="hft-h">
-          Training on paper · top {s.cfg.paperN} · {s.deployed.length}
+          Training on paper · {s.deployed.length} of {s.cfg.paperN}
           {s.deployed.some((d) => d.confirmed) && <span className="hft-badge ready"> {s.deployed.filter((d) => d.confirmed).length} confirmed</span>}
         </h4>
       </div>
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Bots that pass to “${stageName("holdout")}” or further go on paper by themselves (the ${s.cfg.paperN} strongest, at most ${s.cfg.perModel} of one model); a challenger takes a place only when clearly stronger. Every 6 hours each is re-tuned and re-tested on the newest data. Confirmed = its test reaches “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ paper trades over ${s.confirm.scalp.hours}+ hours (intraday ${s.confirm.intraday.trades} over ${s.confirm.intraday.hours} h), profit factor ≥ ${s.confirm.pf}, t ≥ ${s.confirm.t}, at least half its tested edge, parameters settled — then a Telegram message. Nothing goes live by itself.`
+          ? `Every bot that shows signs of life — it passed parameter optimisation (“${stageName("trained")}”) — goes on paper by itself, up to ${s.cfg.paperN} at once (at most ${s.cfg.perModel} of one model); the rest of the gauntlet keeps scoring it while it trades. A bot is dropped only when it no longer passes parameter optimisation: every 6 hours it and its neighbours are re-optimised on the newest data (sooner if its paper record is plainly losing), and it keeps the best settings that still pass — or leaves if none do. A stronger newcomer never pushes one out; pinned bots, yours and live ones are never dropped by the desk. Confirmed = its test reaches “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ paper trades over ${s.confirm.scalp.hours}+ hours (intraday ${s.confirm.intraday.trades} over ${s.confirm.intraday.hours} h), profit factor ≥ ${s.confirm.pf}, t ≥ ${s.confirm.t}, at least half its tested edge, parameters settled — then a Telegram message. Nothing goes live by itself.`
           : "Automatic paper trading is off (Forge settings): put bots on paper yourself from the list above."}
       </div>
       {!s.deployed.length ? (
-        <div className="muted hft-empty">Nothing on paper yet. Bots that pass the held-out test go on paper by themselves.</div>
+        <div className="muted hft-empty">Nothing on paper yet. A bot goes on paper as soon as it passes parameter optimisation.</div>
       ) : (
-        <div className="hft-deployed" data-forge-deployed>
-          {s.deployed.map((d) => (
-            <BotCard key={d.id} d={d} s={s} busy={busy} act={act} source={source} stageName={stageName} />
-          ))}
-        </div>
+        <>
+          <div className="hft-deployed" data-forge-deployed>
+            {(allCharts ? s.deployed : s.deployed.slice(0, chartsN)).map((d) => (
+              <BotCard key={d.id} d={d} s={s} busy={busy} act={act} source={source} stageName={stageName} />
+            ))}
+          </div>
+          {s.deployed.length > chartsN && (
+            <button className="btn forge-more" onClick={() => setAllCharts(!allCharts)} data-forge-more>
+              {allCharts ? `Show the strongest ${chartsN} only` : `Show all ${s.deployed.length} on paper (${s.deployed.length - chartsN} more charts)`}
+            </button>
+          )}
+        </>
       )}
       <h4 className="hft-h">Live</h4>
       <LivePanel s={s} />
@@ -196,7 +205,7 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
   const counts = s.stages.map((_st, i) => (i === 0 ? tested : s.cands.filter((c) => stageIdx(c.stage) >= i).length));
   const plain: Record<string, string> = {
     bred: "every bot the breeder ran over the history",
-    trained: "in profit on the first 70% (enough trades, profit factor ≥ 1.15, t ≥ 1), weighted by how evenly over months and coins",
+    trained: "parameter optimisation: in profit on the first 70% (enough trades, profit factor ≥ 1.15, t ≥ 1), weighted by how evenly over months and coins — passing it puts the bot on paper",
     holdout: "still in profit on the last 30% it never saw",
     steady: "every third of the history positive; still positive without its best day",
     costs: "still positive at three times the slippage and a dearer taker fee",
@@ -250,7 +259,7 @@ function Islands({ s }: { s: ForgeView }) {
           <div key={r.model} className={`forge-island${r.passed > 0 ? " on" : ""}`} title={`${name(r.model)}: ${r.tried} tried, ${r.passed} passed training; best training fitness ${f(r.best, 2)}`}>
             <span className="forge-island-k">{name(r.model)}</span>
             <b className="mono">{r.tried.toLocaleString("en-US")}</b>
-            <span className={`mono ${r.passed ? "up" : "muted"}`}>{r.passed} passed</span>
+            <span className={`mono${r.passed ? " pass" : ""}`}>{r.passed} passed</span>
           </div>
         ))}
       </div>
@@ -388,7 +397,7 @@ function CandTable({ s, sel, onSel, stageIdx, stageName }: { s: ForgeView; sel: 
                   <td className="mono">{pc(t?.pbo)}</td>
                   <td className="mono">{pc(t?.dsr)}</td>
                   <td className="mono">{f(t?.mcDD, 1)}</td>
-                  <td className="c">{c.onPaper ? <span className="hft-tag paper">ON PAPER</span> : <span className="hft-tag idle">LISTED</span>}</td>
+                  <td className="c">{c.onPaper ? <span className="hft-tag paper">ON PAPER</span> : c.dropped ? <span className="hft-tag faded" title="it failed re-optimisation on the newest data; it returns if the breeder finds it again">DROPPED</span> : <span className="hft-tag idle">WAITING</span>}</td>
                 </tr>
               );
             })}
@@ -525,6 +534,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
         </div>
       )}
       {d.confirmed && d.mode !== "live" && <div className="hft-gaps ok">Confirmed — it stays on paper until you set it live.</div>}
+      {d.failedOpt && <div className="hft-gaps warn">{d.failedOpt.why} — kept because {d.mode === "live" ? "it is set live" : d.pinned ? "it is pinned" : "you put it on paper"}.</div>}
     </>
   );
   const setMode = (m: "paper" | "live") => {
@@ -541,7 +551,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
         <span className="hft-win-name">{d.name}</span>
         {d.confirmed && <span className="hft-tag ready">CONFIRMED</span>}
         {d.pinned && (
-          <span className="hft-tag idle" title="Pinned: the desk never replaces it">
+          <span className="hft-tag idle" title="Pinned: the desk never drops it">
             PINNED
           </span>
         )}
@@ -561,7 +571,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
           {d.lastRetune ? ` · re-tuned ${ago(d.lastRetune.at)}` : ""}
         </span>
         <span className="grow" />
-        <label className="check" title="Pin: the desk never replaces it">
+        <label className="check" title="Pin: the desk never drops it">
           <input type="checkbox" checked={d.pinned} disabled={busy} onChange={(e) => act(api.pin(d.id, e.target.checked))} /> Pin
         </label>
         <label className="check" title="Run it (paper or live)">
@@ -686,6 +696,7 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
   const [intra, setIntra] = useState(c.styles.includes("intraday"));
   const [basket, setBasket] = useState(c.basket.scalp.join(" "));
   const [paperN, setPaperN] = useState(String(c.paperN));
+  const [chartsN, setChartsN] = useState(String(c.chartsN ?? 12));
   const [autoPaper, setAutoPaper] = useState(c.autoPaper);
   const [gate, setGate] = useState({ ...c.gate });
   const [daily, setDaily] = useState(c.daily);
@@ -724,11 +735,15 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
           <input className="ctl mono" value={basket} onChange={(e) => setBasket(e.target.value)} />
         </label>
         <label className="check">
-          <input type="checkbox" checked={autoPaper} onChange={(e) => setAutoPaper(e.target.checked)} /> Put the strongest on paper by themselves
+          <input type="checkbox" checked={autoPaper} onChange={(e) => setAutoPaper(e.target.checked)} /> Put every bot that passes parameter optimisation on paper by itself
         </label>
         <label>
-          <span>Bots on paper (top N)</span>
+          <span>Paper desk: bots on paper at once (up to 96)</span>
           <input className="ctl mono" value={paperN} onChange={(e) => setPaperN(e.target.value)} style={{ width: 80 }} />
+        </label>
+        <label>
+          <span>Charts shown (the strongest on paper)</span>
+          <input className="ctl mono" value={chartsN} onChange={(e) => setChartsN(e.target.value)} style={{ width: 80 }} />
         </label>
         {G("riskUsd", "Live: risk a trade, $ (1 R; a trial uses half)")}
         {G("maxUsd", "Live: largest position, $")}
@@ -756,6 +771,7 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
               styles: [...(scalp ? ["scalp" as const] : []), ...(intra ? ["intraday" as const] : [])],
               basket: { scalp: coins, intraday: coins },
               paperN: Number(paperN),
+              chartsN: Number(chartsN),
               autoPaper,
               gate,
               daily,

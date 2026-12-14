@@ -941,7 +941,9 @@ export interface ForgeBot {
   confirmed: boolean;
   gaps: string[];
   params: { at: number; why: string; from: string }[];
-  lastRetune: { at: number; changed: boolean } | null;
+  lastRetune: { at: number; changed: boolean; passes?: boolean } | null;
+  /** pinned, yours or live, and no longer passing re-optimisation: kept, with this warning */
+  failedOpt?: { at: number; why: string } | null;
   openOn: { coin: string; dir: number }[];
   resting: string[];
   score: number;
@@ -959,6 +961,8 @@ export interface ForgeCand {
   words: string;
   score: number;
   onPaper: boolean;
+  /** when it was dropped for failing re-optimisation (it waits until bred again) */
+  dropped?: number | null;
   coins: string[];
 }
 export interface ForgeGate {
@@ -976,6 +980,8 @@ export interface ForgeCfg {
   basket: { scalp: string[]; intraday: string[] };
   days: number;
   paperN: number;
+  /** charts shown: the strongest on paper */
+  chartsN?: number;
   autoPaper: boolean;
   perModel: number;
   gate: ForgeGate;

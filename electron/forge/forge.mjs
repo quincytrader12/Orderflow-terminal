@@ -38,11 +38,13 @@ export const FORGE_DEFAULTS = {
   basket: { scalp: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE'], intraday: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE'] },
   /** history the breeder reads */
   days: 60,
-  /** the bots on paper: the top 12 (yours count too) */
-  paperN: 12,
+  /** the paper desk: every bot that passed parameter optimisation goes on paper, up to this many (yours count too) */
+  paperN: 48,
+  /** charts shown at the top of the desk: the strongest on paper */
+  chartsN: 12,
   autoPaper: true,
-  /** at most this many of one model on paper (variety) */
-  perModel: 3,
+  /** at most this many of one model on paper */
+  perModel: 16,
   costs: { ...FORGE_COSTS },
   /** the live gate */
   gate: { riskUsd: 5, maxUsd: 250, maxOpen: 3, dayLossUsd: 25, postOnly: true },
@@ -65,10 +67,16 @@ export const CONFIRM = {
   /** no parameter change in this long */
   settledMs: 12 * HOUR,
 };
-/** a bot the desk put on paper is retired once its paper record is plainly losing */
-export const RETIRE = { trades: 25, avgR: -0.1, t: -1.5 };
-/** a challenger replaces the weakest on paper only when clearly stronger, after the weakest had a day */
-export const SWAP = { margin: 3, graceMs: 24 * HOUR, coolMs: 20 * MIN };
+/**
+ * A bot reaches paper as soon as it shows signs of life: it passed parameter optimisation (the breeder's
+ * training step). It is dropped only when it no longer passes it: every 6 hours it is re-optimised on the
+ * newest data (it and its neighbours), and a paper record that is plainly losing brings that forward.
+ */
+export const PAPER_FROM = 'trained';
+/** a paper record this poor asks for a re-optimisation now rather than at the next 6-hour round */
+export const LOSING = { trades: 25, avgR: -0.1, t: -1.5 };
+/** a bot dropped for failing re-optimisation is not loaded again for this long (unless bred again later) */
+const DROP_MS = 24 * HOUR;
 /** live trial: half the risk, judged against its paper twin */
 export const TRIAL = { riskShare: 0.5, judge: 10, graduate: 20, worseR: 0.5, lossR: -6 };
 const RETUNE_MS = 6 * HOUR;
@@ -122,6 +130,12 @@ export class ForgeDesk {
     mkdirSync(this.barsDir, { recursive: true });
     const s = this.load();
     this.cfg = { ...FORGE_DEFAULTS, ...(s.cfg ?? {}), gate: { ...FORGE_DEFAULTS.gate, ...(s.cfg?.gate ?? {}) }, basket: { ...FORGE_DEFAULTS.basket, ...(s.cfg?.basket ?? {}) }, costs: { ...FORGE_DEFAULTS.costs, ...(s.cfg?.costs ?? {}) } };
+    // v2: the paper desk loads every bot with signs of life (48 places, not the old 12)
+    if ((s.cfgV ?? 1) < 2 && s.cfg) {
+      this.cfg.paperN = Math.max(this.cfg.paperN ?? 0, FORGE_DEFAULTS.paperN);
+      this.cfg.perModel = Math.max(this.cfg.perModel ?? 0, FORGE_DEFAULTS.perModel);
+    }
+    this.dropped = s.dropped ?? {};
     this.cands = s.cands ?? [];
     this.deployed = s.deployed ?? [];
     this.records = s.records ?? {};
@@ -175,7 +189,9 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
+        cfgV: 2,
         cfg: this.cfg,
+        dropped: this.dropped,
         cands: this.cands,
         deployed: this.deployed,
         records: this.records,
@@ -367,32 +383,22 @@ export class ForgeDesk {
     if (this.cands.length > 300) this.cands.length = 300;
   }
 
-  /** the twelve on paper: the strongest, a few of each model, a challenger in only when clearly stronger */
+  /** the paper desk: every bot that passed parameter optimisation, strongest first, until the desk is full */
   roster() {
     if (!this.cfg.autoPaper) return;
     const N = this.cfg.paperN;
     const on = new Set(this.deployed.map((d) => d.key));
     const per = (m) => this.deployed.filter((d) => d.model === m).length;
+    const now = this.now();
+    for (const [k, at] of Object.entries(this.dropped)) if (now - at > DROP_MS) delete this.dropped[k];
     for (const c of this.cands) {
-      if (stageAt(c.stage) < stageAt('holdout') || on.has(c.key)) continue;
+      if (this.deployed.length >= N) break;
+      if (stageAt(c.stage) < stageAt(PAPER_FROM) || on.has(c.key)) continue;
+      // dropped for failing re-optimisation: back only if the breeder found it again since
+      if (this.dropped[c.key] && !(c.at > this.dropped[c.key])) continue;
       if (per(c.model) >= this.cfg.perModel) continue;
-      if (this.deployed.length < N) {
-        this.deploy(c, 'auto');
-        on.add(c.key);
-        continue;
-      }
-      // the weakest the desk put there (not yours, not live, settled for a day)
-      if (this.now() - this.lastSwap < SWAP.coolMs) break;
-      const weak = this.deployed
-        .filter((d) => d.by === 'auto' && d.mode !== 'live' && !d.pinned && this.now() - d.at > SWAP.graceMs)
-        .map((d) => ({ d, s: this.strength(d) }))
-        .sort((a, b) => a.s - b.s)[0];
-      if (!weak || c.score < weak.s + SWAP.margin) break;
-      this.say(`${c.name} replaces ${weak.d.name} on paper (score ${c.score.toFixed(1)} against ${weak.s.toFixed(1)})`);
-      this.undeploy(weak.d.id, 'replaced by a stronger bot');
       this.deploy(c, 'auto');
       on.add(c.key);
-      this.lastSwap = this.now();
     }
   }
 
@@ -780,10 +786,10 @@ export class ForgeDesk {
     }
     for (const d of [...this.deployed]) {
       const life = this.lifeOf(d);
-      // a bot the desk put on paper whose paper record is plainly losing is retired
-      if (d.by === 'auto' && d.mode !== 'live' && life.trades >= RETIRE.trades && life.avgR < RETIRE.avgR && life.t < RETIRE.t) {
-        this.undeploy(d.id, `retired: ${life.trades} paper trades at ${life.avgR.toFixed(2)} R a trade`);
-        continue;
+      // a plainly losing paper record: re-optimise it now (it stays unless re-optimisation fails)
+      if (life.trades >= LOSING.trades && life.avgR < LOSING.avgR && life.t < LOSING.t && now - (d.retunedAt ?? 0) > HOUR) {
+        d.retunedAt = 0;
+        d.reoptWhy = `its paper record is losing (${life.trades} trades at ${life.avgR.toFixed(2)} R a trade)`;
       }
       if (d.mode === 'paper') this.checkConfirmed(d, life);
       if (d.mode === 'live' && d.trial) this.checkTrial(d);
@@ -796,7 +802,23 @@ export class ForgeDesk {
   applyRetune(id, res) {
     const d = this.deployed.find((x) => x.id === id);
     if (!d || !res) return;
-    d.lastRetune = { at: this.now(), changed: res.changed, before: res.before, after: res.after };
+    d.lastRetune = { at: this.now(), changed: res.changed, before: res.before, after: res.after, passes: res.passes !== false };
+    const why = d.reoptWhy;
+    d.reoptWhy = null;
+    if (res.passes === false) {
+      const best = res.best ? ` (best of it and its neighbours: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
+      // yours, pinned or live: never dropped by the desk — you decide
+      if (d.by !== 'auto' || d.pinned || d.mode === 'live') {
+        d.failedOpt = { at: this.now(), why: `failed re-optimisation on the newest data${best}` };
+        this.say(`${d.name} no longer passes parameter optimisation on the newest data${best} — kept because ${d.mode === 'live' ? 'it is set live' : d.pinned ? 'it is pinned' : 'you put it on paper'}`, 'warn');
+        return;
+      }
+      if ([...this.live.pos.values()].some((p) => p.id === d.id && p.state !== 'done')) return;
+      this.dropped[d.key] = this.now();
+      this.undeploy(d.id, `dropped: it no longer passes parameter optimisation on the newest data${why ? ` (checked early: ${why})` : ''}${best}`);
+      return;
+    }
+    d.failedOpt = null;
     if (!res.changed) return;
     const old = d.g;
     const was = engineKey(old);
@@ -1045,7 +1067,9 @@ export class ForgeDesk {
     for (const k of ['on', 'breed', 'autoPaper', 'daily']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
     if (['gentle', 'balanced', 'full'].includes(patch.pace)) next.pace = patch.pace;
     if (Number.isFinite(patch.dailyHour)) next.dailyHour = Math.max(0, Math.min(23, Math.round(patch.dailyHour)));
-    if (Number.isFinite(patch.paperN)) next.paperN = Math.max(1, Math.min(24, Math.round(patch.paperN)));
+    if (Number.isFinite(patch.paperN)) next.paperN = Math.max(1, Math.min(96, Math.round(patch.paperN)));
+    if (Number.isFinite(patch.chartsN)) next.chartsN = Math.max(1, Math.min(48, Math.round(patch.chartsN)));
+    if (Number.isFinite(patch.perModel)) next.perModel = Math.max(1, Math.min(96, Math.round(patch.perModel)));
     if (Array.isArray(patch.styles)) next.styles = patch.styles.filter((s) => s === 'scalp' || s === 'intraday');
     if (patch.basket) {
       next.basket = { ...next.basket };
@@ -1096,7 +1120,7 @@ export class ForgeDesk {
   deployCand(id) {
     const c = this.cands.find((x) => x.id === id);
     if (!c) throw new Error('not found');
-    if (this.deployed.length >= Math.max(this.cfg.paperN, 24)) throw new Error('the paper desk is full — retire one first');
+    if (this.deployed.length >= this.cfg.paperN + 12) throw new Error('the paper desk is full — retire one first');
     const d = this.deploy(c, 'you');
     d.pinned = true;
     return d;
@@ -1199,6 +1223,7 @@ export class ForgeDesk {
         gaps: this.gaps(d, life),
         params: d.params.map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
         lastRetune: d.lastRetune ?? null,
+        failedOpt: d.failedOpt ?? null,
         openOn,
         resting,
         score: this.strength(d),
@@ -1211,7 +1236,7 @@ export class ForgeDesk {
       armed: this.armed,
       hasKey: !!this.secretOf(),
       deployed: deployed.sort((a, b) => b.score - a.score),
-      cands: this.cands.slice(0, 120).map((c) => ({ id: c.id, name: c.name, model: c.model, modelName: MODELS[c.model]?.title ?? c.model, style: c.style, stage: c.stage, test: c.report, found: c.found, words: describe(c.model, c.g).words, score: c.score, onPaper: this.deployed.some((d) => d.key === c.key), coins: c.coins })),
+      cands: this.cands.slice(0, 120).map((c) => ({ id: c.id, name: c.name, model: c.model, modelName: MODELS[c.model]?.title ?? c.model, style: c.style, stage: c.stage, test: c.report, found: c.found, words: describe(c.model, c.g).words, score: c.score, onPaper: this.deployed.some((d) => d.key === c.key), dropped: this.dropped[c.key] && !(c.at > this.dropped[c.key]) ? this.dropped[c.key] : null, coins: c.coins })),
       breeder: { on: !!this.worker, note: this.workerNote, pace: this.workerPace ?? this.cfg.pace, paused: this.pausedBy ?? null, heap: this.workerHeap, stats: this.stats, islands: this.summary },
       feeds: Object.fromEntries([...this.feeds.entries()].map(([c, f]) => [c, { state: f.state, error: f.error, last: f.last, lastT: f.lastT }])),
       history: { busy: this.history.busy, coins: this.history.coins },

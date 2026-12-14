@@ -7,6 +7,7 @@ import { ForgeLive } from './live.mjs';
 import { randomGenes } from './models.mjs';
 
 const MIN = 60_000;
+const HOUR = 3_600_000;
 const dirs = [];
 afterEach(() => {
   while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
@@ -89,16 +90,70 @@ describe('Bot Forge desk', () => {
     for (let i = 0; i < 4; i++) fd.addCand(cand('crt', i + 1), ['BTC', 'ETH']);
     for (let i = 0; i < 4; i++) fd.addCand(cand('qt', i + 11), ['BTC', 'ETH']);
     fd.addCand(cand('ote', 21, 'trained'), ['BTC']);
+    fd.addCand(cand('smt', 31, 'bred'), ['BTC']);
     fd.roster();
-    expect(fd.deployed.length).toBe(4);
+    expect(fd.deployed.length).toBe(5);
     expect(fd.deployed.filter((d) => d.model === 'crt').length).toBe(2);
     expect(fd.deployed.filter((d) => d.model === 'qt').length).toBe(2);
-    // a bot only through training is not deployed
-    expect(fd.deployed.some((d) => d.model === 'ote')).toBe(false);
+    // signs of life: a bot through parameter optimisation (trained) is loaded too; one that failed it is not
+    expect(fd.deployed.some((d) => d.model === 'ote')).toBe(true);
+    expect(fd.deployed.some((d) => d.model === 'smt')).toBe(false);
     // the same genes found twice are one candidate
     const n = fd.cands.length;
     fd.addCand(cand('crt', 1), ['BTC', 'ETH']);
     expect(fd.cands.length).toBe(n);
+    fd.stop();
+  });
+
+  it('drops a bot only when it fails re-optimisation; a stronger one never pushes it out', () => {
+    const { fd, tick } = desk();
+    fd.cfg.paperN = 2;
+    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+    fd.addCand(cand('qt', 2, 'trained'), ['BTC']);
+    fd.roster();
+    expect(fd.deployed.length).toBe(2);
+    const first = fd.deployed.map((d) => d.id).sort();
+    // a far stronger challenger waits: the desk is full and nobody failed
+    fd.addCand(cand('ote', 3, 'proof'), ['BTC']);
+    tick(30 * HOUR);
+    fd.roster();
+    expect(fd.deployed.map((d) => d.id).sort()).toEqual(first);
+    // re-optimisation passes: it stays (and may change its settings)
+    const a = fd.deployed[0];
+    fd.applyRetune(a.id, { changed: false, passes: true, g: a.g, best: { trades: 60, avgR: 0.2, pf: 1.4, t: 1.6 } });
+    expect(fd.deployed.some((d) => d.id === a.id)).toBe(true);
+    // re-optimisation fails: dropped, and the waiting challenger takes the place
+    fd.applyRetune(a.id, { changed: false, passes: false, g: a.g, best: { trades: 60, avgR: -0.05, pf: 0.9, t: -0.4 } });
+    expect(fd.deployed.some((d) => d.id === a.id)).toBe(false);
+    fd.roster();
+    expect(fd.deployed.some((d) => d.model === 'ote')).toBe(true);
+    // the dropped bot is not loaded straight back
+    fd.cfg.paperN = 5;
+    fd.roster();
+    expect(fd.deployed.some((d) => d.key === a.key)).toBe(false);
+    // pinned or yours: kept, with a warning
+    const b = fd.deployed.find((d) => d.model !== 'ote');
+    b.pinned = true;
+    fd.applyRetune(b.id, { changed: false, passes: false, g: b.g, best: { trades: 10, avgR: -0.2, pf: 0.7, t: -1 } });
+    expect(fd.deployed.some((d) => d.id === b.id)).toBe(true);
+    expect(b.failedOpt).toBeTruthy();
+    fd.stop();
+  });
+
+  it('a losing paper record brings re-optimisation forward instead of retiring the bot', () => {
+    const { fd, tick } = desk();
+    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    d.retunedAt = fd.now();
+    tick(2 * HOUR);
+    const rec = fd.records[d.id];
+    for (let i = 0; i < 30; i++) rec.trades.push({ t0: fd.now() - (40 - i) * MIN, t1: fd.now() - (39 - i) * MIN, coin: 'BTC', dir: 1, r: i % 4 === 0 ? 1 : -0.9, net: 0 });
+    fd.lifeOf = () => ({ trades: 30, wins: 8, losses: 22, avgR: -0.4, t: -3, sumR: -12, pf: 0.4, winRate: 0.27 });
+    fd.minuteChores();
+    expect(fd.deployed.some((x) => x.id === d.id)).toBe(true);
+    expect(d.retunedAt).toBe(0);
+    expect(d.reoptWhy).toMatch(/losing/);
     fd.stop();
   });
 
@@ -215,7 +270,7 @@ describe('Bot Forge desk', () => {
     const { fd } = desk();
     fd.started = true;
     fd.setCfg({ paperN: 99, gate: { riskUsd: -5, maxOpen: 50 }, basket: { scalp: ['btc', 'e$th', 'btc'] }, pace: 'warp' });
-    expect(fd.cfg.paperN).toBe(24);
+    expect(fd.cfg.paperN).toBe(96);
     expect(fd.cfg.gate.riskUsd).toBe(1);
     expect(fd.cfg.gate.maxOpen).toBe(12);
     expect(fd.cfg.basket.scalp).toEqual(['BTC', 'ETH']);

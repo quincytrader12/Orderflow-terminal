@@ -18,7 +18,7 @@ import { neighbours } from './models.mjs';
 export const STAGES = ['bred', 'trained', 'holdout', 'steady', 'costs', 'random', 'nudge', 'proof'];
 export const STAGE_WORD = {
   bred: 'Bred',
-  trained: 'Trained',
+  trained: 'Optimised',
   holdout: 'Held out',
   steady: 'Steady',
   costs: 'Costs',

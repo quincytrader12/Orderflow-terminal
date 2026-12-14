@@ -6980,11 +6980,11 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-auto-line { font-size: 11px; margin-bottom: 4px; }
 
 /* v2.11: live trial, resting orders */
-.hft-badge.trial { background: rgba(240, 180, 60, 0.16); color: #f0b43c; border-color: rgba(240, 180, 60, 0.45); }
-.hft-badge.rest { background: rgba(120, 170, 255, 0.12); color: #8fb4ff; border-color: rgba(120, 170, 255, 0.4); }
-.hft-trial { margin: 6px 0; padding: 6px 8px; border: 1px solid rgba(240, 180, 60, 0.35); border-radius: 6px; }
-.hft-trial.paused { border-color: rgba(230, 90, 90, 0.5); }
-.hft-trial.done { border-color: rgba(80, 200, 120, 0.45); }
+.hft-badge.trial { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.hft-badge.rest { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.hft-trial { margin: 6px 0; padding: 6px 8px; border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); border-radius: var(--radius-sm); }
+.hft-trial.paused { border-color: color-mix(in srgb, var(--sell) 50%, transparent); }
+.hft-trial.done { border-color: color-mix(in srgb, var(--buy) 45%, transparent); }
 .hft-trial .mono { margin: 3px 0; }
 
 /* v2.11.1: deployed HFT strategies as chart windows, four across and as many rows as needed — a
@@ -7080,6 +7080,9 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-exit { stroke: var(--chart-bg); stroke-width: 1; }
 .hft-stop-win { stop-color: var(--buy); }
 .hft-stop-loss { stop-color: var(--sell); }
+.hft-stop-eq { stop-color: var(--accent); }
+.hft-s-eq { stroke: var(--accent); }
+.hft-f-eq { fill: var(--accent); }
 .hft-eqline { fill: none; stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .hft-eqtag { fill: var(--chart-bg); stroke-width: 1; }
 .hft-eq { position: relative; border-top: 1px solid var(--border2, var(--border)); }
@@ -7106,6 +7109,7 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-gaps { font-size: 10px; line-height: 1.4; color: var(--muted); padding: 5px 6px; border-left: 2px solid var(--warn); background: color-mix(in srgb, var(--warn) 7%, transparent); }
 .hft-gaps span { color: var(--warn); font-weight: 600; }
 .hft-gaps.ok { border-left-color: var(--buy); background: color-mix(in srgb, var(--buy) 8%, transparent); color: var(--buy); }
+.hft-gaps.warn { border-left-color: var(--sell); background: color-mix(in srgb, var(--sell) 8%, transparent); color: var(--sell); }
 
 /* the details, over the chart */
 .hft-overlay { position: absolute; inset: 22px 0 0 0; z-index: 2; background: color-mix(in srgb, var(--chart-bg) 94%, transparent); backdrop-filter: blur(4px); overflow: auto; }
@@ -7405,48 +7409,50 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-pnl { margin-top: 8px; }
 .hft-pnl tr:last-child td { font-weight: 600; border-top: 1px solid var(--border); }
 
-/* ---------- the memory gauge (MemGauge.tsx) ---------- */
-.mem-gauge { border: 1px solid var(--border); border-radius: 4px; background: var(--panel2); padding: 7px 10px 8px; margin: 6px 0 4px; display: flex; flex-direction: column; gap: 6px; }
+/* ---------- the memory gauge (MemGauge.tsx) — every colour from the active terminal theme ---------- */
+.mem-gauge { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel2, var(--panel)); padding: 7px 10px 8px; margin: 6px 0 4px; display: flex; flex-direction: column; gap: 6px; }
 .mem-gauge.compact { padding: 4px 8px; gap: 4px; margin: 0; }
 .mem-gauge-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; }
 .mem-gauge-head .grow { flex: 1; }
-.mem-gauge-k { font-size: 9.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.08em; }
+.mem-gauge-k { font-size: 9.5px; color: var(--pro-head, var(--faint)); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; }
 .mem-level { font: 700 10.5px var(--mono, monospace); letter-spacing: 0.06em; text-transform: uppercase; padding: 1px 6px; border-radius: 2px; border: 1px solid currentColor; }
-.mem-level.plenty { color: var(--buy); }
+.mem-level.plenty { color: var(--accent); }
 .mem-level.tight { color: var(--warn); }
-.mem-level.low { color: #ff9a4d; }
-.mem-level.critical { color: var(--sell); }
+.mem-level.low { color: var(--sell); }
+.mem-level.critical { color: var(--on-accent, var(--bg)); background: var(--sell); border-color: var(--sell); }
 .mem-state { font-size: 10.5px; color: var(--muted); }
 .mem-state i { font-style: normal; font-family: var(--mono, monospace); color: var(--text); }
 .mem-state.paused i, .mem-state.pausing i { color: var(--warn); }
 .mem-state.gentle i { color: var(--accent); }
 .mem-state.off i { color: var(--faint); }
-.mem-bar { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--raised); border: 1px solid var(--border); }
+.mem-bar { display: flex; height: 10px; border-radius: 2px; overflow: hidden; background: var(--raised); border: 1px solid var(--border); }
 .mem-gauge.compact .mem-bar { height: 6px; }
 .mem-seg { display: inline-block; height: 100%; min-width: 0; transition: width 0.6s ease; }
-.mem-seg.core { background: #6c8cff; }
-.mem-seg.hft { background: #ffb347; }
-.mem-seg.forge { background: #b07cff; }
-.mem-seg.farm { background: #3fc6b0; }
-.mem-seg.windows { background: #8a94a6; }
-.mem-seg.other { background: color-mix(in srgb, var(--muted) 35%, transparent); }
-.mem-seg.free { background: transparent; }
+.mem-seg.seg-core { background: color-mix(in srgb, var(--text) 62%, transparent); }
+.mem-seg.seg-hft { background: var(--accent); }
+.mem-seg.seg-forge { background: var(--pro-head, var(--warn)); }
+.mem-seg.seg-farm { background: color-mix(in srgb, var(--accent) 45%, transparent); }
+.mem-seg.seg-windows { background: color-mix(in srgb, var(--muted) 55%, transparent); }
+.mem-seg.seg-other { background: color-mix(in srgb, var(--faint) 40%, transparent); }
+.mem-seg.seg-free { background: transparent; }
 .mem-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 10.5px; color: var(--muted); }
-.mem-legend i.mem-seg { width: 9px; height: 9px; border-radius: 2px; vertical-align: -1px; margin-right: 3px; }
-.mem-legend i.mem-seg.free { border: 1px solid var(--border); }
+.mem-legend i.mem-seg { width: 9px; height: 9px; border-radius: 1px; vertical-align: -1px; margin-right: 3px; }
+.mem-legend i.mem-seg.seg-free { border: 1px solid var(--border2, var(--border)); }
 .mem-legend b { color: var(--text); font-weight: 600; margin-left: 2px; }
 .mem-why { font-size: 10.5px; }
 
-/* ---------- the Bot Forge (ForgeDesk.tsx) ---------- */
+/* ---------- the Bot Forge (ForgeDesk.tsx) — every colour from the active terminal theme ---------- */
 .forge-style { font: 700 9.5px var(--mono, monospace); letter-spacing: 0.08em; padding: 0 5px; border-radius: 2px; border: 1px solid currentColor; }
 .forge-style.scalp { color: var(--accent); }
-.forge-style.intraday { color: #b07cff; }
-.forge-islands { border: 1px solid var(--border); border-radius: 4px; background: var(--panel2); margin: 6px 0 4px; padding: 6px 8px 8px; }
+.forge-style.intraday { color: var(--pro-head, var(--warn)); }
+.forge-islands { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel2, var(--panel)); margin: 6px 0 4px; padding: 6px 8px 8px; }
 .forge-island-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px; margin-top: 6px; }
-.forge-island { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 3px; background: var(--panel); }
-.forge-island.on { border-color: color-mix(in srgb, var(--buy) 45%, var(--border)); }
+.forge-island { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 2px; background: var(--panel); }
+.forge-island.on { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .forge-island-k { grid-column: 1 / 3; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.forge-island b { font-size: 13px; }
-.forge-island span.mono { font-size: 10.5px; text-align: right; align-self: end; }
+.forge-island b { font-size: 13px; color: var(--text); }
+.forge-island span.mono { font-size: 10.5px; text-align: right; align-self: end; color: var(--faint); }
+.forge-island span.mono.pass { color: var(--accent); font-weight: 700; }
 .forge-genes { font-size: 10px; word-break: break-word; margin-top: 4px; }
+.forge-more { align-self: flex-start; margin: 2px 0 6px; }
 .hft-coin-pick { font: 600 10px var(--mono, monospace); background: var(--raised); color: var(--text); border: 1px solid var(--border); border-radius: 2px; padding: 0 4px; height: 18px; margin-left: 4px; }

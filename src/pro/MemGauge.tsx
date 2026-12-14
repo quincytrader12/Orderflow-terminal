@@ -56,19 +56,19 @@ export function MemGauge({ compact = false }: { compact?: boolean }) {
       </div>
       <div className="mem-bar" role="img" aria-label={`memory: ${segs.map((s) => `${NAMES[s.id] ?? "other apps"} ${gb(s.bytes)}`).join(", ")}, ${gb(m.free)} free`}>
         {segs.map((s) => (
-          <span key={s.id} className={`mem-seg ${s.id}`} style={{ width: pct(s.bytes) }} title={`${NAMES[s.id] ?? "Other apps"}: ${gb(s.bytes)}`} />
+          <span key={s.id} className={`mem-seg seg-${s.id}`} style={{ width: pct(s.bytes) }} title={`${NAMES[s.id] ?? "Other apps"}: ${gb(s.bytes)}`} />
         ))}
-        <span className="mem-seg free" style={{ width: pct(m.free) }} title={`Free: ${gb(m.free)}`} />
+        <span className="mem-seg seg-free" style={{ width: pct(m.free) }} title={`Free: ${gb(m.free)}`} />
       </div>
       {!compact && (
         <div className="mem-legend">
           {segs.map((s) => (
             <span key={s.id}>
-              <i className={`mem-seg ${s.id}`} /> {NAMES[s.id] ?? "Other apps"} <b className="mono">{gb(s.bytes)}</b>
+              <i className={`mem-seg seg-${s.id}`} /> {NAMES[s.id] ?? "Other apps"} <b className="mono">{gb(s.bytes)}</b>
             </span>
           ))}
           <span>
-            <i className="mem-seg free" /> Free <b className="mono">{gb(m.free)}</b>
+            <i className="mem-seg seg-free" /> Free <b className="mono">{gb(m.free)}</b>
           </span>
         </div>
       )}

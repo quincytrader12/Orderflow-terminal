@@ -300,7 +300,8 @@ function EquityPane({ ch }: { ch: HftChart }) {
   const x = (t: number) => ((t - t0) / Math.max(1, t1 - t0)) * PW;
   const line = [`M0,${y(0).toFixed(1)}`, ...pts.map(([t, v]) => `L${x(t).toFixed(1)},${y(v).toFixed(1)}`)].join("");
   const end = pts[pts.length - 1][1];
-  const cls = end >= 0 ? "win" : "loss";
+  // the line in the theme's own colour while it is ahead, the theme's sell colour while behind
+  const cls = end >= 0 ? "eq" : "loss";
   const ly = Math.min(H - 8, Math.max(8, y(end)));
   return (
     <div className="hft-eq" ref={ref}>

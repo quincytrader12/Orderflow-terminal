@@ -102,7 +102,20 @@ try {
   await page.waitForSelector('[data-forge]', { timeout: 30_000 });
   expect(true, 'the panel opens on the 🤖 Bot Forge');
   expect(/Arm live/.test(await page.locator('[data-forge] .hft-bar').innerText()), 'the Forge starts disarmed (paper only)');
-  await page.waitForSelector('[data-forge] [data-mem-gauge] .mem-bar .mem-seg.core', { timeout: 20_000 });
+  await page.waitForSelector('[data-forge] [data-mem-gauge] .mem-bar .mem-seg.seg-core', { timeout: 20_000 });
+  // every colour from the terminal theme: the HFT swatch is a small square in the theme's accent
+  const sw = await page.evaluate(() => {
+    const i = document.querySelector('[data-forge] [data-mem-gauge] .mem-legend i.seg-hft');
+    const probe = document.createElement('span');
+    probe.style.color = 'var(--accent)';
+    document.body.appendChild(probe);
+    const accent = getComputedStyle(probe).color;
+    probe.remove();
+    if (!i) return null;
+    const r = i.getBoundingClientRect();
+    return { w: r.width, h: r.height, bg: getComputedStyle(i).backgroundColor, accent };
+  });
+  expect(sw && sw.w <= 12 && sw.h <= 12 && sw.bg === sw.accent, `the memory gauge takes its colours from the terminal theme (HFT swatch ${sw ? `${Math.round(sw.w)}×${Math.round(sw.h)} ${sw.bg} vs accent ${sw.accent}` : 'missing'})`);
   const gauge = await page.locator('[data-forge] [data-mem-gauge]').innerText();
   expect(/Memory/i.test(gauge) && /free of/.test(gauge) && /Core/.test(gauge) && /HFT/.test(gauge) && /Forge/.test(gauge), 'the memory gauge shows the split and what each part is doing');
   const mem = await page.evaluate(() => window.novus.mem.state());
