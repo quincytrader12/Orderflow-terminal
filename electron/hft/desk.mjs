@@ -2106,6 +2106,11 @@ export class HftDesk {
  * quarters of one with 3–5 (a 4 GB laptop: the windows and the live feeds keep the rest), gentle on 2.
  */
 export const freePace = (n) => (n >= 6 ? 'full' : n >= 3 ? 'balanced' : 'gentle');
+/**
+ * How much tape one breeding round replays, by the computer's memory. The tape stays on disk (read a
+ * window at a time, see TapeView), so this no longer sits in the breeder's memory: it keeps a round
+ * short on a small computer, and the file cache Windows fills for it modest.
+ */
 export const tapeBudget = (mem = totalmem()) => Math.round(Math.min(192e6, Math.max(24e6, mem / 64)));
 
 /** at most n points, evenly spread (the last one kept) */

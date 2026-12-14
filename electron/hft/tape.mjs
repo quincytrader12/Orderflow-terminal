@@ -14,7 +14,7 @@
 //
 // The writer keeps a small buffer per file and appends it every few seconds (asynchronously: the
 // desktop process never waits on the disk); old days are deleted to stay under a size cap.
-import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, promises as fsp } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, statSync, unlinkSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 
 export const REC = 32;
@@ -42,15 +42,111 @@ export function putRec(buf, off, dayStart, kind, t, a = 0, b = 0, c = 0, d = 0, 
   buf.writeFloatLE(f, off + 28);
 }
 
+/** how much of a tape file a view holds at once: 64k records */
+export const WIN = 65_536 * REC;
+
+/**
+ * A day of tape left on disk and read a window at a time, in place of the whole file in memory.
+ * Node has no memory mapping, so this does what one would do for the breeder: the bytes stay in the
+ * file, Windows keeps the parts in use in its file cache (memory it can hand back at any moment,
+ * because the file is already on disk — unlike the breeder's own memory, which goes to the page file
+ * when the computer runs short), and the breeder holds just the window it is reading. The replays
+ * read each day front to back, so a window is read once per pass.
+ *   `start` is the byte in the file where the view begins, `length` how many bytes it covers (whole
+ *   records). A file deleted or cut short while it is read ends the view where the file ends.
+ * It answers the few Buffer reads the replay code uses (length, readUInt32LE, readUInt8, readFloatLE).
+ */
+export class TapeView {
+  constructor(path, start = 0, length = 0, win = WIN) {
+    this.path = path;
+    this.start = start;
+    this.length = Math.floor(Math.max(0, length) / REC) * REC;
+    this.winBytes = Math.max(REC, Math.floor(win / REC) * REC);
+    this.w = null;
+    this.lo = 0;
+    this.hi = 0;
+  }
+  /** the whole of a tape file (whole records only: the writer may be adding to it) */
+  static of(path, bytes) {
+    let size = bytes;
+    if (!(size >= 0)) {
+      try {
+        size = statSync(path).size;
+      } catch {
+        size = 0;
+      }
+    }
+    return new TapeView(path, 0, size);
+  }
+  /** the window index of the record at byte `off` (−1 past the end): the window is read when needed */
+  at(off) {
+    if (off >= this.lo && off + REC <= this.hi) return off - this.lo;
+    if (off < 0 || off + REC > this.length) return -1;
+    const lo = Math.floor(off / this.winBytes) * this.winBytes;
+    const want = Math.min(this.winBytes, this.length - lo);
+    this.w ??= Buffer.allocUnsafe(this.winBytes);
+    let got = 0;
+    try {
+      const fd = openSync(this.path, 'r');
+      try {
+        while (got < want) {
+          const n = readSync(fd, this.w, got, want - got, this.start + lo + got);
+          if (n <= 0) break;
+          got += n;
+        }
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      got = 0;
+    }
+    got = Math.floor(got / REC) * REC;
+    // the file is shorter than when the view was made (deleted or cut): the tape ends here
+    if (got < want) this.length = lo + got;
+    this.lo = lo;
+    this.hi = lo + got;
+    return off + REC <= this.hi ? off - lo : -1;
+  }
+  readUInt32LE(off) {
+    const i = this.at(off - (off % REC));
+    return i < 0 ? 0 : this.w.readUInt32LE(i + (off % REC));
+  }
+  readUInt8(off) {
+    const i = this.at(off - (off % REC));
+    return i < 0 ? 0 : this.w.readUInt8(i + (off % REC));
+  }
+  readFloatLE(off) {
+    const i = this.at(off - (off % REC));
+    return i < 0 ? 0 : this.w.readFloatLE(i + (off % REC));
+  }
+  /** let the window go (the file stays where it is) */
+  drop() {
+    this.w = null;
+    this.lo = this.hi = 0;
+  }
+}
+
+/** a whole buffer as a view (the tests and the live desk hand the cursor buffers) */
+class BufView {
+  constructor(buf) {
+    this.w = buf;
+    this.length = Math.floor(buf.length / REC) * REC;
+  }
+  at(off) {
+    return off >= 0 && off + REC <= this.length ? off : -1;
+  }
+  drop() {}
+}
+const viewOf = (x) => (x == null ? null : x instanceof TapeView ? x : new BufView(x));
+
 /** a reader over one day's records (and optionally the bench coin's day, merged in time order as BENCH records) */
 export class Cursor {
+  /** `buf` and `bench`: a Buffer or a TapeView */
   constructor(buf, dayStart, bench = null) {
-    this.buf = buf;
-    this.n = Math.floor(buf.length / REC);
+    this.A = viewOf(buf);
     this.i = 0;
     this.day = dayStart;
-    this.bench = bench;
-    this.bn = bench ? Math.floor(bench.length / REC) : 0;
+    this.B = viewOf(bench);
     this.bi = 0;
     this.skipBenchToBook();
     this.kind = 0;
@@ -58,23 +154,38 @@ export class Cursor {
     this.a = this.b = this.c = this.d = this.e = this.f = 0;
   }
   skipBenchToBook() {
-    while (this.bi < this.bn && this.bench.readUInt8(this.bi * REC + 4) !== BOOK) this.bi++;
+    const B = this.B;
+    if (!B) return;
+    for (;;) {
+      const j = B.at(this.bi * REC);
+      if (j < 0 || B.w.readUInt8(j + 4) === BOOK) return;
+      this.bi++;
+    }
   }
   /** the next record into this.kind/t/a…f; false at the end */
   next() {
-    const ta = this.i < this.n ? this.buf.readUInt32LE(this.i * REC) : Infinity;
-    const tb = this.bi < this.bn ? this.bench.readUInt32LE(this.bi * REC) : Infinity;
-    if (ta === Infinity && tb === Infinity) return false;
+    const A = this.A;
+    const B = this.B;
+    const ia = A.at(this.i * REC);
+    const ib = B ? B.at(this.bi * REC) : -1;
+    const ta = ia >= 0 ? A.w.readUInt32LE(ia) : Infinity;
+    const tb = ib >= 0 ? B.w.readUInt32LE(ib) : Infinity;
+    if (ta === Infinity && tb === Infinity) {
+      // done: the windows are let go at once (a replay walks several days in turn)
+      A.drop();
+      B?.drop();
+      return false;
+    }
     let src;
     let off;
     if (tb < ta) {
-      src = this.bench;
-      off = this.bi * REC;
+      src = B.w;
+      off = ib;
       this.bi++;
       this.kind = BENCH;
     } else {
-      src = this.buf;
-      off = this.i * REC;
+      src = A.w;
+      off = ia;
       this.i++;
       this.kind = src.readUInt8(off + 4);
     }
@@ -85,7 +196,7 @@ export class Cursor {
     this.d = src.readFloatLE(off + 20);
     this.e = src.readFloatLE(off + 24);
     this.f = src.readFloatLE(off + 28);
-    if (src === this.bench) this.skipBenchToBook();
+    if (this.kind === BENCH) this.skipBenchToBook();
     return true;
   }
 }
