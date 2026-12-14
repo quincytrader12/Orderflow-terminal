@@ -147,6 +147,50 @@ describe('the Monday model', () => {
   });
 });
 
+describe('the Judas swing', () => {
+  // the Asian range and the midnight open at 100; London (2:30) runs below both, then closes back above
+  const london = (t) => {
+    if (t >= nyT(2, 30) && t < nyT(2, 35)) return [100, 100, 99, 99.2];
+    if (t >= nyT(2, 35) && t < nyT(2, 40)) return [99.2, 100.3, 99.2, 100.3];
+    if (t >= nyT(2, 40) && t < nyT(4)) return [100.3, 100.35, 100.25, 100.3];
+    return [100, 100.05, 99.95, 100];
+  };
+  const g = { ...base, sess: 'london', ref: 'mo', jbias: 'none', jmin: 1, jtrig: 'reclaim', late: 30, jtgt: 'liq' };
+
+  it('ICT: London runs below the midnight open, closes back above it — buy, stop under the false move', () => {
+    const e = new Engine({ tf: 5, htf: 60 });
+    const ords = run(e, nyT(-6), nyT(4), london, new Bot('judas', g));
+    expect(ords.length).toBe(1);
+    expect(ords[0]).toMatchObject({ dir: 1, stop: 99, at: nyT(2, 40) });
+    expect(ords[0].why).toMatch(/London Judas below the midnight open/);
+  });
+
+  it('ICT: no Judas when both sides of the Asian range are run, when the turn comes too late, or outside the session', () => {
+    const both = (t) => (t >= nyT(2, 15) && t < nyT(2, 20) ? [100, 100.9, 100, 100] : london(t));
+    expect(run(new Engine({ tf: 5, htf: 60 }), nyT(-6), nyT(4), london, new Bot('judas', { ...g, ref: 'asia' })).length).toBe(1);
+    expect(run(new Engine({ tf: 5, htf: 60 }), nyT(-6), nyT(4), both, new Bot('judas', { ...g, ref: 'asia' })).length).toBe(0);
+    const late = (t) => (t >= nyT(2, 35) && t < nyT(3, 20) ? [99.2, 99.25, 99.15, 99.2] : t >= nyT(3, 20) && t < nyT(3, 25) ? [99.2, 100.3, 99.2, 100.3] : london(t));
+    expect(run(new Engine({ tf: 5, htf: 60 }), nyT(-6), nyT(4), late, new Bot('judas', g)).length).toBe(0);
+    expect(run(new Engine({ tf: 5, htf: 60 }), nyT(-6), nyT(4), london, new Bot('judas', { ...g, sess: 'ny' })).length).toBe(0);
+  });
+
+  it("CRT: the 5 am candle opens, purges the 1 am candle's low in its first hour, turns back through its open — buy to the 1 am high", () => {
+    const e = new Engine({ tf: 5, htf: 60 });
+    const bot = new Bot('crtJudas', { ...base, ctf: '4h', purge: true, early: 0.25, jmin: 1, jtrig: 'open', ctgt: 'far' });
+    const ords = run(e, nyT(-3), nyT(7), (t) => {
+      if (t === nyT(2)) return [100, 102, 100, 100];
+      if (t === nyT(3)) return [100, 100, 99, 100];
+      if (t >= nyT(5, 10) && t < nyT(5, 15)) return [100, 100, 98.5, 99.4];
+      if (t >= nyT(5, 15) && t < nyT(5, 30)) return [99.4, 99.5, 99.3, 99.4];
+      if (t >= nyT(5, 30) && t < nyT(5, 35)) return [99.4, 100.2, 99.4, 100.2];
+      if (t >= nyT(5, 35)) return [100.2, 100.25, 100.15, 100.2];
+      return [100, 100.05, 99.95, 100];
+    }, bot);
+    expect(ords.length).toBe(1);
+    expect(ords[0]).toMatchObject({ dir: 1, stop: 98.5, target: 102, at: nyT(5, 35) });
+  });
+});
+
 describe('every model', () => {
   it('has genes that never collide with the shared ones, words, and a source', () => {
     const shared = new Set(['tf', 'htf', 'anchor', 'k', 'dispK', 'kz', 'bias', 'tgt', 'rr', 'minRR', 'pad', 'be', 'ttl', 'minStop', 'wknd', 'hold']);

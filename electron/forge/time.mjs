@@ -133,7 +133,7 @@ export const SILVER_BULLET = [
   [10 * 60, 11 * 60],
   [14 * 60, 15 * 60],
 ];
-export const KZ_IDS = ['any', 'london', 'ny', 'londonNy', 'pm', 'all'];
+export const KZ_IDS = ['any', 'london', 'ny', 'londonNy', 'pm', 'all', 'noLunch'];
 
 /** is t inside the killzone set `id` ('any' always; 'all' any of London, NY AM, London close, NY PM) */
 export function inKillzone(t, id) {
@@ -151,6 +151,9 @@ export function inKillzone(t, id) {
       return inz(KILLZONES.pm);
     case 'all':
       return inz(KILLZONES.london) || inz(KILLZONES.ny) || inz(KILLZONES.londonClose) || inz(KILLZONES.pm);
+    case 'noLunch':
+      // ICT's New York lunch rule: no new trades 12:00–13:30
+      return !(m >= 12 * 60 && m < 13 * 60 + 30);
     default:
       return true;
   }
@@ -161,7 +164,7 @@ export function inSilverBullet(t) {
   return SILVER_BULLET.some((z) => m >= z[0] && m < z[1]);
 }
 
-export const KZ_WORD = { any: 'any time', london: 'the London killzone', ny: 'the New York killzone', londonNy: 'the London and New York killzones', pm: 'the New York PM session', all: 'the killzones' };
+export const KZ_WORD = { any: 'any time', london: 'the London killzone', ny: 'the New York killzone', londonNy: 'the London and New York killzones', pm: 'the New York PM session', all: 'the killzones', noLunch: 'any time but the New York lunch' };
 
 /**
  * ICT's macros: the 20–30 minute windows New York time when the algorithm is said to seek liquidity or

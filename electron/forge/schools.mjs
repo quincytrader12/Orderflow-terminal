@@ -9,7 +9,14 @@
 //             raid of one side and the turn back inside
 //   monday    the Monday model: Monday's range is the week's CRT range — Tuesday or Wednesday raids
 //             one side, closes back in, and the week delivers to the other side
+//   crtJudas  the Judas inside the candle (AMD in one candle): a 4-hour (or daily) candle opens, its first
+//             part runs the wrong way past its open — purging the previous candle's high or low — then
+//             turns back through the open; the candle delivers to the previous candle's far side
 // ICT
+//   judas     the Judas swing: the false move at the start of Asia (20:00–24:00), London (2:00–5:00) or New
+//             York (7:00–10:00) against the day's direction — past the midnight open, the Asian range,
+//             yesterday's high or low, London's range, or the 8:30 / 9:30 open — then back across that
+//             level; stop past the false move's extreme; Tuesday–Thursday filter; midnight-open target
 //   fpfvg     the first presented fair value gap after the 9:30 open (or midnight, or London)
 //   venom     opening-range raids: the 8:00–9:30 range (Venom), the 9:30–10:00 opening range, the Asian
 //             range, the London opening hour — one side run after it forms, the turn, the far side
@@ -49,19 +56,48 @@ const MIN = 60_000;
 const H = 3_600_000;
 
 // ----- helpers (the same reads as the core models)
-const trig = (ev, kind, dir) => (kind === 'cisd' ? ev.cisd === dir : kind === 'mss' ? ev.mss?.dir === dir && ev.mss.displaced : kind === 'fvg' ? ev.fvg?.dir === dir : false);
-const hiSince = (e, from) => {
+/**
+ * the Judas run since t0: the FIRST side pushed past [lo, hi] by more than m (noise inside m is ignored), and that
+ * side's extreme since. A bar that clears both sides at once is no Judas; for a range (lo < hi) a later clear run
+ * of the other side before any close back inside cancels it too (both sides taken), while for a single price (an open) the run
+ * back across is the reversal itself.
+ */
+export const judasRun = (e, st, key, t0, from, lo, hi, m) => {
+  let r = st[key];
+  if (!r || r.t0 !== t0) r = st[key] = { t0, j: barAt(e, from), side: 0, x: NaN, ix: -1, back: false };
+  const point = lo === hi;
+  for (let j = r.j; j <= e.i; j++) {
+    const dn = e.s.l[j] < lo - m;
+    const up = e.s.h[j] > hi + m;
+    if (r.side === 0) {
+      if (dn && up) r.side = 9;
+      else if (dn) Object.assign(r, { side: 1, x: e.s.l[j], ix: j });
+      else if (up) Object.assign(r, { side: -1, x: e.s.h[j], ix: j });
+    } else if (r.side !== 9) {
+      if (r.side > 0 ? e.s.l[j] < r.x : e.s.h[j] > r.x) Object.assign(r, { x: r.side > 0 ? e.s.l[j] : e.s.h[j], ix: j });
+      // back across the level on a close: the turn has begun, a run of the far side from here is the delivery
+      if ((e.s.c[j] - (r.side > 0 ? lo : hi)) * r.side > 0) r.back = true;
+      if (!point && !r.back && (r.side > 0 ? up : dn)) r.side = 9;
+    }
+  }
+  r.j = Math.max(r.j, e.i + 1);
+  return r.side === 1 || r.side === -1 ? r : null;
+};
+const K_IDS = ['k17', 'k21', 'k1', 'k5', 'k9', 'k13'];
+const K_PREV = { k21: 'k17', k1: 'k21', k5: 'k1', k9: 'k5', k13: 'k9', k17: 'k13' };
+export const trig = (ev, kind, dir) => (kind === 'cisd' ? ev.cisd === dir : kind === 'mss' ? ev.mss?.dir === dir && ev.mss.displaced : kind === 'fvg' ? ev.fvg?.dir === dir : false);
+export const hiSince = (e, from) => {
   let x = -Infinity;
   for (let j = Math.max(0, from); j <= e.i; j++) x = Math.max(x, e.s.h[j]);
   return x;
 };
-const loSince = (e, from) => {
+export const loSince = (e, from) => {
   let x = Infinity;
   for (let j = Math.max(0, from); j <= e.i; j++) x = Math.min(x, e.s.l[j]);
   return x;
 };
 /** the first bar at or after time t */
-const barAt = (e, t) => {
+export const barAt = (e, t) => {
   const s = e.s.t;
   let lo = 0;
   let hi = s.length - 1;
@@ -74,7 +110,7 @@ const barAt = (e, t) => {
   return lo;
 };
 /** the run of one side of a range since `from`: highs and lows of the bars since then */
-const runSince = (e, t) => {
+export const runSince = (e, t) => {
   const j = barAt(e, t);
   return j > e.i ? null : { hi: hiSince(e, j), lo: loSince(e, j), j };
 };
@@ -93,7 +129,7 @@ const K_NEXT = { k17: 'k21', k21: 'k1', k1: 'k5', k5: 'k9', k9: 'k13', k13: 'k17
 const OR_IDS = ['ny930·5', 'ny930·15', 'ny930·30', 'ny930·60', 'ldn·15', 'ldn·30', 'ldn·60', 'mid·15', 'mid·30', 'mid·60', 'utc·15', 'utc·30', 'utc·60', 'asia'];
 
 /** a CRT read of range r1 (C1) by the run since it ended: one side raided, price back inside */
-function crtRead(e, r1, run) {
+export function crtRead(e, r1, run) {
   if (!run) return 0;
   const raidH = run.hi > r1.h;
   const raidL = run.lo < r1.l;
@@ -102,7 +138,7 @@ function crtRead(e, r1, run) {
   if (p >= r1.h || p <= r1.l) return 0;
   return raidH ? -1 : 1;
 }
-const crtTarget = (r1, dir, kind) => (kind === 'mid' ? (r1.h + r1.l) / 2 : kind === 'far' ? (dir < 0 ? r1.l : r1.h) : NaN);
+export const crtTarget = (r1, dir, kind) => (kind === 'mid' ? (r1.h + r1.l) / 2 : kind === 'far' ? (dir < 0 ? r1.l : r1.h) : NaN);
 
 // ----- the models' genes (each a list of choices, as in models.mjs)
 export const SCHOOL_MODELS = {
@@ -121,6 +157,20 @@ export const SCHOOL_MODELS = {
     ownTime: true,
     styles: ['intraday'],
     genes: { mref: ['ny', 'utc'], days: ['tue', 'tuewed', 'wed', 'any'], trig: ['cisd', 'mss'], ctgt: ['mid', 'far', 'liq'], sess: ['any', 'kz'] },
+  },
+  crtJudas: {
+    name: 'CRT Judas',
+    title: 'CRT Judas (manipulation inside the candle)',
+    school: 'CRT',
+    ownTime: true,
+    genes: { ctf: ['4h', 'day'], purge: [true, false], early: [0.25, 0.5], jmin: [0.5, 1, 2], jtrig: ['open', 'cisd', 'mss'], ctgt: ['mid', 'far', 'liq'] },
+  },
+  judas: {
+    name: 'Judas',
+    title: 'ICT Judas swing',
+    school: 'ICT',
+    ownTime: true,
+    genes: { sess: ['london', 'ny', 'both', 'asia'], ref: ['mo', 'asia', 'pd', 'o830', 'o930', 'ldn'], jdays: ['any', 'tuethu'], jbias: ['none', 'pdc', 'wopen'], jmin: [0.5, 1, 2], jtrig: ['reclaim', 'cisd', 'mss'], late: [30, 60, 120], jtgt: ['asia', 'pd', 'mo', 'liq'] },
   },
   fpfvg: {
     name: '1st FVG',
@@ -243,6 +293,142 @@ export const SCHOOL_DECIDE = {
     if (!dir || !trig(ev, g.trig, dir)) return null;
     st.used = mt0;
     return { dir, stop: dir < 0 ? run.hi : run.lo, target: crtTarget(M, dir, g.ctgt), why: `Monday ${dir < 0 ? 'high' : 'low'} raided` };
+  },
+
+  judas(e, g, st, ev) {
+    const q = e.q;
+    if (!q) return null;
+    // ICT: the Judas is most reliable Tuesday to Thursday
+    if (g.jdays === 'tuethu' && !(q.wq >= 1 && q.wq <= 3)) return null;
+    const off = ev.t - q.dayTrue;
+    const sess = [];
+    if (g.sess === 'asia') sess.push(['Asia', -4 * H, 0]);
+    if (g.sess === 'london' || g.sess === 'both') sess.push(['London', 2 * H, 5 * H]);
+    if (g.sess === 'ny' || g.sess === 'both') sess.push(['New York', 7 * H, 10 * H]);
+    const S = sess.find(([, a, b]) => off >= a && off < b);
+    if (!S) return null;
+    const [name, a] = S;
+    const s0 = q.dayTrue + a;
+    if (st.used === s0) return null;
+    const A = e.win('asia');
+    const asia = A && !A.partial && A.t1 <= s0 && s0 - A.t1 < 12 * H ? A : null;
+    const C = e.win('cbdr');
+    const cbdr = C && !C.partial && C.t1 <= s0 && s0 - C.t1 < 12 * H ? C : null;
+    const ny = name === 'New York';
+    // the level the false move runs past (and the time its run is counted from)
+    let lo;
+    let hi;
+    let word;
+    let from = s0;
+    if (g.ref === 'mo') {
+      // in Asia the midnight open is still to come: the 18:00 open stands in for it
+      lo = hi = name === 'Asia' ? e.day?.o : e.midnightOpen;
+      word = name === 'Asia' ? 'the 18:00 open' : 'the midnight open';
+    } else if (g.ref === 'asia') {
+      // in Asia itself, the range before it: the central bank dealers range
+      const R = name === 'Asia' ? cbdr : asia;
+      if (!R) return null;
+      lo = R.l;
+      hi = R.h;
+      word = name === 'Asia' ? 'the CBDR' : 'the Asian range';
+    } else if (g.ref === 'pd') {
+      if (!e.prevDay) return null;
+      lo = e.prevDay.l;
+      hi = e.prevDay.h;
+      word = "yesterday's range";
+    } else if (g.ref === 'ldn') {
+      // New York runs London's high or low
+      if (!ny) return null;
+      const j2 = barAt(e, q.dayTrue + 2 * H);
+      const j5 = barAt(e, q.dayTrue + 5 * H);
+      if (j5 > e.i || j5 <= j2) return null;
+      hi = -Infinity;
+      lo = Infinity;
+      for (let j = j2; j < j5; j++) {
+        hi = Math.max(hi, e.s.h[j]);
+        lo = Math.min(lo, e.s.l[j]);
+      }
+      word = "London's range";
+    } else {
+      // the 8:30 or 9:30 open: New York only, the run counted from that minute
+      if (!ny) return null;
+      const at = q.dayTrue + (g.ref === 'o930' ? 9.5 : 8.5) * H;
+      const j = barAt(e, at);
+      if (j > e.i) return null;
+      lo = hi = e.s.o[j];
+      word = g.ref === 'o930' ? 'the 9:30 open' : 'the 8:30 open';
+      from = at;
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || !(e.atr > 0)) return null;
+    const r = judasRun(e, st, 'jr', s0, from, lo, hi, g.jmin * e.atr);
+    if (!r) return null;
+    const dir = r.side;
+    const ext = r.x;
+    if (ev.t - e.s.t[r.ix] > g.late * MIN) return null;
+    // against the day's direction
+    if (g.jbias === 'pdc') {
+      const P = e.prevDay;
+      if (!P || (P.c > (P.h + P.l) / 2 ? 1 : -1) !== dir) return null;
+    } else if (g.jbias === 'wopen') {
+      const wo = e.week?.o;
+      const so = e.s.o[Math.min(e.i, barAt(e, s0))];
+      if (!Number.isFinite(wo) || (so > wo ? 1 : -1) !== dir) return null;
+    }
+    // back across the level
+    const lvl = dir > 0 ? lo : hi;
+    if ((e.price - lvl) * dir <= 0) return null;
+    if (g.jtrig === 'reclaim') {
+      if (e.i < 1 || (e.s.c[e.i - 1] - lvl) * dir > 0) return null;
+    } else if (!trig(ev, g.jtrig, dir)) return null;
+    const mo = name === 'Asia' ? e.day?.o : e.midnightOpen;
+    const target = g.jtgt === 'asia' ? (asia ? (dir > 0 ? asia.h : asia.l) : NaN) : g.jtgt === 'pd' ? ((dir > 0 ? e.prevDay?.h : e.prevDay?.l) ?? NaN) : g.jtgt === 'mo' ? (Number.isFinite(mo) && g.ref !== 'mo' ? mo : NaN) : NaN;
+    if (Number.isFinite(target) && (target - e.price) * dir <= 0) return null;
+    st.used = s0;
+    return { dir, stop: ext, target, why: `${name} Judas ${dir > 0 ? 'below' : 'above'} ${word}` };
+  },
+
+  crtJudas(e, g, st, ev) {
+    let cur;
+    let prev;
+    let len;
+    if (g.ctf === 'day') {
+      if (!e.day || !e.prevDay) return null;
+      cur = { t0: e.day.t, o: e.day.o };
+      prev = e.prevDay;
+      len = 24 * H;
+    } else {
+      const k = K_IDS.find((id) => {
+        const c = e.W[id]?.cur;
+        return c && !c.done && ev.t >= c.t0 && ev.t < c.t1;
+      });
+      if (!k) return null;
+      cur = e.W[k].cur;
+      const pw = e.W[K_PREV[k]];
+      prev = pw?.cur?.done && pw.cur.t1 === cur.t0 ? pw.cur : pw?.prev?.t1 === cur.t0 ? pw.prev : null;
+      if (cur.partial || !prev) return null;
+      len = 4 * H;
+    }
+    if (st.used === cur.t0) return null;
+    const into = ev.t - cur.t0;
+    // the turn comes before the candle's last quarter (the distribution needs time)
+    if (into > 0.75 * len) return null;
+    if (!(e.atr > 0)) return null;
+    const o = cur.o;
+    // the Judas: the candle's first clear run past its open, its extreme printed early (and past the previous candle's)
+    const r = judasRun(e, st, 'cr', cur.t0, cur.t0, o, o, g.jmin * e.atr);
+    if (!r || e.s.t[r.ix] >= cur.t0 + g.early * len) return null;
+    const dir = r.side;
+    if (g.purge && (dir > 0 ? r.x >= prev.l : r.x <= prev.h)) return null;
+    // back through the open, and back inside the previous candle's range when it was purged
+    if ((e.price - o) * dir <= 0) return null;
+    if (g.purge && (e.price <= prev.l || e.price >= prev.h)) return null;
+    if (g.jtrig === 'open') {
+      if (e.i < 1 || (e.s.c[e.i - 1] - o) * dir > 0) return null;
+    } else if (!trig(ev, g.jtrig, dir)) return null;
+    const target = crtTarget(prev, dir, g.ctgt);
+    if (Number.isFinite(target) && (target - e.price) * dir <= 0) return null;
+    st.used = cur.t0;
+    return { dir, stop: r.x, target, why: `${g.ctf === 'day' ? 'daily' : '4H'} candle Judas ${dir > 0 ? 'below' : 'above'} its open${g.purge ? ', previous candle purged' : ''}` };
   },
 
   fpfvg(e, g, st, ev) {
@@ -719,6 +905,10 @@ export function schoolWords(model, g) {
       return [g.ref === 'day' ? 'daily range' : 'weekly range', `${g.trig.toUpperCase()} entry`, { mid: 'to 50%', far: 'to the far side', liq: 'to liquidity' }[g.ctgt], g.key === 'pd' ? 'premium/discount' : ''];
     case 'monday':
       return [g.mref === 'utc' ? 'UTC Monday' : 'New York Monday', { tue: 'Tuesday raid', wed: 'Wednesday raid', tuewed: 'Tue/Wed raid', any: 'any weekday raid' }[g.days], `${g.trig.toUpperCase()} entry`, { mid: 'to 50%', far: 'to the far side', liq: 'to liquidity' }[g.ctgt], g.sess === 'kz' ? 'killzones' : ''];
+    case 'judas':
+      return [{ london: 'London Judas', ny: 'New York Judas', both: 'London / New York Judas', asia: 'Asian Judas' }[g.sess], { mo: 'past the midnight open', asia: 'past the Asian range', pd: "past yesterday's high/low", o830: 'past the 8:30 open', o930: 'past the 9:30 open', ldn: "past London's high/low" }[g.ref], g.jdays === 'tuethu' ? 'Tue–Thu' : '', { none: '', pdc: "against yesterday's close", wopen: 'against the weekly open' }[g.jbias], `by ${g.jmin}× ATR`, { reclaim: 'on the reclaim', cisd: 'CISD entry', mss: 'MSS entry' }[g.jtrig], `turn within ${g.late}m`, { asia: 'to the Asian range far side', pd: "to yesterday's far side", mo: 'to the midnight open', liq: 'to liquidity' }[g.jtgt]];
+    case 'crtJudas':
+      return [g.ctf === 'day' ? 'daily candle' : '4H candle', g.purge ? 'purges the previous candle' : 'past the open', `in the first ${g.early * 100}%`, `by ${g.jmin}× ATR`, { open: 'back through the open', cisd: 'CISD entry', mss: 'MSS entry' }[g.jtrig], { mid: 'to 50%', far: 'to the far side', liq: 'to liquidity' }[g.ctgt]];
     case 'fpfvg':
       return [`after the ${{ ny930: '9:30', mid: 'midnight', ldn: 'London' }[g.open]} open`, `within ${g.until}m`, g.at === 'ce' ? 'at CE' : 'at the edge', g.stopAt === 'gap' ? 'stop past the gap' : 'stop at the swing', g.needSweep ? 'after a sweep' : ''];
     case 'venom':
@@ -763,12 +953,14 @@ export function schoolWords(model, g) {
 }
 
 /** models whose targets come from their own reading (no generic target words) */
-export const OWN_TARGET = new Set(['crt159', 'crtDay', 'monday', 'venom', 'mmxm', 'cbdr', 'wprofile', 'ogap', 'qm', 'wyckoff', 'orb']);
+export const OWN_TARGET = new Set(['judas', 'crtJudas', 'crt159', 'crtDay', 'monday', 'venom', 'mmxm', 'cbdr', 'wprofile', 'ogap', 'qm', 'wyckoff', 'orb']);
 
 export const SCHOOL_SOURCES = {
   crt159: 'CRT 1/5/9 am: the 4-hour candles on the New York 17:00 grid — the range, the raid that closes back in, the delivery (Asia range, London manipulation, New York distribution).',
   crtDay: 'CRT on the daily and weekly candle: yesterday or last week as the range, today or this week as the raid and the close back inside.',
   monday: "CRT Monday model: Monday's range as the week's reference candle; Tuesday or Wednesday raids one side and the week delivers to the other.",
+  judas: "ICT Judas swing: the false move early in London (2:00–5:00 New York) or New York (7:00–10:00) against the day's direction — past the midnight open, the Asian range, yesterday's high or low or the 8:30 open — then the reversal; the stop past the false move's extreme.",
+  crtJudas: "CRT Judas: the manipulation leg inside the range candle (AMD in one candle) — its first part runs past its open and purges the previous candle's high or low, then turns back through the open and delivers to the previous candle's far side.",
   fpfvg: 'ICT first presented fair value gap: the first gap all of whose candles print after the 9:30 open (also midnight and London), entered on the retrace.',
   venom: 'ICT Venom / opening range: the 8:00–9:30 range (or the 9:30–10:00 opening range, Asia, London) run on one side after it forms, then the turn back to the other.',
   macro: 'ICT macros: 2:33, 4:03, 8:50, 9:50, 10:50, 11:50, 13:10, 15:15 New York — windows when liquidity is sought or a gap rebalanced.',

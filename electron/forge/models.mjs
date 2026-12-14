@@ -30,9 +30,13 @@
 // and the deeper schools in schools.mjs: CRT 1/5/9 am, daily/weekly CRT, the Monday model; ICT's first
 // presented FVG, opening-range raids (Venom), macros, the market maker models, CBDR deviations, weekly
 // profiles, BPR, opening gaps; SMC's CHoCH, mitigation, quasimodo, flips, supply and demand, Wyckoff,
-// rejection blocks; and the opening range breakouts (classic, first candle, volatility, ACD).
+// rejection blocks; and the opening range breakouts (classic, first candle, volatility, ACD); and the
+// models the deep research found missing, in schools2.mjs (One Shot One Kill, London close, PM session,
+// last hour, IPDA, Raschke's turtle soup, ADR, propulsion blocks, liquidity voids, continuation from the
+// extreme, Wyckoff LPS, CRT purge rules, the failed ORB, Initial Balance, open types, intraday momentum).
 import { KZ_IDS } from './time.mjs';
 import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES } from './schools.mjs';
+import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
 
 const MIN = 60_000;
 
@@ -43,7 +47,7 @@ export const STRUCT = {
 };
 const COMMON = {
   kz: KZ_IDS,
-  bias: ['none', 'htf', 'day', 'open', 'trend'],
+  bias: ['none', 'htf', 'day', 'open', 'trend', 'moDisc'],
   tgt: ['liq', 'rr'],
   rr: [1.5, 2, 2.5, 3, 4, 5],
   minRR: [1, 1.5, 2, 3],
@@ -75,6 +79,7 @@ export const MODELS = {
   ifvg: { school: 'ICT', name: 'iFVG', title: 'Inversion fair value gap', genes: { needSweep: [true, false], at: ['edge', 'ce'] } },
   mtf: { school: 'ICT', name: 'HTF gap', title: 'HTF gap + LTF shift', genes: { trig: ['mss', 'cisd'], stopAt: ['ltf', 'htf'] } },
   ...SCHOOL_MODELS,
+  ...MORE_MODELS,
 };
 export const MODEL_IDS = Object.keys(MODELS);
 
@@ -415,7 +420,7 @@ const DECIDE = {
     }
     st.used = id;
     const target = g.qtgt === 'q1' ? (dir > 0 ? q1.h : q1.l) : NaN;
-    return { dir, stop: dir > 0 ? st.lo : st.hi, target, why: `Q2 ran the Q1 ${dir > 0 ? 'low' : 'high'}${g.psp ? ', PSP' : ''}` };
+    return { dir, stop: dir > 0 ? st.lo : st.hi, target, why: `Q2 ran the Q1 ${dir > 0 ? 'low' : 'high'}${g.psp ? ', SSMT' : ''}` };
   },
 
   smt(e, g, st, ev) {
@@ -454,7 +459,7 @@ const DECIDE = {
     return null;
   },
 };
-Object.assign(DECIDE, SCHOOL_DECIDE);
+Object.assign(DECIDE, SCHOOL_DECIDE, MORE_DECIDE);
 
 // ----- words
 
@@ -465,8 +470,8 @@ export function botName(model, g) {
   return `${MODELS[model]?.name ?? model} · ${tfWord(g.tf)}/${tfWord(g.htf)}`;
 }
 
-const KZW = { any: '', london: 'London', ny: 'New York', londonNy: 'London + NY', pm: 'NY PM', all: 'killzones' };
-const BIASW = { none: '', htf: 'HTF bias', day: 'daily bias', open: 'midnight-open bias', trend: 'with trend' };
+const KZW = { any: '', london: 'London', ny: 'New York', londonNy: 'London + NY', pm: 'NY PM', all: 'killzones', noLunch: 'no NY lunch' };
+const BIASW = { none: '', htf: 'HTF bias', day: 'daily bias', open: 'midnight-open bias', trend: 'with trend', moDisc: 'buy below / sell above the midnight open' };
 
 /** the genes that matter, in a trader's words */
 export function describe(model, g) {
@@ -501,7 +506,7 @@ export function describe(model, g) {
       out.push(`${g.level === 'any' ? 'any' : g.level} levels`, g.confirm === 'raid' ? 'on the raid close' : 'on CISD');
       break;
     case 'qt':
-      out.push(g.cycle === 'day' ? 'daily cycle' : '90-minute cycle', g.phase === 'q2' ? 'Q2 only' : 'Q2–Q3', `${g.trig.toUpperCase()} trigger`, g.trueOpen ? 'from the true open' : '', g.psp ? 'PSP' : '', { q1: 'to Q1 far side', liq: 'to liquidity', rr: `${g.rr}R` }[g.qtgt]);
+      out.push(g.cycle === 'day' ? 'daily cycle' : '90-minute cycle', g.phase === 'q2' ? 'Q2 only' : 'Q2–Q3', `${g.trig.toUpperCase()} trigger`, g.trueOpen ? 'from the true open' : '', g.psp ? 'SSMT vs Q1' : '', { q1: 'to Q1 far side', liq: 'to liquidity', rr: `${g.rr}R` }[g.qtgt]);
       break;
     case 'smt':
       out.push(`${g.trig.toUpperCase()} within ${g.within}`, g.raidOnly ? 'raids only' : '');
@@ -513,11 +518,11 @@ export function describe(model, g) {
       out.push(`${tfWord(g.htf)} gap`, `${g.trig.toUpperCase()} trigger`, g.stopAt === 'htf' ? 'stop past the HTF gap' : 'stop at the LTF swing');
       break;
     default:
-      out.push(...(schoolWords(model, g) ?? []));
+      out.push(...(schoolWords(model, g) ?? moreWords(model, g) ?? []));
   }
   if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
-  if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
+  if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };
@@ -538,6 +543,7 @@ export const SOURCES = {
   ifvg: 'ICT inversion fair value gap: a gap closed through flips sides.',
   mtf: 'Top-down: a higher-timeframe gap as the point of interest, a lower-timeframe shift as the entry.',
   ...SCHOOL_SOURCES,
+  ...MORE_SOURCES,
 };
 
 /** the models a style breeds: the weekly ones only intraday (a scalper's hold cannot reach the week's other side) */

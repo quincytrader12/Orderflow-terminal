@@ -126,6 +126,8 @@ export class Engine {
     // session windows, the trading days behind, the current week's days, the opening gaps
     this.W = Object.fromEntries(WINDOW_IDS.map((id) => [id, { cur: null, prev: null }]));
     this.days = [];
+    /** the last 61 trading days' highs and lows (ICT's IPDA 20 / 40 / 60-day ranges) */
+    this.dayHist = [];
     this.dstat = null;
     this.weekDays = [];
     this.utcMon = null;
@@ -326,6 +328,8 @@ export class Engine {
 
   /** a trading day ended: the history behind NR4 / NR7, inside days, the day's ATR and Crabel's stretch */
   endDay(d) {
+    this.dayHist.push({ t: d.t, h: d.h, l: d.l, c: d.c });
+    if (this.dayHist.length > 61) this.dayHist.shift();
     this.days.push(d);
     if (this.days.length > 12) this.days.shift();
     if (Number.isInteger(d.wq) && d.wq <= 4) this.weekDays.push(d);
@@ -767,6 +771,9 @@ export class Engine {
         return Number.isFinite(this.midnightOpen) ? (this.price > this.midnightOpen ? 1 : -1) : 0;
       case 'trend':
         return this.trend;
+      case 'moDisc':
+        // ICT: on a bullish day buy below the midnight open, on a bearish one sell above it
+        return Number.isFinite(this.midnightOpen) ? (this.price < this.midnightOpen ? 1 : -1) : 0;
       case 'pd': {
         const x = this.pd();
         return x < 0.5 ? 1 : x > 0.5 ? -1 : 0;
