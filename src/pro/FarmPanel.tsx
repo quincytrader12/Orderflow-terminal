@@ -31,6 +31,7 @@ import { useZarRate } from "../ui/zarRate";
 import { accountWords, DEFAULT_ACCOUNT_USD, needWords, MIN_ORDER_USD } from "../lab/accountFit";
 import { Bars, LineChart } from "./charts";
 import { HftDesk } from "./HftDesk";
+import { ForgeDesk } from "./ForgeDesk";
 
 const pct = (x: number, d = 1) =>
   !Number.isFinite(x)
@@ -65,12 +66,13 @@ export interface FarmConfig {
   explain: boolean;
   /** each pace's top five: best overall (quality) or best return */
   sort?: "quality" | "return";
-  /** candle strategies (the edge finder) or the HFT desk */
-  view?: "candles" | "hft";
+  /** the Bot Forge (the default), candle strategies (the edge finder) or the HFT desk */
+  view?: "forge" | "candles" | "hft";
 }
 export const FARM_PANEL_DEFAULTS: FarmConfig = { explain: true };
 
 const PRIORITY_WORDS: Record<string, [string, string]> = {
+  smart: ["Share smartly", "Everything runs together — the HFT desk, the Bot Forge and the edge finder — while memory allows. When free memory runs short the edge finder's farm waits first, then the Forge's breeder slows and waits; trading never pauses. Each comes back by itself once there is room (see the memory gauge)."],
   hftOnly: ["HFT only", "The edge finder stays off while the HFT desk runs, and does not start with the terminal — the desk has the computer to itself."],
   hft: ["HFT first", "The edge finder runs, but pauses by itself when memory runs short (under about 900 MB free) and comes back once there is plenty again — never sooner than half an hour after."],
   share: ["Share", "Both run as they are: nothing pauses for the other."],
@@ -86,10 +88,10 @@ function EdgeFinderSwitch({ farm }: { farm: FarmView | null }) {
   const H = desktop?.hft;
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-  const [prio, setPrio] = useState<string>("hftOnly");
+  const [prio, setPrio] = useState<string>("smart");
   useEffect(() => {
     let live = true;
-    const read = () => void H?.state().then((s) => live && s && setPrio(s.cfg.priority ?? "hftOnly")).catch(() => undefined);
+    const read = () => void H?.state().then((s) => live && s && setPrio(s.cfg.priority ?? "smart")).catch(() => undefined);
     read();
     const t = setInterval(read, 15_000);
     return () => {
@@ -115,7 +117,7 @@ function EdgeFinderSwitch({ farm }: { farm: FarmView | null }) {
           value={prio}
           disabled={busy || !H}
           onChange={(e) => {
-            const v = e.target.value as "hft" | "hftOnly" | "share";
+            const v = e.target.value as "smart" | "hft" | "hftOnly" | "share";
             setPrio(v);
             if (H) go(H.config({ priority: v }));
           }}
@@ -176,17 +178,37 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
   useEffect(() => {
     if (!sel && firstId) setSel(firstId);
   }, [sel, firstId]);
+  const view = c.view ?? "forge";
   const viewSwitch = (
     <span className="farm-sort hft-switch" data-view>
-      <button className={`chip ${c.view === "hft" ? "" : "active"}`} onClick={() => setConfig({ view: "candles" })} title="Strategies on candles: scalping, intraday, swing, position">
-        Candle strategies
+      <button className={`chip ${view === "forge" ? "active" : ""}`} onClick={() => setConfig({ view: "forge" })} title="The Bot Forge: ICT, SMC, CRT and Quarterly Theory bots, bred, proven, trained on paper on Hyperliquid" data-view-forge>
+        🤖 Bot Forge
       </button>
-      <button className={`chip ${c.view === "hft" ? "active" : ""}`} onClick={() => setConfig({ view: "hft" })} title="The HFT desk: tick-by-tick strategies on the order book and the tape">
+      <button className={`chip ${view === "hft" ? "active" : ""}`} onClick={() => setConfig({ view: "hft" })} title="The HFT desk: tick-by-tick strategies on the order book and the tape">
         ⚡ HFT desk
+      </button>
+      <button className={`chip ${view === "candles" ? "active" : ""}`} onClick={() => setConfig({ view: "candles" })} title="The edge finder: strategies on candles (scalping, intraday, swing, position)" data-view-candles>
+        Edge finder
       </button>
     </span>
   );
-  if (c.view === "hft")
+  if (view === "forge")
+    return (
+      <div className="pro-panel farm" data-farm>
+        <div className="farm-head">
+          {viewSwitch}
+          <EdgeFinderSwitch farm={farm} />
+          <span className="grow" />
+          <label className="check">
+            <input type="checkbox" checked={c.explain} onChange={(e) => setConfig({ explain: e.target.checked })} /> Explain
+          </label>
+        </div>
+        <div className="pro-scroll">
+          <ForgeDesk explain={c.explain} />
+        </div>
+      </div>
+    );
+  if (view === "hft")
     return (
       <div className="pro-panel farm" data-farm>
         <div className="farm-head">

@@ -1,0 +1,127 @@
+// The Forge's 1-minute candles on disk: one file per coin, rows of six little-endian doubles
+// (time, open, high, low, close, volume), in time order. The desk writes them (history once, then
+// Hyperliquid's own candles as they close); the breeder's thread reads them.
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+
+const ROW = 6;
+const MIN = 60_000;
+
+export const barsFile = (dir, coin) => join(dir, `${coin.replace(/[^A-Za-z0-9_-]/g, '_')}.bin`);
+
+/** rows [t,o,h,l,c,v][] from a file (empty when there is none) */
+export function readRows(file) {
+  if (!existsSync(file)) return new Float64Array(0);
+  const buf = readFileSync(file);
+  const n = Math.floor(buf.length / (ROW * 8));
+  const out = new Float64Array(n * ROW);
+  const dv = new DataView(buf.buffer, buf.byteOffset, n * ROW * 8);
+  for (let i = 0; i < n * ROW; i++) out[i] = dv.getFloat64(i * 8, true);
+  return out;
+}
+
+/**
+ * Merge candles into a coin's file: newer sources win on the same minute (Hyperliquid's own over the
+ * long history), the file keeps the last `keepDays`.
+ * @param bars [{ time, open, high, low, close, volume }]
+ */
+export function mergeBars(dir, coin, bars, keepDays = 75) {
+  mkdirSync(dir, { recursive: true });
+  const file = barsFile(dir, coin);
+  const old = readRows(file);
+  const m = new Map();
+  for (let i = 0; i < old.length; i += ROW) m.set(old[i], [old[i + 1], old[i + 2], old[i + 3], old[i + 4], old[i + 5]]);
+  for (const b of bars) {
+    if (!(b.high >= b.low) || !(b.close > 0) || b.time % MIN !== 0) continue;
+    m.set(b.time, [b.open, b.high, b.low, b.close, b.volume ?? 0]);
+  }
+  const keys = [...m.keys()].sort((a, b) => a - b);
+  const cut = (keys[keys.length - 1] ?? 0) - keepDays * 86_400_000;
+  const kept = keys.filter((t) => t >= cut);
+  const buf = Buffer.alloc(kept.length * ROW * 8);
+  kept.forEach((t, k) => {
+    const r = m.get(t);
+    buf.writeDoubleLE(t, k * 48);
+    for (let j = 0; j < 5; j++) buf.writeDoubleLE(r[j], k * 48 + 8 + j * 8);
+  });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, buf);
+  renameSync(tmp, file);
+  return { rows: kept.length, first: kept[0] ?? 0, last: kept[kept.length - 1] ?? 0 };
+}
+
+export function fileInfo(dir, coin) {
+  const file = barsFile(dir, coin);
+  if (!existsSync(file)) return { rows: 0, first: 0, last: 0, mtime: 0 };
+  const st = statSync(file);
+  const rows = Math.floor(st.size / (ROW * 8));
+  if (!rows) return { rows: 0, first: 0, last: 0, mtime: st.mtimeMs };
+  const buf = readFileSync(file);
+  return { rows, first: buf.readDoubleLE(0), last: buf.readDoubleLE((rows - 1) * 48), mtime: st.mtimeMs };
+}
+
+/**
+ * A coin's candles as columns, gaps filled with flat minutes at the last close (the engine's clock
+ * must not skip), with the correlated market's high, low and close beside them (NaN where missing).
+ */
+export function toData(rows, pairRows = null, days = 60) {
+  const n0 = rows.length / ROW;
+  if (!n0) return null;
+  const tLast = rows[(n0 - 1) * ROW];
+  const tFirst = Math.max(rows[0], tLast - days * 86_400_000);
+  const n = Math.round((tLast - tFirst) / MIN) + 1;
+  const d = { t: new Float64Array(n), o: new Float32Array(n), h: new Float32Array(n), l: new Float32Array(n), c: new Float32Array(n), v: new Float32Array(n) };
+  let j = 0;
+  while (j < n0 && rows[j * ROW] < tFirst) j++;
+  let last = rows[Math.max(0, j - 1) * ROW + 4];
+  for (let x = 0; x < n; x++) {
+    const t = tFirst + x * MIN;
+    d.t[x] = t;
+    while (j < n0 && rows[j * ROW] < t) j++;
+    if (j < n0 && rows[j * ROW] === t) {
+      const r = j * ROW;
+      d.o[x] = rows[r + 1];
+      d.h[x] = rows[r + 2];
+      d.l[x] = rows[r + 3];
+      d.c[x] = rows[r + 4];
+      d.v[x] = rows[r + 5];
+      last = rows[r + 4];
+    } else {
+      d.o[x] = d.h[x] = d.l[x] = d.c[x] = last;
+      d.v[x] = 0;
+    }
+  }
+  if (pairRows && pairRows.length) {
+    d.ph = new Float32Array(n).fill(NaN);
+    d.pl = new Float32Array(n).fill(NaN);
+    d.pc = new Float32Array(n).fill(NaN);
+    for (let i = 0; i < pairRows.length; i += ROW) {
+      const x = Math.round((pairRows[i] - tFirst) / MIN);
+      if (x < 0 || x >= n) continue;
+      d.ph[x] = pairRows[i + 2];
+      d.pl[x] = pairRows[i + 3];
+      d.pc[x] = pairRows[i + 4];
+    }
+  }
+  return d;
+}
+
+/** the correlated market each coin is compared with for SMT */
+export const pairOf = (coin) => (coin === 'BTC' ? 'ETH' : 'BTC');
+
+/** the basket as data, read from disk */
+export function loadBasket(dir, coins, days = 60, minDays = 10) {
+  const out = new Map();
+  const cache = new Map();
+  const rowsOf = (c) => {
+    if (!cache.has(c)) cache.set(c, readRows(barsFile(dir, c)));
+    return cache.get(c);
+  };
+  for (const coin of coins) {
+    const rows = rowsOf(coin);
+    if (rows.length / ROW < minDays * 1440) continue;
+    const d = toData(rows, rowsOf(pairOf(coin)), days);
+    if (d) out.set(coin, d);
+  }
+  return out;
+}

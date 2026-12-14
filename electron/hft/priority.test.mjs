@@ -34,7 +34,18 @@ describe('who gets the computer: the HFT desk or the edge finder', () => {
     expect(priorityStep({ ...base, mode: 'share', yielded: true, wanted: false })).toBe(null);
   });
 
-  it('an unknown setting counts as the default, HFT only', () => {
-    expect(priorityStep({ ...base, mode: 'nonsense', farmOn: true, free: 8000 * MB })).toBe('yield');
+  it('share smartly (the default): the farm waits only while memory is short, desk on or off', () => {
+    const smart = { ...base, mode: 'smart' };
+    expect(priorityStep({ ...smart, farmOn: true, free: 900 * MB })).toBe('yield');
+    expect(priorityStep({ ...smart, farmOn: true, free: 3000 * MB })).toBe(null);
+    expect(priorityStep({ ...smart, deskOn: false, farmOn: true, free: 900 * MB })).toBe('yield');
+    expect(priorityStep({ ...smart, yielded: true, free: 1600 * MB, since: PRIORITY.smartMinPauseMs })).toBe('resume');
+    expect(priorityStep({ ...smart, yielded: true, free: 1300 * MB, since: PRIORITY.smartMinPauseMs })).toBe(null);
+    expect(priorityStep({ ...smart, yielded: true, free: 1600 * MB, since: 1000 })).toBe(null);
+  });
+
+  it('an unknown setting counts as the default, share smartly', () => {
+    expect(priorityStep({ ...base, mode: 'nonsense', farmOn: true, free: 8000 * MB })).toBe(null);
+    expect(priorityStep({ ...base, mode: 'nonsense', farmOn: true, free: 800 * MB })).toBe('yield');
   });
 });

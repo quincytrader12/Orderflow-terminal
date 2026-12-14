@@ -55,10 +55,35 @@ const step = (s) => console.log(`• ${s}`);
   await w.close();
 }
 
+// the Bot Forge: twelve days of 1-minute candles for BTC and ETH on disk (a random walk), so its breeder
+// thread starts and runs generations in the real app; the basket is just those two coins
+{
+  const dir = join(userData, 'forge', 'bars');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(userData, 'forge', 'forge.json'), JSON.stringify({ v: 1, cfg: { basket: { scalp: ['BTC', 'ETH'], intraday: ['BTC', 'ETH'] }, pace: 'full' } }));
+  let seed = 11;
+  const r = () => (seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31;
+  const n = 12 * 1440;
+  const t0 = Math.floor(Date.now() / 60_000) * 60_000 - n * 60_000;
+  for (const [coin, p0] of [['BTC', 60_000], ['ETH', 3_000]]) {
+    const buf = Buffer.alloc(n * 48);
+    let p = p0;
+    for (let i = 0; i < n; i++) {
+      const o = p;
+      const c = o * (1 + (r() - 0.5) * 0.003);
+      const h = Math.max(o, c) * (1 + r() * 0.001);
+      const l = Math.min(o, c) * (1 - r() * 0.001);
+      [t0 + i * 60_000, o, h, l, c, 1 + r() * 5].forEach((v, j) => buf.writeDoubleLE(v, i * 48 + j * 8));
+      p = c;
+    }
+    writeFileSync(join(dir, `${coin}.bin`), buf);
+  }
+}
+
 const app = await electron.launch({
   executablePath: require('electron'),
   args: ['.', '--no-sandbox'],
-  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000' },
+  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000', NOVUS_FORGE_DELAY_MS: '3000' },
 });
 const errors = [];
 try {
@@ -72,6 +97,35 @@ try {
   await page.keyboard.type('FARM');
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-farm] [data-view]', { timeout: 15_000 });
+  // the Bot Forge is what the panel opens on
+  step('the Bot Forge');
+  await page.waitForSelector('[data-forge]', { timeout: 30_000 });
+  expect(true, 'the panel opens on the 🤖 Bot Forge');
+  expect(/Arm live/.test(await page.locator('[data-forge] .hft-bar').innerText()), 'the Forge starts disarmed (paper only)');
+  await page.waitForSelector('[data-forge] [data-mem-gauge] .mem-bar .mem-seg.core', { timeout: 20_000 });
+  const gauge = await page.locator('[data-forge] [data-mem-gauge]').innerText();
+  expect(/Memory/i.test(gauge) && /free of/.test(gauge) && /Core/.test(gauge) && /HFT/.test(gauge) && /Forge/.test(gauge), 'the memory gauge shows the split and what each part is doing');
+  const mem = await page.evaluate(() => window.novus.mem.state());
+  expect(mem.total > 0 && mem.free > 0 && mem.parts.some((p) => p.id === 'core' && p.bytes > 0) && ['plenty', 'tight', 'low', 'critical'].includes(mem.level), `the memory governor reports (${mem.level}, ${Math.round(mem.free / 1e6)} MB free)`);
+  // arming without an API wallet is refused, with what to do
+  await page.click('[data-forge-arm]');
+  await page.waitForSelector('[data-forge] .lab-note', { timeout: 5000 });
+  expect(/API wallet/.test(await page.locator('[data-forge] .lab-note').innerText()), 'arming without a Hyperliquid API wallet is refused, with what to do');
+  await page.locator('[data-forge] .lab-note').click();
+  // the breeder thread starts on the candles on disk and runs generations (the bundled worker works)
+  let fs1 = null;
+  for (let k = 0; k < 150; k++) {
+    fs1 = await page.evaluate(() => window.novus.forge.state());
+    if (fs1?.breeder.stats.gens > 0) break;
+    await page.waitForTimeout(1000);
+  }
+  if (!(fs1?.breeder.stats.gens > 0)) console.log('  Forge log:', JSON.stringify({ breeder: fs1?.breeder, notes: fs1?.notes?.slice(-8), history: fs1?.history }));
+  expect(fs1 && fs1.breeder.stats.gens > 0 && fs1.breeder.stats.tested > 0, `the Forge's breeder runs in its own thread (${fs1?.breeder.stats.gens ?? 0} generations, ${fs1?.breeder.stats.tested ?? 0} bots tested${fs1?.breeder.note ? `; ${fs1.breeder.note}` : ''})`);
+  await page.waitForSelector('[data-forge-islands] .forge-island', { timeout: 20_000 }).catch(() => undefined);
+  expect((await page.locator('[data-forge-islands] .forge-island').count()) >= 10, 'the breeder by model: every trade model has its island');
+  expect((await page.locator('[data-forge-funnel] .hft-pipe-step').count()) === 8, 'the eight-step gauntlet is shown');
+  expect(fs1 && fs1.models.length === 12 && fs1.models.every((m) => m.source), 'twelve trade models, each with its source');
+  await page.screenshot({ path: `${OUT}forge-desk.png` });
   await page.click('[data-farm] [data-view] button:has-text("HFT desk")');
   await page.waitForSelector('[data-hft]', { timeout: 30_000 });
   expect(true, 'the ⚡ HFT desk tab opens');
@@ -80,16 +134,16 @@ try {
   // the desk runs without the edge finder: a switch for it right on the desk (HFT first on a small computer)
   const ef = (await page.locator('[data-edge-switch]').innerText().catch(() => '')).toLowerCase();
   expect(/edge finder (running|starting|stopped)/.test(ef) && /(stop|start)/.test(ef), `the edge finder can be stopped from the HFT desk (${ef.replace(/\s+/g, ' ')})`);
-  // who gets the computer: HFT only by default (the edge finder's Start waits); HFT first lets it run
-  await page.waitForFunction(() => document.querySelector('[data-hft-priority]')?.value === 'hftOnly', null, { timeout: 20_000 });
-  await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === true, null, { timeout: 10_000 });
-  expect(true, 'the desk has the computer by default (HFT only): the edge finder waits');
-  await page.selectOption('[data-hft-priority]', 'hft');
+  // who gets the computer: shared smartly by default (the edge finder can run; the memory governor decides)
+  await page.waitForFunction(() => document.querySelector('[data-hft-priority]')?.value === 'smart', null, { timeout: 20_000 });
   await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === false, null, { timeout: 10_000 });
-  expect((await page.evaluate(() => window.novus.hft.state())).cfg.priority === 'hft', 'HFT first is saved on the desk');
+  expect(true, 'everything shares the computer by default (Share smartly): the edge finder can run beside the desk and the Forge');
   await page.selectOption('[data-hft-priority]', 'hftOnly');
   await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === true, null, { timeout: 10_000 });
-  console.log('  ok  priority: HFT only by default, HFT first lets the edge finder run');
+  expect((await page.evaluate(() => window.novus.hft.state())).cfg.priority === 'hftOnly', 'HFT only is saved on the desk, and the edge finder waits');
+  await page.selectOption('[data-hft-priority]', 'smart');
+  await page.waitForFunction(() => document.querySelector('[data-edge-start]')?.disabled === false, null, { timeout: 10_000 });
+  console.log('  ok  priority: shared smartly by default, HFT only keeps the edge finder off');
   // the breeder works through the tape
   await page.waitForFunction(() => document.querySelectorAll('[data-hft-cands] tbody tr').length > 0, null, { timeout: 90_000 });
   const rows = await page.locator('[data-hft-cands] tbody tr').count();
@@ -170,7 +224,7 @@ try {
   const ch = await page.evaluate((id) => window.novus.hft.chart(id, 15), st.deployed[0].id);
   expect(Array.isArray(ch.prices) && Array.isArray(ch.trades) && ch.life.trades === 0, 'the chart data comes from the desk (no live feed here: no prices yet)');
   step('back to the candle strategies');
-  await page.click('[data-farm] [data-view] button:has-text("Candle strategies")');
+  await page.click('[data-farm] [data-view] button:has-text("Edge finder")');
   await page.waitForSelector('[data-stage]', { timeout: 10_000 });
   expect(true, 'the candle edge finder is still there');
   expect(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(' | ')}` : ''}`);

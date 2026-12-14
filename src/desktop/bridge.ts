@@ -858,15 +858,171 @@ export interface HftChart {
   /** candles: [start, open, high, low, close], `barMs` apart */
   bars?: [number, number, number, number, number][];
   barMs?: number;
-  trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string }[];
-  pos: { dir: number; entry: number; at: number; maker: boolean } | null;
+  trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string; r?: number }[];
+  pos: { dir: number; entry: number; at: number; maker: boolean; stop?: number; target?: number } | null;
   rest: { dir: number; px: number }[];
   curve: [number, number][];
-  life: HftLife;
+  life: HftLife & { sumR?: number; avgR?: number };
   orderUsd: number;
   /** 'live': a price a second from the feed; 'minute': 1-minute prices while the feed is not arriving */
   source?: 'live' | 'minute';
   feed?: { state: string; error: string | null };
+  /** results in R (the Forge: a trade's result over the risk its stop set) rather than in basis points */
+  unit?: 'R' | 'bps';
+  riskUsd?: number;
+  /** the Forge: the coins the bot trades (the chart shows one) */
+  coins?: string[];
+}
+
+/** the Bot Forge (electron/forge) */
+export interface ForgeStats {
+  trades: number;
+  avgR: number | null;
+  winRate: number | null;
+  pf: number | null;
+  t: number | null;
+  perDay: number | null;
+  maxDD: number | null;
+  sumR: number | null;
+  holdMin: number | null;
+}
+export interface ForgeReport {
+  is: ForgeStats | null;
+  oos: ForgeStats | null;
+  all: ForgeStats | null;
+  thirds?: number[];
+  mcDD?: number;
+  costs?: { avgR: number; sumR: number } | null;
+  /** how many of 100 random bots (same coins, hold and trade count) it beat */
+  random?: number | null;
+  /** how many of its 6 nudged neighbours stayed in profit */
+  nudge?: number | null;
+  plateau?: number | null;
+  wf?: { folds: number; oosAvgR: number; wfe: number } | null;
+  pbo?: number | null;
+  dsr?: number | null;
+  neighbours?: (number | null)[];
+}
+export interface ForgeLife {
+  trades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  sumR: number;
+  avgR: number;
+  netBps: number;
+  avgNet: number;
+  pf: number;
+  t: number;
+  perDay: number;
+  days: number;
+}
+export interface ForgeBot {
+  id: string;
+  name: string;
+  model: string;
+  modelName: string;
+  style: 'scalp' | 'intraday';
+  coins: string[];
+  words: string;
+  source: string;
+  stage: string;
+  stageNow: string | null;
+  test: ForgeReport | null;
+  testNow: ForgeReport | null;
+  at: number;
+  by: 'auto' | 'you';
+  mode: 'paper' | 'live';
+  on: boolean;
+  pinned: boolean;
+  life: ForgeLife;
+  live: (ForgeLife & { usd: number }) | null;
+  trial: { state: 'trial' | 'full' | 'paused'; n: number; at: number } | null;
+  confirmed: boolean;
+  gaps: string[];
+  params: { at: number; why: string; from: string }[];
+  lastRetune: { at: number; changed: boolean } | null;
+  openOn: { coin: string; dir: number }[];
+  resting: string[];
+  score: number;
+  g: Record<string, number | string | boolean>;
+}
+export interface ForgeCand {
+  id: string;
+  name: string;
+  model: string;
+  modelName: string;
+  style: 'scalp' | 'intraday';
+  stage: string;
+  test: ForgeReport | null;
+  found: number;
+  words: string;
+  score: number;
+  onPaper: boolean;
+  coins: string[];
+}
+export interface ForgeGate {
+  riskUsd: number;
+  maxUsd: number;
+  maxOpen: number;
+  dayLossUsd: number;
+  postOnly: boolean;
+}
+export interface ForgeCfg {
+  on: boolean;
+  breed: boolean;
+  pace: 'gentle' | 'balanced' | 'full';
+  styles: ('scalp' | 'intraday')[];
+  basket: { scalp: string[]; intraday: string[] };
+  days: number;
+  paperN: number;
+  autoPaper: boolean;
+  perModel: number;
+  gate: ForgeGate;
+  daily: boolean;
+  dailyHour: number;
+}
+export interface ForgeIsland {
+  model: string;
+  tried: number;
+  passed: number;
+  best: number | null;
+}
+export interface ForgeView {
+  cfg: ForgeCfg;
+  armed: boolean;
+  hasKey: boolean;
+  deployed: ForgeBot[];
+  cands: ForgeCand[];
+  breeder: {
+    on: boolean;
+    note: string;
+    pace: string;
+    paused: string | null;
+    heap: { used?: number; total?: number; limit?: number } | null;
+    stats: { gens: number; tested: number; found: number; lastGen?: { style: string; gen: number; ms: number; at: number; coins: string[] } };
+    islands: { scalp: ForgeIsland[]; intraday: ForgeIsland[] };
+  };
+  feeds: Record<string, { state: string; error: string | null; last: number; lastT: number }>;
+  history: { busy: boolean; coins: Record<string, { state: string; rows: number; error: string | null; at: number; first?: number; last?: number }> };
+  live: { open: { id: string; name: string; coin: string; dir: number; state: string; entry: number; stop: number; target: number; size: number; riskUsd: number; at: number; error: string | null }[]; day: { day: string; lossUsd: number; trades: number; usd: number } };
+  notes: { at: number; text: string; level: string }[];
+  stages: { id: string; word: string }[];
+  models: { id: string; name: string; title: string; source: string }[];
+  confirm: { scalp: { trades: number; hours: number }; intraday: { trades: number; hours: number }; pf: number; t: number; keep: number; stage: string };
+  minTrades: { scalp: number; intraday: number };
+}
+/** the memory gauge (electron/memGov.mjs) */
+export interface MemState {
+  free: number;
+  total: number;
+  level: 'plenty' | 'tight' | 'low' | 'critical';
+  why: string;
+  farm: { state: string; yielded: string | null };
+  forge: { state: string };
+  hft: { state: string };
+  parts: { id: string; bytes: number }[];
+  priority: string;
 }
 export interface HftCoinView {
   feed: string;
@@ -925,7 +1081,7 @@ export interface HftCfg {
   autoStage: string;
   autoMax: number;
   /** who gets the computer: HFT first (the edge finder pauses when memory is short), HFT only, or share */
-  priority?: 'hft' | 'hftOnly' | 'share';
+  priority?: 'smart' | 'hft' | 'hftOnly' | 'share';
   /** the delay the tests assume follows the measured one */
   latAuto?: boolean;
   /** the tests' slippage and queue follow the live fills */
@@ -1085,6 +1241,23 @@ export interface NovusApi {
     chart(id: string, minutes?: number): Promise<HftChart>;
     onState(fn: (s: HftView) => void): () => void;
   };
+  /** the Bot Forge: ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live when you say */
+  forge?: {
+    state(): Promise<ForgeView | null>;
+    config(patch: Partial<Omit<ForgeCfg, 'gate' | 'basket'>> & { gate?: Partial<ForgeGate>; basket?: Partial<ForgeCfg['basket']> }): Promise<ForgeCfg>;
+    deploy(id: string): Promise<ForgeView>;
+    undeploy(id: string): Promise<ForgeView>;
+    toggle(id: string, on: boolean): Promise<void>;
+    pin(id: string, on: boolean): Promise<void>;
+    mode(id: string, mode: 'paper' | 'live'): Promise<void>;
+    arm(on: boolean): Promise<void>;
+    kill(): Promise<number>;
+    chart(id: string, minutes?: number, coin?: string): Promise<HftChart>;
+    onChanged(fn: (e: { what: string }) => void): () => void;
+    onNote(fn: (e: { at: number; text: string; level: string }) => void): () => void;
+  };
+  /** the memory gauge */
+  mem?: { state(): Promise<MemState> };
   lab: {
     state(): Promise<LabStatus>;
     result(): Promise<ResearchResult | null>;

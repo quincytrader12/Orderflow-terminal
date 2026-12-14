@@ -1,6 +1,9 @@
-// Who gets the computer: the HFT desk or the edge finder (candle strategies).
+// Who gets the computer: the HFT desk, the Bot Forge and the edge finder (candle strategies).
 //
-//   hftOnly  HFT only (the default): the edge finder stays off while the HFT desk runs
+//   smart    share smartly (the default): everything runs while memory allows; the edge finder's farm
+//            gives way first when free memory runs short and comes back once there is room again
+//            (memGov.mjs slows and pauses the Forge's breeder next; trading never pauses)
+//   hftOnly  HFT only: the edge finder stays off while the HFT desk runs
 //   hft      HFT first: the edge finder pauses by itself when free memory runs short, and
 //            comes back once there is plenty again (never sooner than half an hour after it paused)
 //   share    both run as they are; nothing pauses for the other
@@ -8,9 +11,9 @@
 // The HFT desk's own breeder waits below 350 MB free (hftWorker.mjs): the edge finder pauses well
 // before that, so the desk's breeder never has to wait for it.
 
-export const PRIORITIES = ['hftOnly', 'hft', 'share'];
-/** the HFT desk is what is earning its place: by default it has the computer to itself */
-export const DEFAULT_PRIORITY = 'hftOnly';
+export const PRIORITIES = ['smart', 'hftOnly', 'hft', 'share'];
+/** by default they share: what gives way is decided by the memory left, not by a switch */
+export const DEFAULT_PRIORITY = 'smart';
 export const PRIORITY = {
   /** the edge finder pauses below this much free memory */
   yieldBelow: 900e6,
@@ -18,6 +21,10 @@ export const PRIORITY = {
   resumeAbove: 1600e6,
   /** and not sooner than this after it paused */
   minPauseMs: 30 * 60_000,
+  /** share smartly: the farm waits below this much free, and comes back above the second after a few minutes */
+  smartYield: 1100e6,
+  smartResume: 1500e6,
+  smartMinPauseMs: 5 * 60_000,
 };
 
 /**
@@ -27,6 +34,11 @@ export const PRIORITY = {
 export function priorityStep(s) {
   const mode = PRIORITIES.includes(s.mode) ? s.mode : DEFAULT_PRIORITY;
   const giveBack = s.yielded && !s.farmOn && s.wanted;
+  // share smartly: by the memory left, whether or not the HFT desk is on
+  if (mode === 'smart') {
+    if (s.farmOn) return s.free < PRIORITY.smartYield ? 'yield' : null;
+    return giveBack && s.free > PRIORITY.smartResume && s.since >= PRIORITY.smartMinPauseMs ? 'resume' : null;
+  }
   // the desk off, or sharing: an edge finder paused for the desk comes back
   if (!s.deskOn || mode === 'share') return giveBack ? 'resume' : null;
   if (s.farmOn) return mode === 'hftOnly' || s.free < PRIORITY.yieldBelow ? 'yield' : null;

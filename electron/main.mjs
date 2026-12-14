@@ -13,6 +13,9 @@ import { HftDesk } from './hft/desk.mjs';
 import { DEFAULT_PRIORITY, priorityStep } from './hft/priority.mjs';
 import { readyText, trialText, tapText, dailyText } from './hft/readyCard.mjs';
 import { LabService } from './lab/lab.mjs';
+import { ForgeDesk } from './forge/forge.mjs';
+import { readyText as forgeReadyText, trialText as forgeTrialText, dailyText as forgeDailyText, tapText as forgeTapText, statusText as forgeStatusText } from './forge/cards.mjs';
+import { govern as memGovern, split as memSplit } from './memGov.mjs';
 import { CELLS, displayOf, Screens } from './windows.mjs';
 import { Db, isLocked, openWithRetry } from './db.mjs';
 import { connectPhantom } from './phantom.mjs';
@@ -87,6 +90,7 @@ const trainWorkerPath = join(here, 'trainWorker.mjs').replace(`app.asar${sep}`, 
 const labWorkerPath = join(here, 'labWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const farmWorkerPath = join(here, 'farmWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const hftWorkerPath = join(here, 'hftWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
+const forgeWorkerPath = join(here, 'forgeWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 const dbWorkerPath = join(here, 'dbWorker.mjs').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`);
 
 // ---------- the database's heavy work, on a thread of its own ----------
@@ -265,7 +269,7 @@ function exitApp(code = 0) {
         /* the watchdog thread is still there */
       }
     }
-    for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => void hft?.stop(), () => lab?.shutdownFarm(), () => void dbw?.terminate(), () => db?.close()]) {
+    for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => void hft?.stop(), () => forge?.stop(), () => lab?.shutdownFarm(), () => void dbw?.terminate(), () => db?.close()]) {
       try {
         stop();
       } catch {
@@ -331,6 +335,10 @@ let lab;
 let flowRec = null;
 /** the HFT desk (electron/hft): tick feeds, the tape, the breeder, live paper and — when you arm it — live orders */
 let hft = null;
+/** the Bot Forge (electron/forge): ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live only when you say */
+let forge = null;
+/** the memory governor's state (memGov.mjs) */
+let memGov = { st: {}, last: null };
 /** the HFT desk's priority (who gets the computer) — read from its save until the desk has started */
 function deskPriority() {
   if (hft) return hft.cfg.priority;
@@ -1050,6 +1058,61 @@ function registerIpc() {
   handle('hft:kill', () => desk().kill());
   handle('hft:chart', (_e, id, minutes) => desk().chart(String(id), Number(minutes) || 30));
   handle('hft:resetKill', () => desk().resetKill());
+  // the Bot Forge
+  const fg = () => {
+    if (!forge) throw new Error('the Bot Forge starts about two minutes after the app');
+    return forge;
+  };
+  handle('forge:state', () => (forge ? forge.view() : null));
+  handle('forge:config', (_e, patch) => fg().setCfg(patch ?? {}));
+  handle('forge:deploy', (_e, id) => {
+    fg().deployCand(String(id));
+    return fg().view();
+  });
+  handle('forge:undeploy', (_e, id) => {
+    fg().undeploy(String(id), 'retired by you');
+    return fg().view();
+  });
+  handle('forge:toggle', (_e, id, on) => fg().toggle(String(id), Boolean(on)));
+  handle('forge:pin', (_e, id, on) => fg().pin(String(id), Boolean(on)));
+  handle('forge:mode', (_e, id, mode) => fg().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
+  handle('forge:arm', (_e, on) => fg().arm(Boolean(on)));
+  handle('forge:kill', () => fg().kill());
+  handle('forge:chart', (_e, id, minutes, coin) => fg().chart(String(id), Number(minutes) || 240, coin ? String(coin) : null));
+  // the memory gauge: what the computer has, what Novus Ordo uses, and how it is split
+  handle('mem:state', async () => {
+    const heapOf = async (w) => {
+      try {
+        if (!w || typeof w.getHeapStatistics !== 'function') return 0;
+        const h = await w.getHeapStatistics();
+        return h?.used_heap_size ?? h?.total_heap_size ?? 0;
+      } catch {
+        return 0;
+      }
+    };
+    const [hftHeap, forgeHeap, farmHeap] = await Promise.all([heapOf(hft?.worker), heapOf(forge?.worker), heapOf(lab?.farmW)]);
+    let mainRss = process.memoryUsage().rss;
+    let renderers = 0;
+    let gpu = 0;
+    for (const m of app.getAppMetrics()) {
+      const kb = m.memory?.workingSetSize ?? 0;
+      if (m.type === 'Browser') mainRss = kb * 1024;
+      else if (m.type === 'GPU') gpu += kb * 1024;
+      else renderers += kb * 1024;
+    }
+    const g = memGov.last ?? memGovern({ free: freemem(), total: totalmem() }, {});
+    return {
+      free: freemem(),
+      total: totalmem(),
+      level: g.level,
+      why: g.why,
+      farm: { state: lab?.farmW ? (g.farm === 'pause' ? 'pausing' : 'running') : lab?.farmYielded ? 'paused' : 'off', yielded: lab?.farmYielded?.why ?? null },
+      forge: { state: forge?.worker ? (forge.pausedBy ? 'paused' : forge.workerPace === 'gentle' ? 'gentle' : 'running') : 'off' },
+      hft: { state: hft?.worker ? 'running' : 'off' },
+      parts: memSplit({ mainRss, renderers, gpu, heaps: { hft: hftHeap, forge: forgeHeap, farm: farmHeap } }),
+      priority: deskPriority(),
+    };
+  });
   handle('cswarm:state', () => cswarm.state());
   handle('cswarm:start', async () => {
     const r = await cswarm.start();
@@ -1567,8 +1630,8 @@ Trades are signed here without asking you each time. Most meme coins go to zero 
     commandsFor = sig;
     commands = new TelegramCommands(s.fields.token, chat, () => ({ ...tgStatus, wallet: walletReply() }), fetch, (e) => console.warn('telegram', e?.message ?? e), {
       answerBasics: () => basicsOn,
-      command: async (cmd) => (cmd === '/log' || cmd === '/logs' ? [logReply(logFile())] : cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : remote.command(cmd)),
-      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : String(data).startsWith('hf:') ? (hft ? hft.tap(data) : tapText('lapsed')) : approvals.tap(data)),
+      command: async (cmd) => (cmd === '/log' || cmd === '/logs' ? [logReply(logFile())] : cmd === '/journal' || cmd === '/pnl' || cmd === '/trades' ? [await journalReply()] : cmd === '/teams' ? approvals.pool() : cmd === '/army' ? approvals.armyPool() : cmd === '/stars' ? approvals.starPool() : cmd === '/forge' || cmd === '/bots' ? [{ html: forgeStatusText(forge?.view() ?? null) }] : remote.command(cmd)),
+      callback: async (data) => (String(data).startsWith('jn:') ? { ...(await journalReply(data)), edit: true } : String(data).startsWith('rc:') ? remote.tap(data) : String(data).startsWith('pb:') ? probation.tap(data) : String(data).startsWith('rt:') ? retuner.tap(data) : String(data).startsWith('hf:') ? (hft ? hft.tap(data) : tapText('lapsed')) : String(data).startsWith('fg:') ? (forge ? forge.tap(data) : forgeTapText('lapsed')) : approvals.tap(data)),
     });
     void commands.run();
   };
@@ -2161,7 +2224,7 @@ app.whenReady().then(async () => {
               },
               log,
               makeWorker: () => new Worker(hftWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 384 } }),
-              swarmHolds: (coin) => cswarm?.mode === 'live' && !!cswarm.openOn(coin),
+              swarmHolds: (coin) => (cswarm?.mode === 'live' && !!cswarm.openOn(coin)) || !!forge?.live.holds(coin),
               secretOf: () => cswarm?.secretId ?? '',
               // live HFT trades go to the trade journal (paper ones would be thousands a day: they stay on the desk)
               // a strategy whose paper record proved it ready for live: a Telegram message (once per strategy)
@@ -2212,6 +2275,58 @@ app.whenReady().then(async () => {
             log('warn', 'HFT desk failed to start', e);
           }
         }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 100_000);
+      // the Bot Forge: its candles, its breeder thread, the twelve strongest bots on paper on Hyperliquid;
+      // real orders only for the bots you set live, while you have armed it
+      if (process.env.NOVUS_NO_FORGE !== '1')
+        setTimeout(() => {
+          try {
+            forge = new ForgeDesk({
+              ccxt: ccxtSvc,
+              dir: join(app.getPath('userData'), 'forge'),
+              emit: (ch, payload) => {
+                for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(`forge:${ch}`, payload);
+              },
+              log,
+              makeWorker: () => new Worker(forgeWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 320 } }),
+              // Hyperliquid keeps one position a coin: the Forge keeps off what the HFT desk or the swarm holds live
+              othersHold: (coin) => !!hft?.holdsLive?.(coin) || (cswarm?.mode === 'live' && !!cswarm.openOn(coin)),
+              secretOf: () => cswarm?.secretId ?? '',
+              onReady: async (info) => {
+                const sent = await hftPhone(forgeReadyText(info), info.keyboard, 'Forge ready-for-live');
+                log('info', `Bot Forge: "${info.d.name}" is confirmed${sent ? ' — sent to Telegram' : ' — no Telegram bot to tell (set one up on the Telegram panel)'}`);
+              },
+              onTrial: async (info) => {
+                const sent = await hftPhone(forgeTrialText(info), info.keyboard, `Forge trial ${info.kind}`);
+                log('info', `Bot Forge: live trial of "${info.d.name}" ${info.kind}${sent ? ' — sent to Telegram' : ''}`);
+              },
+              onDaily: async (info) => {
+                const sent = await hftPhone(forgeDailyText(info), null, 'Forge daily');
+                log('info', `Bot Forge: daily summary${sent ? ' sent to Telegram' : ' — no Telegram bot to send it to'}`);
+              },
+              onTrade: (tr) => {
+                if (!tr.live) return;
+                journal.record(fromSwarm({ id: `forge-${tr.id}-${tr.t1}`, labId: `forge:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, setup: 'Bot Forge', why: tr.name }, { labName: `Forge · ${tr.name}`, venue: venueOf(cswarm?.secretId) }));
+              },
+            });
+            forge.start();
+          } catch (e) {
+            log('warn', 'Bot Forge failed to start', e);
+          }
+        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 130_000);
+      // the memory governor: the HFT desk, the Forge and the edge finder share the computer (memGov.mjs);
+      // the edge finder's farm is handled by the priority check above, the Forge's breeder here
+      const gov = setInterval(() => {
+        try {
+          const g = memGovern({ free: freemem(), total: totalmem() }, memGov.st);
+          const was = memGov.last?.forge;
+          memGov = { st: g.st, last: g };
+          forge?.govern({ pace: g.forge === 'gentle' ? 'gentle' : null, pause: g.forge === 'pause' ? g.why : null });
+          if (forge && was && was !== g.forge) forge.say(g.forge === 'run' ? `the breeder is back to its own pace (${g.why})` : g.forge === 'gentle' ? `the breeder slows down to leave room (${g.why})` : `the breeder waits for memory (${g.why}) — the bots on paper and live carry on`);
+        } catch (e) {
+          log('warn', 'memory governor failed', e);
+        }
+      }, 15_000);
+      gov.unref?.();
       // the army's recruits are paper-traded live while the swarm is stopped too (never an order):
       // once a minute, on the swarm's coins — the running swarm does it itself
       if (process.env.NOVUS_NO_IDLEPAPER !== '1')
@@ -2682,7 +2797,7 @@ app.on('will-quit', () => {
     clearAlive(userDataDir);
   }
   // nothing writes to the database once it is closed (the messages and the recorder used to, in the last second)
-  for (const stop of [() => care?.stop(), () => flowRec?.stop()]) {
+  for (const stop of [() => care?.stop(), () => flowRec?.stop(), () => forge?.stop()]) {
     try {
       stop();
     } catch {

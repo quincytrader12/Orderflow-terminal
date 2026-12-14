@@ -26,6 +26,8 @@ const cswarmListeners = { state: new Set(), event: new Set() };
 const labListeners = { state: new Set(), event: new Set(), farm: new Set() };
 const hftListeners = new Set();
 ipcRenderer.on('hft:state', (_e, msg) => hftListeners.forEach((fn) => fn(msg)));
+const forgeListeners = { changed: new Set(), note: new Set() };
+for (const ch of ['changed', 'note']) ipcRenderer.on(`forge:${ch}`, (_e, msg) => forgeListeners[ch].forEach((fn) => fn(msg)));
 const screenListeners = new Set();
 ipcRenderer.on('screens:changed', (_e, msg) => screenListeners.forEach((fn) => fn(msg)));
 const dockListeners = new Set();
@@ -89,6 +91,23 @@ contextBridge.exposeInMainWorld('novus', {
     resetKill: () => call('hft:resetKill'),
     chart: (id, minutes) => call('hft:chart', id, minutes),
     onState: (fn) => listen(hftListeners, fn),
+  },
+  forge: {
+    state: () => call('forge:state'),
+    config: (patch) => call('forge:config', patch),
+    deploy: (id) => call('forge:deploy', id),
+    undeploy: (id) => call('forge:undeploy', id),
+    toggle: (id, on) => call('forge:toggle', id, on),
+    pin: (id, on) => call('forge:pin', id, on),
+    mode: (id, mode) => call('forge:mode', id, mode),
+    arm: (on) => call('forge:arm', on),
+    kill: () => call('forge:kill'),
+    chart: (id, minutes, coin) => call('forge:chart', id, minutes, coin),
+    onChanged: (fn) => listen(forgeListeners.changed, fn),
+    onNote: (fn) => listen(forgeListeners.note, fn),
+  },
+  mem: {
+    state: () => call('mem:state'),
   },
   lab: {
     state: () => call('lab:state'),

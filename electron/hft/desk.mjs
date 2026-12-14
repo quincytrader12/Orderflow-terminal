@@ -162,6 +162,12 @@ export class HftDesk {
     }
     // coins you chose yourself before the desk could pick them stay yours (the pick is off for you)
     if (saved.cfg && saved.cfg.autoCoins === undefined && Array.isArray(saved.cfg.coins) && saved.cfg.coins.join() !== DESK_DEFAULTS.coins.join()) this.cfg.autoCoins = false;
+    // v2.11.1: HFT only was the old default — the desk now shares the computer smartly with the Forge and
+    // the edge finder (memGov.mjs); a setting you chose yourself after this stays yours
+    if (!(this.cfg.prioV >= 2)) {
+      if (this.cfg.priority === 'hftOnly') this.cfg.priority = 'smart';
+      this.cfg.prioV = 2;
+    }
     // the breeder's old default (gentle) becomes auto: a whole core whenever the edge finder is not running
     if (!(this.cfg.paceV >= 2)) {
       if (this.cfg.pace === 'gentle') this.cfg.pace = 'auto';
@@ -1291,6 +1297,14 @@ export class HftDesk {
       if (p.coin === coin && (!side || (side === 'buy') === p.dir > 0)) coinUsd += p.dir * p.usd;
     }
     return { coinUsd, grossUsd: gross };
+  }
+
+  /** a live HFT position, or a live order on its way or resting, on this coin (the Forge keeps off it) */
+  holdsLive(coin) {
+    if (Math.abs(this.livePos[coin]?.usd ?? 0) > 0) return true;
+    for (const p of this.pending.values()) if (p.coin === coin) return true;
+    for (const r of this.runners.values()) if (r.live && r.coin === coin && (r.pos || r.state === 'pendIn' || r.rest?.some((e) => e.live && !e.dead))) return true;
+    return false;
   }
 
   /** live strategies other than r already in, entering or resting on this coin in this direction */

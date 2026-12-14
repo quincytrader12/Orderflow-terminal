@@ -54,7 +54,7 @@ const app = await electron.launch({
   executablePath: require('electron'),
   args: ['.', '--no-sandbox'],
   // the edge finder is started by hand below, not by itself after a minute and a half
-  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000' },
+  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FARM: '1', NOVUS_HFT_DELAY_MS: '2000', NOVUS_NO_FORGE: '1' },
 });
 try {
   const page = await terminalWindow(app);
@@ -283,6 +283,9 @@ try {
   await page.keyboard.type('FARM');
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-farm]', { timeout: 10_000 });
+  // the panel opens on the Bot Forge: the edge finder is a tab beside it
+  await page.click('[data-farm] [data-view] button:has-text("Edge finder")');
+  await page.waitForSelector('[data-stage]', { timeout: 10_000 });
   expect(/Stopped/.test(await page.locator('.farm-title').innerText()) && (await page.locator('[data-stage]').count()) === 10, 'FARM: the edge finder, stopped, with its ten-step gauntlet (steady, double costs and the vault among them)');
   expect((await page.locator('[data-farm] [data-status] > div').count()) === 4, 'a status strip at the top: the engine, its data, what is standing, the search');
   {

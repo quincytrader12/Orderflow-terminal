@@ -1,0 +1,1243 @@
+// The Bot Forge desk: the always-on part of the Forge, in the desktop process.
+//
+//   candles    sixty days of 1-minute history for the basket (Binance's perpetuals, then Hyperliquid's own
+//              candles over the newest days), kept on disk; Hyperliquid's trades build each new minute live
+//   breeder    a thread (forgeWorker.mjs) breeding bots from the ICT, SMC, CRT and Quarterly Theory models
+//              and taking them through the gauntlet (gauntlet.mjs)
+//   paper      the twelve strongest on paper on Hyperliquid's live minutes — the same engine and the same
+//              fill rules as their test — re-tuned every six hours on the newest data, re-tested too
+//   confirmed  a bot whose paper record matches its test, with settled parameters, is offered to you on
+//              Telegram (Set live / Keep on paper / Retire); it never goes live by itself
+//   live       only for bots you set live AND while you have armed the Forge: a trial at half risk beside its
+//              paper twin, the stop and target resting on the exchange (live.mjs); a kill switch closes all
+//
+// Hyperliquid keeps one position a coin: the Forge never trades a coin the HFT desk or the swarm holds
+// live, and they keep off the Forge's.
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, openSync, readSync, closeSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { Engine } from './concepts.mjs';
+import { Bot, botName, describe, engineKey, MODELS, MODEL_IDS, SOURCES } from './models.mjs';
+import { BotSim, lifeOf, statsOf, FORGE_COSTS } from './sim.mjs';
+import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
+import { mergeBars, readRows, barsFile, pairOf } from './bars.mjs';
+import { ForgeLive, hlSymbol } from './live.mjs';
+import { tapText } from './cards.mjs';
+
+const MIN = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+
+export const FORGE_DEFAULTS = {
+  on: true,
+  breed: true,
+  /** the breeder's share of a core: 'gentle', 'balanced', 'full' (the memory governor may slow it) */
+  pace: 'balanced',
+  styles: ['scalp', 'intraday'],
+  /** the coins every bot of a style trades (the same genes on each: a bot must work across markets) */
+  basket: { scalp: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE'], intraday: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE'] },
+  /** history the breeder reads */
+  days: 60,
+  /** the bots on paper: the top 12 (yours count too) */
+  paperN: 12,
+  autoPaper: true,
+  /** at most this many of one model on paper (variety) */
+  perModel: 3,
+  costs: { ...FORGE_COSTS },
+  /** the live gate */
+  gate: { riskUsd: 5, maxUsd: 250, maxOpen: 3, dayLossUsd: 25, postOnly: true },
+  daily: true,
+  dailyHour: 21,
+};
+
+/**
+ * Confirmed (ready for live): far enough up the gauntlet, and a paper record on Hyperliquid's live minutes
+ * that matches the test — enough trades over enough time, in profit, clearly, keeping at least half its
+ * tested edge — with parameters the re-tuner has stopped changing.
+ */
+export const CONFIRM = {
+  scalp: { trades: 30, hours: 48 },
+  intraday: { trades: 15, hours: 120 },
+  pf: 1.2,
+  t: 1.5,
+  keep: 0.5,
+  stage: 'nudge',
+  /** no parameter change in this long */
+  settledMs: 12 * HOUR,
+};
+/** a bot the desk put on paper is retired once its paper record is plainly losing */
+export const RETIRE = { trades: 25, avgR: -0.1, t: -1.5 };
+/** a challenger replaces the weakest on paper only when clearly stronger, after the weakest had a day */
+export const SWAP = { margin: 3, graceMs: 24 * HOUR, coolMs: 20 * MIN };
+/** live trial: half the risk, judged against its paper twin */
+export const TRIAL = { riskShare: 0.5, judge: 10, graduate: 20, worseR: 0.5, lossR: -6 };
+const RETUNE_MS = 6 * HOUR;
+const OFFER_TTL = 7 * DAY;
+const CURVE_KEEP = 1500;
+const TRADES_KEEP = 400;
+/** history sources, in order: the long history first */
+const HISTORY = [
+  ['binanceusdm', (c) => `${c}/USDT:USDT`],
+  ['bybit', (c) => `${c}/USDT:USDT`],
+  ['okx', (c) => `${c}/USDT:USDT`],
+];
+
+const lastRowTime = (file) => {
+  try {
+    const size = statSync(file).size;
+    if (size < 48) return 0;
+    const fd = openSync(file, 'r');
+    const b = Buffer.alloc(8);
+    readSync(fd, b, 0, 8, size - (size % 48) - 48);
+    closeSync(fd);
+    return b.readDoubleLE(0);
+  } catch {
+    return 0;
+  }
+};
+
+export class ForgeDesk {
+  /**
+   * @param o.ccxt   the exchange service (subscribe, ohlcv, history, placeOrder…)
+   * @param o.dir    where the Forge keeps its candles and its state
+   * @param o.emit   (channel, payload) to the windows
+   * @param o.makeWorker () => Worker running forgeWorker.mjs
+   * @param o.othersHold (coin) => true when the HFT desk or the swarm holds or is entering a live position there
+   * @param o.secretOf () => the Hyperliquid key id to trade with
+   */
+  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, othersHold = () => false, secretOf = () => '', onReady = () => {}, onTrial = () => {}, onDaily = () => {}, onTrade = () => {}, live = null } = {}) {
+    this.ccxt = ccxt;
+    this.dir = dir;
+    this.barsDir = join(dir, 'bars');
+    this.emit = emit;
+    this.log = log;
+    this.makeWorker = makeWorker;
+    this.now = now;
+    this.othersHold = othersHold;
+    this.secretOf = secretOf;
+    this.onReady = onReady;
+    this.onTrial = onTrial;
+    this.onDaily = onDaily;
+    this.onTrade = onTrade;
+    mkdirSync(this.barsDir, { recursive: true });
+    const s = this.load();
+    this.cfg = { ...FORGE_DEFAULTS, ...(s.cfg ?? {}), gate: { ...FORGE_DEFAULTS.gate, ...(s.cfg?.gate ?? {}) }, basket: { ...FORGE_DEFAULTS.basket, ...(s.cfg?.basket ?? {}) }, costs: { ...FORGE_DEFAULTS.costs, ...(s.cfg?.costs ?? {}) } };
+    this.cands = s.cands ?? [];
+    this.deployed = s.deployed ?? [];
+    this.records = s.records ?? {};
+    this.states = s.states ?? {};
+    this.offers = s.offers ?? {};
+    this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
+    this.dailySent = s.dailySent ?? '';
+    this.stats = s.stats ?? { gens: 0, tested: 0, found: 0 };
+    this.summary = s.summary ?? { scalp: [], intraday: [] };
+    // the live side always starts disarmed: arming is your decision, every session
+    this.armed = false;
+    this.live =
+      live ??
+      new ForgeLive({
+        ccxt,
+        secretOf: () => this.secretOf(),
+        priceOf: (c) => this.feeds.get(c)?.last ?? NaN,
+        onClosed: (tr) => this.liveClosed(tr),
+        say: (t, lvl) => this.say(t, lvl),
+        now,
+        fees: { makerBps: this.cfg.costs.makerBps, takerBps: this.cfg.costs.takerBps },
+      });
+    this.live.restore(s.live ?? []);
+    this.worker = null;
+    this.workerNote = '';
+    this.workerHeap = null;
+    this.workerPace = null;
+    this.feeds = new Map();
+    this.engines = new Map();
+    this.run = new Map();
+    this.notes = [];
+    this.timers = [];
+    this.history = { busy: false, at: 0, coins: {} };
+    this.reqSeq = 1;
+    this.waiting = new Map();
+    this.lastSwap = 0;
+    this.started = false;
+  }
+
+  // ----- state on disk
+
+  load() {
+    try {
+      return JSON.parse(readFileSync(join(this.dir, 'forge.json'), 'utf8'));
+    } catch {
+      return {};
+    }
+  }
+
+  save() {
+    try {
+      const body = JSON.stringify({
+        v: 1,
+        cfg: this.cfg,
+        cands: this.cands,
+        deployed: this.deployed,
+        records: this.records,
+        states: this.states,
+        offers: this.offers,
+        live: this.live.snapshot(),
+        liveDay: this.liveDay,
+        dailySent: this.dailySent,
+        stats: this.stats,
+        summary: this.summary,
+      });
+      const tmp = join(this.dir, 'forge.json.tmp');
+      writeFileSync(tmp, body);
+      renameSync(tmp, join(this.dir, 'forge.json'));
+    } catch (err) {
+      this.log('warn', 'Forge state could not be saved', err);
+    }
+  }
+
+  say(text, level = 'info') {
+    this.notes.push({ at: this.now(), text, level });
+    if (this.notes.length > 60) this.notes.splice(0, this.notes.length - 60);
+    this.log(level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info', `Forge: ${text}`);
+    this.emit('note', { at: this.now(), text, level });
+  }
+
+  // ----- start and stop
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    if (this.cfg.on === false) return;
+    this.say('starting: candles, the breeder and the bots on paper');
+    for (const d of this.deployed) this.attach(d);
+    this.syncFeeds();
+    const every = (ms, fn) => {
+      const t = setInterval(() => {
+        try {
+          const r = fn();
+          if (r && typeof r.catch === 'function') r.catch((err) => this.log('warn', 'Forge task failed', err));
+        } catch (err) {
+          this.log('warn', 'Forge task failed', err);
+        }
+      }, ms);
+      t.unref?.();
+      this.timers.push(t);
+    };
+    // minutes close on the clock even when no trade comes
+    every(2000, () => this.closeMinutes());
+    // the live positions
+    every(5000, () => this.live.tick().then(() => this.persistSoon()));
+    // the roster, confirmation, the trial, the day
+    every(60_000, () => this.minuteChores());
+    // history: the basket's candles, and Hyperliquid's own candles over any gap in the live minutes
+    every(10 * MIN, () => this.topUp());
+    every(30 * MIN, () => this.flushAll());
+    setTimeout(() => void this.topUp().catch((err) => this.log('warn', 'Forge history failed', err)), 3000).unref?.();
+    if (this.cfg.breed) setTimeout(() => this.startBreeder(), 20_000).unref?.();
+  }
+
+  stop() {
+    for (const t of this.timers) clearInterval(t);
+    this.timers = [];
+    for (const coin of this.feeds.keys()) this.ccxt.unsubscribe?.(`forge:${coin}`);
+    // the live minutes to disk first, then the feeds go
+    this.flushAll();
+    this.feeds.clear();
+    this.stopBreeder();
+    this.save();
+    this.started = false;
+  }
+
+  // ----- the breeder thread
+
+  workerCfg() {
+    return {
+      dir: this.barsDir,
+      basket: Object.fromEntries((this.cfg.styles ?? []).map((s) => [s, this.cfg.basket[s] ?? []])),
+      styles: this.cfg.styles,
+      days: this.cfg.days,
+      pace: this.workerPace ?? this.cfg.pace,
+      paused: !!this.pausedBy,
+      pausedWhy: this.pausedBy ?? '',
+      costs: this.cfg.costs,
+    };
+  }
+
+  startBreeder() {
+    if (this.worker || !this.makeWorker || !this.cfg.breed || this.cfg.on === false) return;
+    try {
+      const w = this.makeWorker();
+      this.worker = w;
+      w.on('message', (m) => this.onWorker(m));
+      w.on('error', (err) => {
+        this.say(`the breeder stopped (${err?.message ?? err}) — it restarts by itself`, 'warn');
+        if (this.worker === w) this.worker = null;
+        setTimeout(() => this.startBreeder(), 60_000).unref?.();
+      });
+      w.on('exit', () => {
+        if (this.worker === w) this.worker = null;
+      });
+      w.postMessage({ type: 'start', cfg: this.workerCfg(), states: this.states });
+    } catch (err) {
+      this.say(`the breeder could not start (${err?.message ?? err})`, 'warn');
+    }
+  }
+
+  stopBreeder() {
+    const w = this.worker;
+    this.worker = null;
+    if (!w) return;
+    w.postMessage({ type: 'stop' });
+    setTimeout(() => void w.terminate().catch(() => undefined), 3000).unref?.();
+  }
+
+  /** the memory governor: the breeder's pace, or a pause (why) */
+  govern({ pace = null, pause = null } = {}) {
+    const changed = pace !== this.workerPace || (pause ?? null) !== (this.pausedBy ?? null);
+    this.workerPace = pace;
+    this.pausedBy = pause ?? null;
+    if (changed) this.worker?.postMessage({ type: 'config', cfg: this.workerCfg() });
+  }
+
+  onWorker(m) {
+    if (m.heap) this.workerHeap = { ...m.heap, at: this.now() };
+    if (m.type === 'note') {
+      this.workerNote = m.note;
+      this.emit('changed', { what: 'breeder' });
+    } else if (m.type === 'gen') {
+      this.workerNote = '';
+      this.states[m.style] = m.state;
+      this.summary[m.style] = m.summary;
+      this.stats.gens++;
+      this.stats.tested += m.tested;
+      this.stats.lastGen = { style: m.style, gen: m.gen, ms: m.ms, at: this.now(), coins: m.coins };
+      for (const f of m.found) this.addCand(f, m.coins);
+      this.roster();
+      this.save();
+      this.emit('changed', { what: 'gen' });
+    } else if (m.type === 'retuned' || m.type === 'retested' || m.type === 'reqFailed') {
+      const w = this.waiting.get(m.reqId);
+      this.waiting.delete(m.reqId);
+      if (m.type === 'retuned') this.applyRetune(m.id, m.result);
+      else if (m.type === 'retested') this.applyRetest(m.id, m);
+      else this.say(`a re-check of ${this.deployed.find((d) => d.id === m.id)?.name ?? m.id} failed (${m.why})`, 'warn');
+      w?.();
+      this.save();
+      this.emit('changed', { what: 'retune' });
+    }
+  }
+
+  ask(type, d) {
+    if (!this.worker) return false;
+    const reqId = this.reqSeq++;
+    this.waiting.set(reqId, null);
+    this.worker.postMessage({ type, reqId, bot: { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins }, trials: this.stats.tested });
+    return true;
+  }
+
+  // ----- candidates and the roster on paper
+
+  keyOf(model, g) {
+    return `${model}|${JSON.stringify(g)}`;
+  }
+
+  addCand(f, coins) {
+    const key = this.keyOf(f.model, f.g);
+    const had = this.cands.find((c) => c.key === key);
+    const c = {
+      id: had?.id ?? `fg${randomBytes(4).toString('hex')}`,
+      key,
+      model: f.model,
+      style: f.style,
+      g: f.g,
+      coins: coins ?? had?.coins ?? [],
+      name: botName(f.model, f.g),
+      stage: f.stage,
+      report: slimReport(f.report),
+      found: had?.found ?? this.now(),
+      at: this.now(),
+    };
+    c.score = rankScore(c);
+    if (had) Object.assign(had, c);
+    else {
+      this.cands.push(c);
+      this.stats.found++;
+    }
+    this.cands.sort((a, b) => b.score - a.score);
+    if (this.cands.length > 300) this.cands.length = 300;
+  }
+
+  /** the twelve on paper: the strongest, a few of each model, a challenger in only when clearly stronger */
+  roster() {
+    if (!this.cfg.autoPaper) return;
+    const N = this.cfg.paperN;
+    const on = new Set(this.deployed.map((d) => d.key));
+    const per = (m) => this.deployed.filter((d) => d.model === m).length;
+    for (const c of this.cands) {
+      if (stageAt(c.stage) < stageAt('holdout') || on.has(c.key)) continue;
+      if (per(c.model) >= this.cfg.perModel) continue;
+      if (this.deployed.length < N) {
+        this.deploy(c, 'auto');
+        on.add(c.key);
+        continue;
+      }
+      // the weakest the desk put there (not yours, not live, settled for a day)
+      if (this.now() - this.lastSwap < SWAP.coolMs) break;
+      const weak = this.deployed
+        .filter((d) => d.by === 'auto' && d.mode !== 'live' && !d.pinned && this.now() - d.at > SWAP.graceMs)
+        .map((d) => ({ d, s: this.strength(d) }))
+        .sort((a, b) => a.s - b.s)[0];
+      if (!weak || c.score < weak.s + SWAP.margin) break;
+      this.say(`${c.name} replaces ${weak.d.name} on paper (score ${c.score.toFixed(1)} against ${weak.s.toFixed(1)})`);
+      this.undeploy(weak.d.id, 'replaced by a stronger bot');
+      this.deploy(c, 'auto');
+      on.add(c.key);
+      this.lastSwap = this.now();
+    }
+  }
+
+  /** a deployed bot's strength: its test, adjusted by what its paper record has shown */
+  strength(d) {
+    const base = rankScore(d);
+    const life = this.lifeOf(d);
+    if (life.trades < 10) return base;
+    return base + Math.max(-6, Math.min(6, (Number.isFinite(life.t) ? life.t : 0) * 1.5));
+  }
+
+  deploy(c, by = 'you') {
+    if (this.deployed.some((d) => d.key === c.key)) throw new Error('already on paper');
+    const d = {
+      id: c.id,
+      key: c.key,
+      model: c.model,
+      style: c.style,
+      g: c.g,
+      coins: (c.coins?.length ? c.coins : this.cfg.basket[c.style]) ?? [],
+      name: c.name,
+      stage: c.stage,
+      report: c.report,
+      at: this.now(),
+      by,
+      mode: 'paper',
+      on: true,
+      params: [{ at: this.now(), g: c.g, why: 'bred' }],
+      retunedAt: this.now(),
+      retestedAt: 0,
+    };
+    this.deployed.push(d);
+    this.records[d.id] ??= { trades: [], tot: null, curve: [], from: this.now() };
+    this.attach(d);
+    this.syncFeeds();
+    this.say(`${d.name} is on paper on Hyperliquid (${d.coins.join(', ')}) — ${STAGE_WORD[d.stage]}`);
+    this.save();
+    this.emit('changed', { what: 'deployed' });
+    return d;
+  }
+
+  undeploy(id, why = 'retired') {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    if (d.mode === 'live' && [...this.live.pos.values()].some((p) => p.id === id && p.state !== 'done')) throw new Error('it has a live position open — wait for it to close, or use the kill switch');
+    this.detach(d);
+    this.deployed = this.deployed.filter((x) => x.id !== id);
+    this.say(`${d.name}: ${why}`);
+    this.syncFeeds();
+    this.save();
+    this.emit('changed', { what: 'deployed' });
+  }
+
+  // ----- paper trading on the live minutes
+
+  /** a deployed bot's engines (shared with bots of the same structure on the same coin), sims and bots */
+  attach(d) {
+    const r = { sims: new Map(), bots: new Map(), keys: new Map() };
+    this.run.set(d.id, r);
+    for (const coin of d.coins) {
+      const key = `${coin}|${engineKey(d.g)}`;
+      const E = this.engineFor(coin, d.g, key);
+      E.users.add(d.id);
+      r.keys.set(coin, key);
+      r.bots.set(coin, new Bot(d.model, d.g));
+      r.sims.set(coin, new BotSim({ costs: this.cfg.costs, keep: 50 }));
+    }
+  }
+
+  detach(d) {
+    const r = this.run.get(d.id);
+    if (!r) return;
+    for (const key of r.keys.values()) {
+      const E = this.engines.get(key);
+      if (!E) continue;
+      E.users.delete(d.id);
+      if (!E.users.size) this.engines.delete(key);
+    }
+    this.run.delete(d.id);
+  }
+
+  /** an engine warmed on the stored minutes (so a bot starts knowing the day's levels, not from nothing) */
+  engineFor(coin, g, key) {
+    let E = this.engines.get(key);
+    if (E) return E;
+    const e = new Engine({ tf: g.tf, htf: g.htf, anchor: g.anchor, k: g.k, dispK: g.dispK });
+    E = { e, users: new Set(), coin, lastT: 0 };
+    const warmDays = g.htf >= 1440 ? 12 : 5;
+    const rows = readRows(barsFile(this.barsDir, coin));
+    const prow = readRows(barsFile(this.barsDir, pairOf(coin)));
+    const pm = new Map();
+    for (let i = 0; i < prow.length; i += 6) if (prow[i] >= this.now() - warmDays * DAY) pm.set(prow[i], { h: prow[i + 2], l: prow[i + 3], c: prow[i + 4] });
+    const pend = this.feeds.get(coin)?.done ?? [];
+    for (let i = 0; i < rows.length; i += 6) {
+      const t = rows[i];
+      if (t < this.now() - warmDays * DAY) continue;
+      e.push(t, rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4], rows[i + 5], pm.get(t) ?? null);
+      E.lastT = t;
+    }
+    // the minutes the feed built since the file was written
+    for (const b of pend) if (b.t > E.lastT) {
+      e.push(b.t, b.o, b.h, b.l, b.c, b.v, this.pairBar(coin, b.t));
+      E.lastT = b.t;
+    }
+    this.engines.set(key, E);
+    return E;
+  }
+
+  pairBar(coin, t) {
+    const f = this.feeds.get(pairOf(coin));
+    const b = f?.byT.get(t);
+    return b ? { h: b.h, l: b.l, c: b.c } : null;
+  }
+
+  /** a closed minute of a coin: every bot's paper fills, then the engines, then the bots' decisions */
+  onMinute(coin, b) {
+    for (const d of this.deployed) {
+      if (d.on === false) continue;
+      const r = this.run.get(d.id);
+      const sim = r?.sims.get(coin);
+      if (!sim || sim.state === 'flat') continue;
+      const tr = sim.bar(b.t, b.o, b.h, b.l, b.c);
+      if (tr) this.paperTrade(d, coin, tr);
+    }
+    const pair = this.pairBar(coin, b.t);
+    for (const [key, E] of this.engines) {
+      if (E.coin !== coin || b.t <= E.lastT) continue;
+      // a missed minute: the engine's clock must not skip
+      const closed = E.e.push(b.t, b.o, b.h, b.l, b.c, b.v, pair);
+      E.lastT = b.t;
+      if (!closed) continue;
+      for (const id of E.users) {
+        const d = this.deployed.find((x) => x.id === id);
+        const r = this.run.get(id);
+        if (!d || !r || d.on === false || r.keys.get(coin) !== key) continue;
+        const sim = r.sims.get(coin);
+        if (sim.state !== 'flat') continue;
+        const ord = r.bots.get(coin).decide(E.e);
+        if (!ord) continue;
+        sim.place(ord, b.t);
+        if (d.mode === 'live') void this.liveEntry(d, coin, ord);
+      }
+    }
+  }
+
+  paperTrade(d, coin, tr) {
+    const rec = (this.records[d.id] ??= { trades: [], tot: null, curve: [], from: d.at });
+    const t = { ...tr, coin };
+    rec.trades.push(t);
+    if (rec.trades.length > TRADES_KEEP) rec.trades.splice(0, rec.trades.length - TRADES_KEEP);
+    const T = (rec.tot ??= { n: 0, wins: 0, net: 0, r: 0, rss: 0, up: 0, dn: 0 });
+    T.n++;
+    if (tr.net > 0) T.wins++;
+    T.net += tr.net;
+    T.r += tr.r;
+    T.rss += tr.r * tr.r;
+    if (tr.r > 0) T.up += tr.r;
+    else T.dn -= tr.r;
+    rec.curve.push([tr.t1, +T.r.toFixed(3)]);
+    if (rec.curve.length > CURVE_KEEP) rec.curve.splice(0, rec.curve.length - CURVE_KEEP);
+    if (d.trial) {
+      d.trial.paper.push(tr.r);
+      if (d.trial.paper.length > 200) d.trial.paper.shift();
+    }
+    this.onTrade({ ...t, id: d.id, name: d.name, live: false });
+    this.emit('trade', { id: d.id, coin, r: tr.r, why: tr.why });
+    this.persistSoon();
+  }
+
+  lifeOf(d) {
+    const rec = this.records[d.id];
+    return { ...lifeOf(rec?.tot, rec?.from ?? d.at, this.now()), sumR: rec?.tot?.r ?? 0 };
+  }
+
+  // ----- the live minutes: Hyperliquid's trades build each minute
+
+  /** the coins fed: every deployed bot's, with their SMT pairs */
+  syncFeeds() {
+    if (this.cfg.on === false) return;
+    const want = new Set();
+    for (const d of this.deployed) for (const c of d.coins) {
+      want.add(c);
+      want.add(pairOf(c));
+    }
+    for (const coin of want) if (!this.feeds.has(coin)) this.openFeed(coin);
+    for (const coin of [...this.feeds.keys()])
+      if (!want.has(coin)) {
+        this.ccxt.unsubscribe?.(`forge:${coin}`);
+        this.flush(coin);
+        this.feeds.delete(coin);
+      }
+  }
+
+  openFeed(coin) {
+    const f = { coin, cur: null, last: NaN, lastT: lastRowTime(barsFile(this.barsDir, coin)), done: [], byT: new Map(), state: 'connecting', error: null, unsaved: [] };
+    this.feeds.set(coin, f);
+    try {
+      this.ccxt.subscribe(
+        `forge:${coin}`,
+        'hyperliquid',
+        hlSymbol(coin),
+        (ev) => {
+          if (ev.kind === 'status') {
+            f.state = ev.state;
+            f.error = ev.error ?? null;
+          } else if (ev.kind === 'trades') for (const x of ev.trades) this.onTick(f, x.t, x.p, x.q);
+        },
+        { share: 'hft', tradesOnly: true },
+      );
+    } catch (err) {
+      f.state = 'error';
+      f.error = String(err?.message ?? err);
+    }
+  }
+
+  onTick(f, t, p, q) {
+    if (!(p > 0) || !(t > 0)) return;
+    const m = Math.floor(t / MIN) * MIN;
+    if (f.cur && m > f.cur.t) this.closeMinute(f);
+    if (m <= f.lastT) return;
+    if (!f.cur) f.cur = { t: m, o: p, h: p, l: p, c: p, v: 0 };
+    if (p > f.cur.h) f.cur.h = p;
+    if (p < f.cur.l) f.cur.l = p;
+    f.cur.c = p;
+    f.cur.v += q ?? 0;
+    f.last = p;
+  }
+
+  /** minutes close on the clock (a quiet minute is a flat one at the last price) */
+  closeMinutes() {
+    const now = this.now();
+    for (const f of this.feeds.values()) {
+      if (f.cur && now >= f.cur.t + MIN + 1500) this.closeMinute(f);
+      // quiet: no trade in a whole minute while the feed is open — a flat minute
+      else if (!f.cur && f.state === 'open' && f.lastT > 0 && f.last > 0 && now >= f.lastT + 2 * MIN + 1500 && now - f.lastT < 10 * MIN) {
+        const t = f.lastT + MIN;
+        this.pushDone(f, { t, o: f.last, h: f.last, l: f.last, c: f.last, v: 0 });
+      }
+    }
+  }
+
+  closeMinute(f) {
+    const b = f.cur;
+    f.cur = null;
+    if (!b || b.t <= f.lastT) return;
+    // a gap of more than a couple of minutes: filled from Hyperliquid's candles (topUp), not invented
+    if (f.lastT > 0 && b.t - f.lastT > 3 * MIN && b.t - f.lastT < 3 * HOUR) void this.fillGap(f.coin, f.lastT, b.t);
+    else if (f.lastT > 0) for (let t = f.lastT + MIN; t < b.t; t += MIN) this.pushDone(f, { t, o: b.o, h: b.o, l: b.o, c: b.o, v: 0 });
+    this.pushDone(f, b);
+  }
+
+  pushDone(f, b) {
+    if (b.t <= f.lastT) return;
+    f.lastT = b.t;
+    f.last = b.c;
+    f.done.push(b);
+    f.byT.set(b.t, b);
+    f.unsaved.push(b);
+    if (f.done.length > 3000) {
+      const x = f.done.shift();
+      f.byT.delete(x.t);
+    }
+    // the pair's minute first, so a coin's SMT read sees it: pairs are fed before the coins that need them
+    try {
+      this.onMinute(f.coin, b);
+    } catch (err) {
+      this.log('warn', `Forge minute on ${f.coin} failed`, err);
+    }
+  }
+
+  async fillGap(coin, from, to) {
+    try {
+      const rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(coin), '1m', Math.min(5000, Math.ceil((to - from) / MIN) + 5));
+      const f = this.feeds.get(coin);
+      if (!f) return;
+      for (const r of rows) if (r.time > f.lastT && r.time < to) this.pushDone(f, { t: r.time, o: r.open, h: r.high, l: r.low, c: r.close, v: r.volume });
+    } catch (err) {
+      this.say(`${coin}: a gap in the live minutes could not be filled (${err?.message ?? err})`, 'warn');
+    }
+  }
+
+  flush(coin) {
+    const f = this.feeds.get(coin);
+    if (!f || !f.unsaved.length) return;
+    const bars = f.unsaved.splice(0).map((b) => ({ time: b.t, open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v }));
+    try {
+      const file = barsFile(this.barsDir, coin);
+      const last = lastRowTime(file);
+      if (bars[0].time > last) {
+        const buf = Buffer.alloc(bars.length * 48);
+        bars.forEach((b, k) => [b.time, b.open, b.high, b.low, b.close, b.volume].forEach((v, j) => buf.writeDoubleLE(v, k * 48 + j * 8)));
+        appendFileSync(file, buf);
+      } else mergeBars(this.barsDir, coin, bars);
+    } catch (err) {
+      this.log('warn', `Forge: ${coin} minutes could not be saved`, err);
+    }
+  }
+
+  flushAll() {
+    for (const coin of this.feeds.keys()) this.flush(coin);
+  }
+
+  // ----- history: the long download once, then topped up
+
+  basketCoins() {
+    const s = new Set();
+    for (const st of this.cfg.styles ?? []) for (const c of this.cfg.basket[st] ?? []) {
+      s.add(c);
+      s.add(pairOf(c));
+    }
+    return [...s];
+  }
+
+  async topUp() {
+    if (this.history.busy || this.cfg.on === false) return;
+    this.history.busy = true;
+    try {
+      // the HFT desk's coins are on the same exchange: one coin at a time, never a burst
+      for (const coin of this.basketCoins()) {
+        const file = barsFile(this.barsDir, coin);
+        const last = lastRowTime(file);
+        const H = (this.history.coins[coin] ??= { state: 'waiting', rows: 0, error: null, at: 0 });
+        if (last > this.now() - 20 * MIN && H.at > this.now() - 6 * HOUR) continue;
+        H.state = 'loading';
+        this.emit('changed', { what: 'history' });
+        const since = last > 0 ? last + MIN : this.now() - (this.cfg.days + 2) * DAY;
+        let got = [];
+        let err = null;
+        if (this.now() - since > 3 * DAY) {
+          for (const [id, sym] of HISTORY) {
+            try {
+              got = await this.ccxt.history(id, sym(coin), '1m', since, Math.ceil((this.now() - since) / MIN) + 10, { stopAt: this.now() + 8 * MIN });
+              if (got.length) break;
+            } catch (e) {
+              err = String(e?.message ?? e);
+            }
+          }
+        }
+        // Hyperliquid's own minutes over the newest days (they win over the other exchange's)
+        try {
+          const hl = await this.ccxt.history('hyperliquid', hlSymbol(coin), '1m', Math.max(since, this.now() - 3.4 * DAY), 5000, { stopAt: this.now() + 2 * MIN });
+          got = got.concat(hl);
+        } catch (e) {
+          err = err ?? String(e?.message ?? e);
+        }
+        if (got.length) {
+          const closed = got.filter((b) => b.time + MIN <= this.now());
+          const info = mergeBars(this.barsDir, coin, closed, this.cfg.days + 15);
+          H.rows = info.rows;
+          H.first = info.first;
+          H.last = info.last;
+          const f = this.feeds.get(coin);
+          // a feed that fell behind catches up from the file's newest minutes
+          if (f && info.last > f.lastT) for (const b of closed) if (b.time > f.lastT) this.pushDone(f, { t: b.time, o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume });
+        }
+        H.state = got.length ? 'ok' : 'error';
+        H.error = got.length ? null : err;
+        H.at = this.now();
+        this.emit('changed', { what: 'history' });
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    } finally {
+      this.history.busy = false;
+      this.history.at = this.now();
+    }
+  }
+
+  // ----- every minute: re-tune, re-test, retire, confirm, the trial, the day
+
+  minuteChores() {
+    const now = this.now();
+    // re-tune and re-test on the newest data, one bot at a time
+    if (this.worker && this.waiting.size === 0) {
+      const due = this.deployed.filter((d) => now - (d.retunedAt ?? 0) > RETUNE_MS).sort((a, b) => (a.retunedAt ?? 0) - (b.retunedAt ?? 0))[0];
+      if (due) {
+        due.retunedAt = now;
+        this.ask('retune', due);
+      } else {
+        const rt = this.deployed.filter((d) => now - (d.retestedAt ?? 0) > RETUNE_MS).sort((a, b) => (a.retestedAt ?? 0) - (b.retestedAt ?? 0))[0];
+        if (rt) {
+          rt.retestedAt = now;
+          this.ask('retest', rt);
+        }
+      }
+    }
+    for (const d of [...this.deployed]) {
+      const life = this.lifeOf(d);
+      // a bot the desk put on paper whose paper record is plainly losing is retired
+      if (d.by === 'auto' && d.mode !== 'live' && life.trades >= RETIRE.trades && life.avgR < RETIRE.avgR && life.t < RETIRE.t) {
+        this.undeploy(d.id, `retired: ${life.trades} paper trades at ${life.avgR.toFixed(2)} R a trade`);
+        continue;
+      }
+      if (d.mode === 'paper') this.checkConfirmed(d, life);
+      if (d.mode === 'live' && d.trial) this.checkTrial(d);
+    }
+    this.roster();
+    this.maybeDaily();
+    this.persistSoon();
+  }
+
+  applyRetune(id, res) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d || !res) return;
+    d.lastRetune = { at: this.now(), changed: res.changed, before: res.before, after: res.after };
+    if (!res.changed) return;
+    const old = d.g;
+    const was = engineKey(old);
+    // a live bot with a position open keeps its genes until it is flat
+    if (d.mode === 'live' && [...this.live.pos.values()].some((p) => p.id === d.id)) return;
+    this.detach(d);
+    d.g = res.g;
+    d.key = this.keyOf(d.model, d.g);
+    d.name = botName(d.model, d.g);
+    d.params.push({ at: this.now(), g: res.g, why: `re-tuned: ${fmtR(res.before?.rec)} → ${fmtR(res.after?.rec)} R a trade on the last 3 weeks`, from: changes(old, res.g) });
+    if (d.params.length > 20) d.params.splice(1, d.params.length - 20);
+    d.settledAt = this.now();
+    this.attach(d);
+    this.syncFeeds();
+    this.say(`${d.name} re-tuned on the newest data (${changes(old, res.g)})${was !== engineKey(res.g) ? ' — new structure' : ''}`);
+  }
+
+  applyRetest(id, m) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) return;
+    d.stageNow = m.stage;
+    d.reportNow = slimReport(m.report);
+    d.retestedAt = this.now();
+  }
+
+  /** the gaps between a bot's paper record and confirmation (empty: confirmed) */
+  gaps(d, life = this.lifeOf(d)) {
+    const out = [];
+    const need = CONFIRM[d.style] ?? CONFIRM.scalp;
+    const stage = Math.max(stageAt(d.stage), stageAt(d.stageNow ?? d.stage));
+    if (stage < stageAt(CONFIRM.stage)) out.push(`its test reaches “${STAGE_WORD[STAGES[stage]]}” — confirmation needs “${STAGE_WORD[CONFIRM.stage]}”`);
+    if (life.trades < need.trades) out.push(`${life.trades} of ${need.trades} paper trades`);
+    const hours = (this.now() - (this.records[d.id]?.from ?? d.at)) / HOUR;
+    if (hours < need.hours) out.push(`${Math.floor(hours)} of ${need.hours} hours on paper`);
+    if (life.trades >= 5) {
+      if (!(life.pf >= CONFIRM.pf)) out.push(`profit factor ${fmt(life.pf)} (needs ${CONFIRM.pf})`);
+      if (!(life.t >= CONFIRM.t)) out.push(`t ${fmt(life.t)} (needs ${CONFIRM.t})`);
+      const tested = d.report?.all?.avgR ?? NaN;
+      if (Number.isFinite(tested) && !(life.avgR >= tested * CONFIRM.keep)) out.push(`paper ${fmtR(life.avgR)} R a trade, under half the tested ${fmtR(tested)}`);
+    }
+    const settled = this.now() - (d.settledAt ?? d.at);
+    if (settled < CONFIRM.settledMs) out.push(`parameters changed ${Math.round(settled / HOUR)} h ago — settling`);
+    return out;
+  }
+
+  checkConfirmed(d, life) {
+    const gaps = this.gaps(d, life);
+    const was = !!d.confirmed;
+    d.confirmed = gaps.length === 0;
+    if (!d.confirmed || was || d.offeredAt) return;
+    d.offeredAt = this.now();
+    const token = randomBytes(6).toString('hex');
+    this.offers[token] = { id: d.id, name: d.name, kind: 'ready', at: this.now() };
+    this.say(`${d.name} is confirmed: its paper record on Hyperliquid matches its test — offered to you`);
+    void Promise.resolve(this.onReady({ d, life, gate: this.cfg.gate, model: MODELS[d.model], source: SOURCES[d.model], words: describe(d.model, d.g).words, keyboard: this.keyboard(token, 'ready'), trialRisk: this.trialRisk() })).catch(() => undefined);
+  }
+
+  keyboard(token, kind) {
+    const r = this.trialRisk();
+    return [[{ text: kind === 'paused' ? `▶ Try live again ($${r} risk a trade)` : `⚡ Set live ($${r} risk a trade)`, callback_data: `fg:${token}:l` }], [{ text: '📄 Keep on paper', callback_data: `fg:${token}:k` }], [{ text: '🗑 Retire it', callback_data: `fg:${token}:x` }]];
+  }
+
+  trialRisk() {
+    return Math.max(1, Math.round(this.cfg.gate.riskUsd * TRIAL.riskShare * 100) / 100);
+  }
+
+  /** the buttons on the phone */
+  tap(data) {
+    const m = /^fg:([0-9a-f]{12}):([lkx])$/.exec(String(data));
+    if (!m) return null;
+    const o = this.offers[m[1]];
+    if (!o || this.now() - o.at > OFFER_TTL) return tapText('lapsed');
+    if (o.done) return tapText('answered', { why: o.done });
+    const d = this.deployed.find((x) => x.id === o.id);
+    if (!d) {
+      o.done = 'no longer on paper';
+      return tapText('gone', { name: o.name });
+    }
+    let out;
+    if (m[2] === 'l') {
+      const gaps = o.kind === 'ready' ? this.gaps(d) : [];
+      if (gaps.length) return tapText('notReady', { name: d.name, gaps });
+      this.setMode(d.id, 'live');
+      o.done = 'set live';
+      out = tapText('live', { name: d.name, armed: this.armed, risk: this.trialRisk() });
+    } else if (m[2] === 'x') {
+      try {
+        this.undeploy(d.id, 'retired from the phone');
+      } catch (err) {
+        return tapText('cannot', { name: d.name, why: String(err?.message ?? err) });
+      }
+      o.done = 'retired';
+      out = tapText('retired', { name: d.name });
+    } else {
+      if (d.mode === 'live') this.setMode(d.id, 'paper');
+      o.done = 'kept on paper';
+      out = tapText('paper', { name: d.name });
+    }
+    this.say(`from the phone: ${o.name} — ${o.done}`);
+    this.save();
+    return out;
+  }
+
+  // ----- live
+
+  setMode(id, mode) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    if (mode === 'live') {
+      d.mode = 'live';
+      d.pinned = true;
+      d.trial = { at: this.now(), live: [], paper: [], state: 'trial' };
+      this.say(`${d.name} set live — trial at $${this.trialRisk()} risk a trade${this.armed ? '' : ' (arm the Forge for real orders)'}`);
+    } else {
+      d.mode = 'paper';
+      d.trial = null;
+      this.say(`${d.name} back on paper`);
+    }
+    this.save();
+    this.emit('changed', { what: 'mode' });
+  }
+
+  arm(on) {
+    if (on && !this.secretOf()) throw new Error('connect a Hyperliquid API wallet first (Connect → Hyperliquid)');
+    this.armed = !!on;
+    this.say(on ? 'ARMED: bots set live now send real orders (within the gate)' : 'disarmed: no new live entries (open positions keep their stops and targets)');
+    this.emit('changed', { what: 'arm' });
+  }
+
+  async kill() {
+    this.armed = false;
+    const n = await this.live.flattenAll();
+    for (const d of this.deployed) if (d.mode === 'live') {
+      d.mode = 'paper';
+      d.trial = null;
+    }
+    this.say(`KILL SWITCH: disarmed, every live bot back on paper, ${n} live position${n === 1 ? '' : 's'} closed`, 'warn');
+    this.save();
+    this.emit('changed', { what: 'kill' });
+    return n;
+  }
+
+  riskFor(d) {
+    const full = this.cfg.gate.riskUsd;
+    return d.trial?.state === 'trial' ? Math.max(1, full * TRIAL.riskShare) : full;
+  }
+
+  /** every check before a live entry */
+  async liveEntry(d, coin, ord) {
+    if (!this.armed || d.mode !== 'live') return;
+    const day = new Date(this.now()).toISOString().slice(0, 10);
+    if (this.liveDay.day !== day) this.liveDay = { day, lossUsd: 0, trades: 0, usd: 0 };
+    const g = this.cfg.gate;
+    const why = this.othersHold(coin)
+      ? `the HFT desk or the swarm holds ${coin} live — the Forge keeps off it`
+      : this.live.holds(coin)
+        ? `a Forge position on ${coin} is already open`
+        : this.live.open.length >= g.maxOpen
+          ? `${g.maxOpen} live positions already open (the gate's limit)`
+          : g.dayLossUsd > 0 && this.liveDay.lossUsd >= g.dayLossUsd
+            ? `the day's live loss reached $${g.dayLossUsd} — no new entries until tomorrow`
+            : null;
+    if (why) {
+      this.say(`${d.name} on ${coin}: not sent — ${why}`);
+      return;
+    }
+    try {
+      await this.live.enter(d, coin, ord, { riskUsd: this.riskFor(d), maxUsd: g.maxUsd, postOnly: g.postOnly !== false });
+      this.say(`${d.name}: live ${ord.dir > 0 ? 'long' : 'short'} ${coin} sent (${ord.type === 'limit' ? 'resting at ' + ord.entry : 'at market'}, stop ${ord.stop}, target ${ord.target})`);
+      this.save();
+    } catch (err) {
+      this.say(`${d.name} on ${coin}: live order refused (${err?.message ?? err})`, 'warn');
+    }
+  }
+
+  liveClosed(tr) {
+    const d = this.deployed.find((x) => x.id === tr.id);
+    const day = new Date(this.now()).toISOString().slice(0, 10);
+    if (this.liveDay.day !== day) this.liveDay = { day, lossUsd: 0, trades: 0, usd: 0 };
+    this.liveDay.trades++;
+    this.liveDay.usd += tr.usd;
+    if (tr.usd < 0) this.liveDay.lossUsd -= tr.usd;
+    const rec = (this.records[`${tr.id}:live`] ??= { trades: [], tot: null, curve: [], from: this.now() });
+    rec.trades.push(tr);
+    if (rec.trades.length > TRADES_KEEP) rec.trades.shift();
+    const T = (rec.tot ??= { n: 0, wins: 0, net: 0, r: 0, rss: 0, up: 0, dn: 0, usd: 0 });
+    T.n++;
+    if (tr.usd > 0) T.wins++;
+    T.net += tr.net;
+    T.r += tr.r;
+    T.rss += tr.r * tr.r;
+    T.usd += tr.usd;
+    if (tr.r > 0) T.up += tr.r;
+    else T.dn -= tr.r;
+    if (d?.trial) d.trial.live.push(tr.r);
+    this.onTrade(tr);
+    this.say(`${tr.name}: live ${tr.coin} closed (${tr.why}) ${tr.usd >= 0 ? '+' : '−'}$${Math.abs(tr.usd).toFixed(2)}`);
+    this.save();
+  }
+
+  /** the live trial: judged against its paper twin */
+  checkTrial(d) {
+    const t = d.trial;
+    if (!t || t.state !== 'trial') return;
+    const n = t.live.length;
+    if (n < TRIAL.judge) return;
+    const avg = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : NaN);
+    const live = avg(t.live);
+    const paper = avg(t.paper.slice(-Math.max(n, 10)));
+    const sum = t.live.reduce((a, b) => a + b, 0);
+    let why = null;
+    if (sum <= TRIAL.lossR) why = `live lost ${sum.toFixed(1)} R over ${n} trades`;
+    else if (Number.isFinite(paper) && live < paper - TRIAL.worseR) why = `live ${live.toFixed(2)} R a trade against its paper twin's ${paper.toFixed(2)}`;
+    if (why) {
+      d.mode = 'paper';
+      t.state = 'paused';
+      const token = randomBytes(6).toString('hex');
+      this.offers[token] = { id: d.id, name: d.name, kind: 'paused', at: this.now() };
+      this.say(`${d.name}: live trial paused — ${why}`, 'warn');
+      void Promise.resolve(this.onTrial({ kind: 'paused', d, why, live, paper, n, keyboard: this.keyboard(token, 'paused') })).catch(() => undefined);
+    } else if (n >= TRIAL.graduate && sum > 0) {
+      t.state = 'full';
+      this.say(`${d.name}: live trial passed — full risk now ($${this.cfg.gate.riskUsd} a trade)`);
+      void Promise.resolve(this.onTrial({ kind: 'graduated', d, live, paper, n, riskUsd: this.cfg.gate.riskUsd })).catch(() => undefined);
+    }
+  }
+
+  maybeDaily() {
+    if (!this.cfg.daily) return;
+    const now = new Date(this.now());
+    const key = now.toISOString().slice(0, 10);
+    if (now.getHours() !== this.cfg.dailyHour || this.dailySent === key) return;
+    this.dailySent = key;
+    const since = this.now() - DAY;
+    const rows = this.deployed.map((d) => {
+      const day = (this.records[d.id]?.trades ?? []).filter((x) => x.t1 >= since);
+      return { d, life: this.lifeOf(d), day: statsOf(day), confirmed: !!d.confirmed };
+    });
+    void Promise.resolve(this.onDaily({ rows, live: this.liveDay, stats: this.stats, armed: this.armed, riskUsd: this.cfg.gate.riskUsd })).catch(() => undefined);
+  }
+
+  // ----- settings
+
+  setCfg(patch = {}) {
+    const next = { ...this.cfg };
+    for (const k of ['on', 'breed', 'autoPaper', 'daily']) if (typeof patch[k] === 'boolean') next[k] = patch[k];
+    if (['gentle', 'balanced', 'full'].includes(patch.pace)) next.pace = patch.pace;
+    if (Number.isFinite(patch.dailyHour)) next.dailyHour = Math.max(0, Math.min(23, Math.round(patch.dailyHour)));
+    if (Number.isFinite(patch.paperN)) next.paperN = Math.max(1, Math.min(24, Math.round(patch.paperN)));
+    if (Array.isArray(patch.styles)) next.styles = patch.styles.filter((s) => s === 'scalp' || s === 'intraday');
+    if (patch.basket) {
+      next.basket = { ...next.basket };
+      for (const st of ['scalp', 'intraday']) if (Array.isArray(patch.basket[st])) next.basket[st] = [...new Set(patch.basket[st].map((c) => String(c).toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean))].slice(0, 10);
+    }
+    if (patch.gate) {
+      const g = { ...next.gate };
+      const num = (k, lo, hi) => {
+        if (Number.isFinite(patch.gate[k])) g[k] = Math.max(lo, Math.min(hi, patch.gate[k]));
+      };
+      num('riskUsd', 1, 1000);
+      num('maxUsd', 11, 100_000);
+      num('maxOpen', 1, 12);
+      num('dayLossUsd', 0, 100_000);
+      if (typeof patch.gate.postOnly === 'boolean') g.postOnly = patch.gate.postOnly;
+      next.gate = g;
+    }
+    const breedChanged = next.breed !== this.cfg.breed || next.on !== this.cfg.on;
+    this.cfg = next;
+    if (breedChanged) {
+      if (this.cfg.breed && this.cfg.on !== false) this.startBreeder();
+      else this.stopBreeder();
+    } else this.worker?.postMessage({ type: 'config', cfg: this.workerCfg() });
+    if (this.cfg.on !== false) {
+      if (!this.started) this.start();
+      void this.topUp().catch(() => undefined);
+    }
+    this.save();
+    this.emit('changed', { what: 'cfg' });
+    return this.cfg;
+  }
+
+  pin(id, on) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    d.pinned = !!on;
+    this.save();
+  }
+
+  toggle(id, on) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    d.on = !!on;
+    this.save();
+    this.emit('changed', { what: 'toggle' });
+  }
+
+  deployCand(id) {
+    const c = this.cands.find((x) => x.id === id);
+    if (!c) throw new Error('not found');
+    if (this.deployed.length >= Math.max(this.cfg.paperN, 24)) throw new Error('the paper desk is full — retire one first');
+    const d = this.deploy(c, 'you');
+    d.pinned = true;
+    return d;
+  }
+
+  persistSoon() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.save();
+    }, 15_000);
+    this.saveTimer.unref?.();
+  }
+
+  // ----- what the windows show
+
+  /** a bot's chart on one coin: candles over the window, its trades, its position, its equity in R */
+  chart(id, minutes = 240, coin = null) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    const now = this.now();
+    const from = now - Math.max(15, Math.min(2880, minutes)) * MIN;
+    const r = this.run.get(id);
+    // the coin with a position, else the newest trade's, else the first
+    const open = r ? [...r.sims.entries()].find(([, s]) => s.state !== 'flat') : null;
+    const rec = this.records[id];
+    const c = coin ?? open?.[0] ?? rec?.trades?.[rec.trades.length - 1]?.coin ?? d.coins[0];
+    const f = this.feeds.get(c);
+    const m1 = (f?.done ?? []).filter((b) => b.t + MIN > from);
+    if (f?.cur) m1.push(f.cur);
+    const barMs = Math.max(MIN, Math.ceil((now - from) / 90 / MIN) * MIN);
+    const bars = [];
+    for (const b of m1) {
+      const k = Math.floor(b.t / barMs) * barMs;
+      const last = bars[bars.length - 1];
+      if (last && last[0] === k) {
+        if (b.h > last[2]) last[2] = b.h;
+        if (b.l < last[3]) last[3] = b.l;
+        last[4] = b.c;
+      } else bars.push([k, b.o, b.h, b.l, b.c]);
+    }
+    const sim = r?.sims.get(c);
+    const pos = sim?.pos ? { dir: sim.pos.dir, entry: sim.pos.entry, at: sim.pos.at, maker: !!sim.pos.maker, stop: sim.pos.stop, target: sim.pos.target } : null;
+    const rest = sim?.order ? [{ dir: sim.order.dir, px: sim.order.entry }] : [];
+    const trades = (rec?.trades ?? []).filter((x) => x.coin === c && x.t1 >= from).map((x) => ({ t0: x.t0, t1: x.t1, dir: x.dir, entry: x.entry, exit: x.exit, net: x.net, r: x.r, why: x.why }));
+    const life = this.lifeOf(d);
+    return {
+      id,
+      coin: c,
+      coins: d.coins,
+      from,
+      now,
+      source: 'minute',
+      bars,
+      barMs,
+      feed: f ? { state: f.state, error: f.error } : { state: 'off', error: null },
+      prices: m1.map((b) => [b.t + MIN, b.c]),
+      trades,
+      pos,
+      rest,
+      curve: rec?.curve ?? [],
+      life: { trades: life.trades, wins: life.wins, losses: life.losses, winRate: life.winRate, netBps: life.netBps, avgNet: life.avgNet, pf: life.pf, t: life.t, perDay: life.perDay, days: life.days, sumR: life.sumR, avgR: life.avgR },
+      orderUsd: 0,
+      unit: 'R',
+      riskUsd: this.cfg.gate.riskUsd,
+    };
+  }
+
+  /** everything the Forge window shows */
+  view() {
+    const now = this.now();
+    const deployed = this.deployed.map((d) => {
+      const life = this.lifeOf(d);
+      const lrec = this.records[`${d.id}:live`];
+      const r = this.run.get(d.id);
+      const openOn = r ? [...r.sims.entries()].filter(([, s]) => s.state === 'in').map(([c, s]) => ({ coin: c, dir: s.pos.dir })) : [];
+      const resting = r ? [...r.sims.entries()].filter(([, s]) => s.state === 'pending').map(([c]) => c) : [];
+      return {
+        id: d.id,
+        name: d.name,
+        model: d.model,
+        modelName: MODELS[d.model]?.title ?? d.model,
+        style: d.style,
+        coins: d.coins,
+        words: describe(d.model, d.g).words,
+        source: SOURCES[d.model] ?? '',
+        stage: d.stage,
+        stageNow: d.stageNow ?? null,
+        test: d.report ?? null,
+        testNow: d.reportNow ?? null,
+        at: d.at,
+        by: d.by,
+        mode: d.mode,
+        on: d.on !== false,
+        pinned: !!d.pinned,
+        life,
+        live: lrec?.tot ? { ...lifeOf(lrec.tot, lrec.from, now), usd: lrec.tot.usd ?? 0 } : null,
+        trial: d.trial ? { state: d.trial.state, n: d.trial.live.length, at: d.trial.at } : null,
+        confirmed: !!d.confirmed,
+        gaps: this.gaps(d, life),
+        params: d.params.map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
+        lastRetune: d.lastRetune ?? null,
+        openOn,
+        resting,
+        score: this.strength(d),
+        g: d.g,
+      };
+    });
+    const liveOpen = this.live.open.map((p) => ({ id: p.id, name: p.name, coin: p.coin, dir: p.dir, state: p.state, entry: p.entryPx, stop: p.stop, target: p.target, size: p.filled || p.size, riskUsd: p.riskUsd, at: p.at, error: p.lastError ?? null }));
+    return {
+      cfg: this.cfg,
+      armed: this.armed,
+      hasKey: !!this.secretOf(),
+      deployed: deployed.sort((a, b) => b.score - a.score),
+      cands: this.cands.slice(0, 120).map((c) => ({ id: c.id, name: c.name, model: c.model, modelName: MODELS[c.model]?.title ?? c.model, style: c.style, stage: c.stage, test: c.report, found: c.found, words: describe(c.model, c.g).words, score: c.score, onPaper: this.deployed.some((d) => d.key === c.key), coins: c.coins })),
+      breeder: { on: !!this.worker, note: this.workerNote, pace: this.workerPace ?? this.cfg.pace, paused: this.pausedBy ?? null, heap: this.workerHeap, stats: this.stats, islands: this.summary },
+      feeds: Object.fromEntries([...this.feeds.entries()].map(([c, f]) => [c, { state: f.state, error: f.error, last: f.last, lastT: f.lastT }])),
+      history: { busy: this.history.busy, coins: this.history.coins },
+      live: { open: liveOpen, day: this.liveDay },
+      notes: this.notes.slice(-30),
+      stages: STAGES.map((s) => ({ id: s, word: STAGE_WORD[s] })),
+      models: MODEL_IDS.map((m) => ({ id: m, name: MODELS[m].name, title: MODELS[m].title, source: SOURCES[m] })),
+      confirm: CONFIRM,
+      minTrades: MIN_TRADES,
+    };
+  }
+}
+
+const fmt = (x) => (x === Infinity ? '∞' : Number.isFinite(x) ? x.toFixed(2) : '—');
+const fmtR = (x) => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFixed(2)}` : '—');
+
+/** what changed between two gene sets, in words */
+export function changes(a, b) {
+  const out = [];
+  for (const k of Object.keys(b)) if (JSON.stringify(a?.[k]) !== JSON.stringify(b[k])) out.push(`${k} ${a?.[k]} → ${b[k]}`);
+  return out.join(', ') || 'no change';
+}
+
+/** a gauntlet report small enough to keep */
+export function slimReport(r) {
+  if (!r) return null;
+  const s = (x) => (x ? { trades: x.trades, avgR: x.avgR, winRate: x.winRate, pf: x.pf, t: x.t, perDay: x.perDay, maxDD: x.maxDD, sumR: x.sumR, holdMin: x.holdMin } : null);
+  return { is: s(r.is), oos: s(r.oos), all: s(r.all), thirds: r.thirds, mcDD: r.mcDD, costs: r.costs, random: r.random, nudge: r.nudge, plateau: r.plateau, wf: r.wf, pbo: r.pbo, dsr: r.dsr, neighbours: r.neighbours };
+}

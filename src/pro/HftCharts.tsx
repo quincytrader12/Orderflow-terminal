@@ -32,7 +32,7 @@ function niceStep(range: number, n: number) {
   const m = raw / p;
   return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p;
 }
-const TIME_STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600].map((s) => s * 1000);
+const TIME_STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14_400, 21_600, 43_200].map((s) => s * 1000);
 
 /** true while the element is on screen (so windows scrolled away do not ask the desk for data) */
 function useOnScreen<T extends Element>() {
@@ -49,20 +49,23 @@ function useOnScreen<T extends Element>() {
 }
 
 /** the desk's chart data for one strategy, every three seconds while on screen */
-export function useHftChart(id: string, minutes: number, on: boolean) {
+/** where a window's chart data comes from: the HFT desk by default, or another desk (the Bot Forge) */
+export type ChartSource = (id: string, minutes: number, coin?: string) => Promise<HftChart>;
+
+export function useHftChart(id: string, minutes: number, on: boolean, source?: ChartSource, coin?: string) {
   const [ch, setCh] = useState<HftChart | null>(null);
   useEffect(() => {
-    const api = desktop?.hft;
-    if (!api?.chart || !on) return;
+    const get: ChartSource | undefined = source ?? (desktop?.hft?.chart ? (i, m) => desktop!.hft!.chart(i, m) : undefined);
+    if (!get || !on) return;
     let live = true;
-    const pull = () => void api.chart(id, minutes).then((v) => live && setCh(v)).catch(() => undefined);
+    const pull = () => void get(id, minutes, coin).then((v) => live && setCh(v)).catch(() => undefined);
     pull();
     const t = setInterval(pull, 3000);
     return () => {
       live = false;
       clearInterval(t);
     };
-  }, [id, minutes, on]);
+  }, [id, minutes, on, source, coin]);
   return ch;
 }
 
@@ -96,7 +99,8 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const B = 18; // the time scale underneath
   const PW = W - R;
   const { bars, ms } = barsOf(ch);
-  const ys = [...bars.flatMap((b) => [b[2], b[3]]), ...ch.trades.flatMap((t) => [t.entry, t.exit]), ...(ch.pos ? [ch.pos.entry] : []), ...ch.rest.map((r) => r.px)].filter(Number.isFinite);
+  const ys = [...bars.flatMap((b) => [b[2], b[3]]), ...ch.trades.flatMap((t) => [t.entry, t.exit]), ...(ch.pos ? [ch.pos.entry, ch.pos.stop ?? NaN, ch.pos.target ?? NaN] : []), ...ch.rest.map((r) => r.px)].filter(Number.isFinite);
+  const inR = ch.unit === "R";
   if (!bars.length || !ys.length)
     return (
       <div className="hft-chart-empty" ref={ref} style={{ height: H }}>
@@ -123,7 +127,7 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const pStep = niceStep(hi - lo, Math.max(3, Math.round((H - T - B) / 34)));
   const pLines: number[] = [];
   for (let v = Math.ceil(lo / pStep) * pStep; v <= hi; v += pStep) pLines.push(v);
-  const tStep = TIME_STEPS.find((s) => (s / span) * PW >= 64) ?? 3_600_000;
+  const tStep = TIME_STEPS.find((s) => (s / span) * PW >= 64) ?? 43_200_000;
   const tLines: number[] = [];
   for (let t = Math.ceil(t0 / tStep) * tStep; t <= ch.now; t += tStep) tLines.push(t);
   const tLabel = tStep < 60_000 ? hms : hm;
@@ -212,6 +216,22 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
           <g data-hft-open>
             <rect x={Math.max(0, x(ch.pos.at))} y={Math.min(y(ch.pos.entry), y(last))} width={Math.max(1, PW - Math.max(0, x(ch.pos.at)))} height={Math.max(1, Math.abs(y(last) - y(ch.pos.entry)))} className={openBps >= 0 ? "hft-f-win" : "hft-f-loss"} opacity={0.12} />
             <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.entry)} y2={y(ch.pos.entry)} className={ch.pos.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeWidth={1.3} />
+            {ch.pos.stop !== undefined && Number.isFinite(ch.pos.stop) && (
+              <g data-hft-stop>
+                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.stop)} y2={y(ch.pos.stop)} className="hft-s-loss" strokeDasharray="5 3" />
+                <text x={Math.max(4, x(ch.pos.at) + 4)} y={y(ch.pos.stop) + (ch.pos.dir > 0 ? 11 : -3)} className="hft-tick hft-f-loss">
+                  STOP {priceFmt(ch.pos.stop)}
+                </text>
+              </g>
+            )}
+            {ch.pos.target !== undefined && Number.isFinite(ch.pos.target) && (
+              <g data-hft-target>
+                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.target)} y2={y(ch.pos.target)} className="hft-s-win" strokeDasharray="5 3" />
+                <text x={Math.max(4, x(ch.pos.at) + 4)} y={y(ch.pos.target) + (ch.pos.dir > 0 ? -3 : 11)} className="hft-tick hft-f-win">
+                  TARGET {priceFmt(ch.pos.target)}
+                </text>
+              </g>
+            )}
           </g>
         )}
         {ch.trades.map((t, i) => {
@@ -221,7 +241,7 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
               <line x1={Math.max(0, xa)} y1={y(t.entry)} x2={x(t.t1)} y2={y(t.exit)} className={t.net > 0 ? "hft-s-win" : "hft-s-loss"} strokeDasharray="3 2" />
               {xa >= 0 && <path d={tri(xa, y(t.entry), t.dir)} className={t.dir > 0 ? "hft-f-long" : "hft-f-short"} />}
               <circle cx={x(t.t1)} cy={y(t.exit)} r={3.2} className={`hft-exit ${t.net > 0 ? "hft-f-win" : "hft-f-loss"}`}>
-                <title>{`${t.dir > 0 ? "Long" : "Short"} ${hms(t.t0)} → ${hms(t.t1)}: ${priceFmt(t.entry)} → ${priceFmt(t.exit)}, ${f(t.net, 2)} bps (${t.why})`}</title>
+                <title>{`${t.dir > 0 ? "Long" : "Short"} ${hms(t.t0)} → ${hms(t.t1)}: ${priceFmt(t.entry)} → ${priceFmt(t.exit)}, ${inR && t.r !== undefined ? `${signed(t.r, 2)} R` : `${f(t.net, 2)} bps`} (${t.why})`}</title>
               </circle>
             </g>
           );
@@ -264,7 +284,7 @@ function EquityPane({ ch }: { ch: HftChart }) {
   if (pts.length < 2)
     return (
       <div className="hft-eq" ref={ref}>
-        <div className="hft-eq-label">Equity · bps</div>
+        <div className="hft-eq-label">Equity · {ch.unit === "R" ? "R" : "bps"}</div>
         <div className="hft-chart-empty small" style={{ height: H }}>
           The equity line starts with its first trades.
         </div>
@@ -284,7 +304,7 @@ function EquityPane({ ch }: { ch: HftChart }) {
   const ly = Math.min(H - 8, Math.max(8, y(end)));
   return (
     <div className="hft-eq" ref={ref}>
-      <div className="hft-eq-label">Equity · bps since deployed</div>
+      <div className="hft-eq-label">Equity · {ch.unit === "R" ? "R (results over the risk) since on paper" : "bps since deployed"}</div>
       <svg viewBox={`0 0 ${W} ${H}`} width={W} height={H} role="img" aria-label="Equity curve">
         <defs>
           <linearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
@@ -299,7 +319,7 @@ function EquityPane({ ch }: { ch: HftChart }) {
         <path d={line} className={`hft-eqline hft-s-${cls}`} />
         <rect x={PW + 1} y={ly - 7.5} width={R - 2} height={15} rx={2} className={`hft-eqtag hft-s-${cls}`} />
         <text x={PW + 6} y={ly + 3.5} className={`hft-tick hft-f-${cls}`} fontWeight={700}>
-          {signed(end, 0)}
+          {signed(end, ch.unit === "R" ? 1 : 0)}
         </text>
       </svg>
     </div>
@@ -311,7 +331,19 @@ export function RecordPanel({ ch, note }: { ch: HftChart; note?: ReactNode }) {
   const L = ch.life;
   const usd = (bps: number) => (bps / 1e4) * ch.orderUsd;
   const winW = L.trades ? (L.wins / L.trades) * 100 : 0;
-  const rows: [string, ReactNode, string][] = [
+  const inR = ch.unit === "R";
+  const sumR = L.sumR ?? 0;
+  const rows: [string, ReactNode, string][] = inR
+    ? [
+        ["Profit factor", L.pf === Infinity ? "∞" : f(L.pf, 2), L.trades ? (L.pf >= 1 ? "up" : "down") : ""],
+        ["Win rate", pc(L.winRate), L.trades ? (L.winRate >= 0.5 ? "up" : "down") : ""],
+        ["Trades", L.trades.toLocaleString("en-US"), ""],
+        ["Net R", signed(sumR, 1), tone(sumR)],
+        ["Net", money(sumR * (ch.riskUsd ?? 0)), tone(sumR)],
+        ["Avg R", signed(L.avgR, 2), tone(L.avgR)],
+        ["t-stat", tf(L.t), ""],
+      ]
+    : [
     ["Profit factor", L.pf === Infinity ? "∞" : f(L.pf, 2), L.trades ? (L.pf >= 1 ? "up" : "down") : ""],
     ["Win rate", pc(L.winRate), L.trades ? (L.winRate >= 0.5 ? "up" : "down") : ""],
     ["Trades", L.trades.toLocaleString("en-US"), ""],
@@ -339,29 +371,45 @@ export function RecordPanel({ ch, note }: { ch: HftChart; note?: ReactNode }) {
           <b className="down">{L.losses.toLocaleString("en-US")} lost</b>
         </span>
       </div>
-      <div className="hft-side-foot">${ch.orderUsd} a trade · after fees</div>
+      <div className="hft-side-foot">{inR ? `$${ch.riskUsd ?? 0} risk a trade (1 R) · after fees` : `$${ch.orderUsd} a trade · after fees`}</div>
       {note}
     </div>
   );
 }
 
 /** the window's body: its toolbar, the candles, the equity pane and the data panel; `overlay` covers the chart (the strategy's details) */
-export function StrategyCharts({ id, note, overlay }: { id: string; note?: ReactNode; overlay?: ReactNode }) {
+const winName = (m: number) => (m < 60 ? `${m}m` : m < 1440 ? `${m / 60}h` : `${m / 1440}d`);
+
+export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30, 60], start = 15, coins }: { id: string; note?: ReactNode; overlay?: ReactNode; source?: ChartSource; windows?: number[]; start?: number; coins?: string[] }) {
   const [ref, on] = useOnScreen<HTMLDivElement>();
-  const [minutes, setMinutes] = useState(15);
-  const ch = useHftChart(id, minutes, on);
+  const [minutes, setMinutes] = useState(start);
+  // a bot trading several coins: the coin to show (none chosen: the one with a position, else its latest)
+  const [coin, setCoin] = useState<string | undefined>(undefined);
+  const ch = useHftChart(id, minutes, on, source, coin);
   const last = ch?.bars?.length ? ch.bars[ch.bars.length - 1][4] : ch?.prices.length ? ch.prices[ch.prices.length - 1][1] : null;
   const openBps = ch?.pos && last !== null ? ((last - ch.pos.entry) / ch.pos.entry) * ch.pos.dir * 1e4 : 0;
+  const openR = ch?.pos && last !== null && ch.pos.stop !== undefined && Math.abs(ch.pos.entry - ch.pos.stop) > 0 ? ((last - ch.pos.entry) * ch.pos.dir) / Math.abs(ch.pos.entry - ch.pos.stop) : null;
+  const coinList = coins ?? ch?.coins ?? [];
   return (
     <div className="hft-win-body" ref={ref} data-hft-charts>
       <div className="hft-win-main">
         <div className="hft-win-tool">
-          {[5, 15, 30, 60].map((m) => (
-            <button key={m} className={`hft-tf ${m === minutes ? "active" : ""}`} onClick={() => setMinutes(m)} title={`the last ${m} minutes`}>
-              {m < 60 ? `${m}m` : "1h"}
+          {windows.map((m) => (
+            <button key={m} className={`hft-tf ${m === minutes ? "active" : ""}`} onClick={() => setMinutes(m)} title={`the last ${winName(m)}`}>
+              {winName(m)}
             </button>
           ))}
-          {ch?.source === "minute" && (
+          {coinList.length > 1 && (
+            <select className="hft-coin-pick" value={coin ?? ""} onChange={(e) => setCoin(e.target.value || undefined)} title="the coin shown (the bot trades them all)" data-forge-coin>
+              <option value="">{ch?.coin ? `${ch.coin} · auto` : "auto"}</option>
+              {coinList.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          )}
+          {ch?.source === "minute" && ch.unit !== "R" && (
             <span className="hft-src-note" title={ch.feed?.error ?? ""}>
               1-min · feed {ch.feed?.state === "open" ? "quiet" : (ch.feed?.state ?? "off")}
             </span>
@@ -369,7 +417,7 @@ export function StrategyCharts({ id, note, overlay }: { id: string; note?: React
           <span className="grow" />
           {ch?.pos ? (
             <span className={`hft-pos-pill ${openBps >= 0 ? "up" : "down"}`}>
-              {ch.pos.dir > 0 ? "LONG" : "SHORT"} {signed(openBps, 1)} bps
+              {ch.pos.dir > 0 ? "LONG" : "SHORT"} {ch.unit === "R" && openR !== null ? `${signed(openR, 2)} R` : `${signed(openBps, 1)} bps`}
             </span>
           ) : ch?.rest.length ? (
             <span className="hft-pos-pill rest">{ch.rest.length} RESTING</span>

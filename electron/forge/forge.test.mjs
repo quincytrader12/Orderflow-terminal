@@ -1,0 +1,288 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ForgeDesk, changes, slimReport } from './forge.mjs';
+import { ForgeLive } from './live.mjs';
+import { randomGenes } from './models.mjs';
+
+const MIN = 60_000;
+const dirs = [];
+afterEach(() => {
+  while (dirs.length) rmSync(dirs.pop(), { recursive: true, force: true });
+});
+
+function rng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+/** a pretend exchange service: records orders, answers statuses from a table */
+function mockCcxt() {
+  const subs = new Map();
+  const orders = [];
+  const status = new Map();
+  let seq = 1;
+  return {
+    subs,
+    orders,
+    status,
+    closed: [],
+    cancelled: [],
+    subscribe(id, ex, sym, emit) {
+      subs.set(id, emit);
+    },
+    unsubscribe(id) {
+      subs.delete(id);
+    },
+    async ohlcv() {
+      return [];
+    },
+    async history() {
+      return [];
+    },
+    async placeOrder(secret, req) {
+      if (req.fail) throw new Error('refused');
+      const id = `o${seq++}`;
+      orders.push({ id, ...req });
+      if (this.failStop && req.type === 'stop-market') throw new Error('trigger on the wrong side');
+      return { id, amount: req.size, filled: req.type === 'market' ? req.size : 0, average: req.type === 'market' ? req.refPx : undefined };
+    },
+    async orderStatus(secret, id) {
+      return status.get(id) ?? { status: 'open', filled: 0 };
+    },
+    async cancelOrder(secret, id) {
+      this.cancelled.push(id);
+    },
+    async positionContracts() {
+      return 1;
+    },
+    async closePosition(secret, sym, side) {
+      this.closed.push({ sym, side });
+    },
+  };
+}
+
+function desk(extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-'));
+  dirs.push(dir);
+  const ccxt = extra.ccxt ?? mockCcxt();
+  let now = Date.UTC(2026, 6, 14, 12, 0);
+  const notes = [];
+  const fd = new ForgeDesk({ ccxt, dir, now: () => now, log: () => {}, emit: (ch, p) => ch === 'note' && notes.push(p.text), ...extra });
+  return { fd, ccxt, dir, notes, tick: (ms) => (now += ms), at: () => now };
+}
+
+function cand(model, seed, stage = 'holdout', score = {}) {
+  const g = randomGenes(model, 'scalp', rng(seed));
+  return { model, style: 'scalp', g, stage, report: { all: { trades: 80, avgR: 0.3, pf: 1.6, t: 2.4, winRate: 0.5 }, is: { trades: 56, avgR: 0.3, t: 2 }, oos: { trades: 24, avgR: 0.25, t: 1.4 }, wf: { wfe: 0.6 }, pbo: 0.2, dsr: 0.95, ...score } };
+}
+
+describe('Bot Forge desk', () => {
+  it('puts the strongest on paper, a few of each model, never more than the paper desk holds', () => {
+    const { fd } = desk();
+    fd.cfg.paperN = 5;
+    fd.cfg.perModel = 2;
+    for (let i = 0; i < 4; i++) fd.addCand(cand('crt', i + 1), ['BTC', 'ETH']);
+    for (let i = 0; i < 4; i++) fd.addCand(cand('qt', i + 11), ['BTC', 'ETH']);
+    fd.addCand(cand('ote', 21, 'trained'), ['BTC']);
+    fd.roster();
+    expect(fd.deployed.length).toBe(4);
+    expect(fd.deployed.filter((d) => d.model === 'crt').length).toBe(2);
+    expect(fd.deployed.filter((d) => d.model === 'qt').length).toBe(2);
+    // a bot only through training is not deployed
+    expect(fd.deployed.some((d) => d.model === 'ote')).toBe(false);
+    // the same genes found twice are one candidate
+    const n = fd.cands.length;
+    fd.addCand(cand('crt', 1), ['BTC', 'ETH']);
+    expect(fd.cands.length).toBe(n);
+    fd.stop();
+  });
+
+  it('builds minutes from Hyperliquid trades, paper-trades them, and keeps everything across a restart', () => {
+    const { fd, ccxt, dir, tick, at } = desk();
+    fd.addCand(cand('turtle', 5), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    expect(d).toBeTruthy();
+    // the coin and its SMT pair are fed
+    expect([...ccxt.subs.keys()].sort()).toEqual(['forge:BTC', 'forge:ETH']);
+    const feed = ccxt.subs.get('forge:BTC');
+    feed({ kind: 'status', state: 'open' });
+    const r = rng(9);
+    let p = 60_000;
+    for (let m = 0; m < 400; m++) {
+      for (let k = 0; k < 4; k++) {
+        p *= 1 + (r() - 0.5) * 0.002;
+        feed({ kind: 'trades', trades: [{ p, q: 0.1, s: r() > 0.5 ? 'buy' : 'sell', t: at() + k * 10_000 }] });
+      }
+      tick(MIN);
+    }
+    fd.closeMinutes();
+    const f = fd.feeds.get('BTC');
+    expect(f.done.length).toBeGreaterThan(390);
+    // minutes are consecutive
+    for (let i = 1; i < f.done.length; i++) expect(f.done[i].t - f.done[i - 1].t).toBe(MIN);
+    const ch = fd.chart(d.id, 240);
+    expect(ch.coin).toBe('BTC');
+    expect(ch.bars.length).toBeGreaterThan(50);
+    expect(ch.unit).toBe('R');
+    const v = fd.view();
+    expect(v.deployed[0].id).toBe(d.id);
+    expect(v.feeds.BTC.state).toBe('open');
+    fd.stop();
+    // a new desk on the same folder finds the bot, its record and the saved minutes
+    const again = new ForgeDesk({ ccxt: mockCcxt(), dir, now: at, log: () => {} });
+    expect(again.deployed.map((x) => x.id)).toEqual([d.id]);
+    expect(again.deployed[0].g).toEqual(d.g);
+    again.start();
+    expect(again.feeds.get('BTC').lastT).toBe(f.lastT);
+    again.stop();
+  });
+
+  it('answers the phone buttons: keep on paper, retire, lapsed, already answered', () => {
+    const { fd, tick } = desk();
+    fd.addCand(cand('crt', 3), ['BTC']);
+    fd.addCand(cand('qt', 4), ['BTC']);
+    fd.roster();
+    const [a, b] = fd.deployed;
+    fd.offers.aaaaaaaaaaaa = { id: a.id, name: a.name, kind: 'ready', at: fd.now() };
+    fd.offers.bbbbbbbbbbbb = { id: b.id, name: b.name, kind: 'ready', at: fd.now() };
+    expect(fd.tap('fg:aaaaaaaaaaaa:k')).toContain('Kept on paper');
+    expect(fd.tap('fg:aaaaaaaaaaaa:k')).toContain('Already answered');
+    // set live needs a confirmed record: this one has none yet
+    expect(fd.tap('fg:bbbbbbbbbbbb:l')).toContain('Not set live');
+    expect(fd.deployed.find((x) => x.id === b.id).mode).toBe('paper');
+    expect(fd.tap('fg:bbbbbbbbbbbb:x')).toContain('Retired');
+    expect(fd.deployed.some((x) => x.id === b.id)).toBe(false);
+    expect(fd.tap('nonsense')).toBe(null);
+    fd.offers.cccccccccccc = { id: a.id, name: a.name, kind: 'ready', at: fd.now() };
+    tick(8 * 86_400_000);
+    expect(fd.tap('fg:cccccccccccc:l')).toContain('lapsed');
+    fd.stop();
+  });
+
+  it('confirms only with enough paper trades, time, profit and settled parameters — then offers it once', () => {
+    const offered = [];
+    const { fd, tick } = desk({ onReady: (info) => offered.push(info) });
+    fd.addCand(cand('crt', 7, 'nudge'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    expect(fd.gaps(d).length).toBeGreaterThan(0);
+    // 40 paper trades over three days, profitable and steady
+    for (let i = 0; i < 40; i++) {
+      tick(2 * 3_600_000);
+      const r = i % 3 === 2 ? -1 : 1;
+      fd.paperTrade(d, 'BTC', { t0: fd.now() - MIN, t1: fd.now(), dir: 1, entry: 100, exit: 101, net: r * 20, gross: r * 22, r, why: r > 0 ? 'target' : 'stop' });
+    }
+    expect(fd.gaps(d)).toEqual([]);
+    fd.checkConfirmed(d, fd.lifeOf(d));
+    fd.checkConfirmed(d, fd.lifeOf(d));
+    expect(offered.length).toBe(1);
+    expect(offered[0].keyboard.flat().map((k) => k.callback_data.slice(-1))).toEqual(['l', 'k', 'x']);
+    const token = offered[0].keyboard[0][0].callback_data.slice(3, 15);
+    expect(fd.tap(`fg:${token}:l`)).toContain('Set live');
+    expect(d.mode).toBe('live');
+    expect(d.trial.state).toBe('trial');
+    fd.stop();
+  });
+
+  it('arming needs a key; the gate keeps off coins others hold; the kill switch puts every bot back on paper', async () => {
+    let held = false;
+    let key = '';
+    const { fd, notes } = desk({ othersHold: () => held, secretOf: () => key });
+    expect(() => fd.arm(true)).toThrow(/API wallet/);
+    key = 'k1';
+    fd.arm(true);
+    fd.addCand(cand('crt', 8), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    fd.setMode(d.id, 'live');
+    held = true;
+    await fd.liveEntry(d, 'BTC', { dir: 1, type: 'market', entry: 100, stop: 99, target: 103, hold: 30, ttl: fd.now() + MIN });
+    expect(notes.some((t) => /keeps off it/.test(t))).toBe(true);
+    expect(fd.live.open.length).toBe(0);
+    await fd.kill();
+    expect(fd.armed).toBe(false);
+    expect(d.mode).toBe('paper');
+    fd.stop();
+  });
+
+  it('settings are clamped', () => {
+    const { fd } = desk();
+    fd.started = true;
+    fd.setCfg({ paperN: 99, gate: { riskUsd: -5, maxOpen: 50 }, basket: { scalp: ['btc', 'e$th', 'btc'] }, pace: 'warp' });
+    expect(fd.cfg.paperN).toBe(24);
+    expect(fd.cfg.gate.riskUsd).toBe(1);
+    expect(fd.cfg.gate.maxOpen).toBe(12);
+    expect(fd.cfg.basket.scalp).toEqual(['BTC', 'ETH']);
+    expect(fd.cfg.pace).toBe('balanced');
+    fd.stop();
+  });
+
+  it('helpers: changes in words, slim reports', () => {
+    expect(changes({ rr: 2, kz: 'ny' }, { rr: 3, kz: 'ny' })).toBe('rr 2 → 3');
+    expect(changes({ rr: 2 }, { rr: 2 })).toBe('no change');
+    expect(slimReport(null)).toBe(null);
+    expect(slimReport({ is: { trades: 3, avgR: 1, junk: 5 } }).is).toEqual({ trades: 3, avgR: 1, winRate: undefined, pf: undefined, t: undefined, perDay: undefined, maxDD: undefined, sumR: undefined, holdMin: undefined });
+  });
+});
+
+describe('Bot Forge live orders', () => {
+  const bot = { id: 'b1', name: 'CRT · 5m/1h' };
+  const setup = (px = 100) => {
+    const ccxt = mockCcxt();
+    let now = 1_000_000;
+    const closed = [];
+    const live = new ForgeLive({ ccxt, secretOf: () => 'k', priceOf: () => px, onClosed: (t) => closed.push(t), now: () => now });
+    return { ccxt, live, closed, tick: (ms) => (now += ms), setPx: (p) => (px = p) };
+  };
+
+  it('sizes by risk, protects a fill with a stop and a target on the exchange, and books the target', async () => {
+    const { ccxt, live, closed } = setup();
+    const p = await live.enter(bot, 'BTC', { dir: 1, type: 'limit', entry: 100, stop: 99, target: 102, hold: 60, ttl: 2_000_000 }, { riskUsd: 5, maxUsd: 10_000 });
+    expect(p.size).toBeCloseTo(5);
+    expect(ccxt.orders[0]).toMatchObject({ type: 'limit', postOnly: true, side: 'buy', price: 100 });
+    ccxt.status.set(ccxt.orders[0].id, { status: 'closed', filled: 5, average: 100 });
+    await live.tick();
+    const stop = ccxt.orders.find((o) => o.type === 'stop-market');
+    const tgt = ccxt.orders.find((o) => o.type === 'limit' && o.reduceOnly);
+    expect(stop).toMatchObject({ triggerPrice: 99, reduceOnly: true, side: 'sell', size: 5 });
+    expect(tgt).toMatchObject({ price: 102, side: 'sell', size: 5 });
+    expect(live.pos.get('BTC').state).toBe('open');
+    ccxt.status.set(tgt.id, { status: 'closed', filled: 5, average: 102 });
+    await live.tick();
+    expect(closed.length).toBe(1);
+    expect(closed[0].why).toBe('target');
+    expect(closed[0].r).toBeGreaterThan(1.9);
+    expect(ccxt.cancelled).toContain(stop.id);
+    expect(live.open.length).toBe(0);
+  });
+
+  it('caps the size, refuses orders under the minimum, and closes at once when the stop cannot be placed', async () => {
+    const { ccxt, live, closed } = setup();
+    const p = await live.enter(bot, 'ETH', { dir: -1, type: 'market', stop: 100.01, target: 99, hold: 60 }, { riskUsd: 50, maxUsd: 200 });
+    expect(p.size * 100).toBeCloseTo(200);
+    await expect(live.enter(bot, 'SOL', { dir: 1, type: 'market', stop: 50, target: 150, hold: 60 }, { riskUsd: 1, maxUsd: 200 })).rejects.toThrow(/minimum/);
+    ccxt.failStop = true;
+    await live.tick();
+    expect(ccxt.closed).toEqual([{ sym: 'ETH/USDC:USDC', side: 'short' }]);
+    expect(closed[0].why).toBe('no stop: closed');
+  });
+
+  it('an unfilled entry is cancelled when its time is up; the kill switch closes what is held', async () => {
+    const { ccxt, live, tick } = setup();
+    await live.enter(bot, 'BTC', { dir: 1, type: 'limit', entry: 99.5, stop: 99, target: 101, hold: 60, ttl: 1_100_000 }, { riskUsd: 5, maxUsd: 10_000 });
+    tick(200_000);
+    await live.tick();
+    expect(ccxt.cancelled.length).toBe(1);
+    expect(live.open.length).toBe(0);
+    await live.enter(bot, 'ETH', { dir: 1, type: 'market', stop: 99, target: 102, hold: 60 }, { riskUsd: 5, maxUsd: 10_000 });
+    ccxt.status.set(ccxt.orders[ccxt.orders.length - 1].id, { status: 'closed', filled: 5, average: 100 });
+    expect(await live.flattenAll()).toBe(1);
+    expect(ccxt.closed.length).toBe(1);
+  });
+});

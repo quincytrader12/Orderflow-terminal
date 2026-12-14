@@ -7404,3 +7404,49 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-cal-line { font-size: 11px; line-height: 1.45; }
 .hft-pnl { margin-top: 8px; }
 .hft-pnl tr:last-child td { font-weight: 600; border-top: 1px solid var(--border); }
+
+/* ---------- the memory gauge (MemGauge.tsx) ---------- */
+.mem-gauge { border: 1px solid var(--border); border-radius: 4px; background: var(--panel2); padding: 7px 10px 8px; margin: 6px 0 4px; display: flex; flex-direction: column; gap: 6px; }
+.mem-gauge.compact { padding: 4px 8px; gap: 4px; margin: 0; }
+.mem-gauge-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 11px; }
+.mem-gauge-head .grow { flex: 1; }
+.mem-gauge-k { font-size: 9.5px; color: var(--faint); text-transform: uppercase; letter-spacing: 0.08em; }
+.mem-level { font: 700 10.5px var(--mono, monospace); letter-spacing: 0.06em; text-transform: uppercase; padding: 1px 6px; border-radius: 2px; border: 1px solid currentColor; }
+.mem-level.plenty { color: var(--buy); }
+.mem-level.tight { color: var(--warn); }
+.mem-level.low { color: #ff9a4d; }
+.mem-level.critical { color: var(--sell); }
+.mem-state { font-size: 10.5px; color: var(--muted); }
+.mem-state i { font-style: normal; font-family: var(--mono, monospace); color: var(--text); }
+.mem-state.paused i, .mem-state.pausing i { color: var(--warn); }
+.mem-state.gentle i { color: var(--accent); }
+.mem-state.off i { color: var(--faint); }
+.mem-bar { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--raised); border: 1px solid var(--border); }
+.mem-gauge.compact .mem-bar { height: 6px; }
+.mem-seg { display: inline-block; height: 100%; min-width: 0; transition: width 0.6s ease; }
+.mem-seg.core { background: #6c8cff; }
+.mem-seg.hft { background: #ffb347; }
+.mem-seg.forge { background: #b07cff; }
+.mem-seg.farm { background: #3fc6b0; }
+.mem-seg.windows { background: #8a94a6; }
+.mem-seg.other { background: color-mix(in srgb, var(--muted) 35%, transparent); }
+.mem-seg.free { background: transparent; }
+.mem-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 10.5px; color: var(--muted); }
+.mem-legend i.mem-seg { width: 9px; height: 9px; border-radius: 2px; vertical-align: -1px; margin-right: 3px; }
+.mem-legend i.mem-seg.free { border: 1px solid var(--border); }
+.mem-legend b { color: var(--text); font-weight: 600; margin-left: 2px; }
+.mem-why { font-size: 10.5px; }
+
+/* ---------- the Bot Forge (ForgeDesk.tsx) ---------- */
+.forge-style { font: 700 9.5px var(--mono, monospace); letter-spacing: 0.08em; padding: 0 5px; border-radius: 2px; border: 1px solid currentColor; }
+.forge-style.scalp { color: var(--accent); }
+.forge-style.intraday { color: #b07cff; }
+.forge-islands { border: 1px solid var(--border); border-radius: 4px; background: var(--panel2); margin: 6px 0 4px; padding: 6px 8px 8px; }
+.forge-island-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px; margin-top: 6px; }
+.forge-island { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 3px; background: var(--panel); }
+.forge-island.on { border-color: color-mix(in srgb, var(--buy) 45%, var(--border)); }
+.forge-island-k { grid-column: 1 / 3; font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.forge-island b { font-size: 13px; }
+.forge-island span.mono { font-size: 10.5px; text-align: right; align-self: end; }
+.forge-genes { font-size: 10px; word-break: break-word; margin-top: 4px; }
+.hft-coin-pick { font: 600 10px var(--mono, monospace); background: var(--raised); color: var(--text); border: 1px solid var(--border); border-radius: 2px; padding: 0 4px; height: 18px; margin-left: 4px; }

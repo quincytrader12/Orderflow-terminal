@@ -841,9 +841,9 @@ describe('the desk on its own: good strategies go on paper, the ready ones are o
 });
 
 describe('the desk priority setting', () => {
-  it('defaults to HFT only, takes the three settings, ignores anything else, and is saved', () => {
+  it('defaults to sharing smartly, takes the four settings, ignores anything else, and is saved', () => {
     const { desk, dir } = mkDesk();
-    expect(desk.cfg.priority).toBe('hftOnly');
+    expect(desk.cfg.priority).toBe('smart');
     desk.setConfig({ priority: 'hft' });
     expect(desk.cfg.priority).toBe('hft');
     desk.setConfig({ priority: 'hftOnly' });
@@ -856,6 +856,20 @@ describe('the desk priority setting', () => {
     const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
     expect(again.cfg.priority).toBe('share');
     void desk.stop();
+    void again.stop();
+  });
+
+  it('a saved HFT only from before the Forge becomes Share smartly once; a choice made since is kept', () => {
+    const { desk, dir } = mkDesk();
+    void desk.stop();
+    writeFileSync(join(dir, 'desk.json'), JSON.stringify({ v: 1, cfg: { priority: 'hftOnly' } }));
+    const old = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
+    expect(old.cfg.priority).toBe('smart');
+    old.setConfig({ priority: 'hftOnly' });
+    old.save?.(true);
+    void old.stop();
+    const again = new HftDesk({ ccxt: fakeEx(), dir, makeWorker: null });
+    expect(again.cfg.priority).toBe('hftOnly');
     void again.stop();
   });
 });

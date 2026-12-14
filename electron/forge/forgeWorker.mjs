@@ -1,0 +1,190 @@
+// The Forge breeder's thread: generations of bots bred on the basket's 1-minute history and put
+// through the gauntlet, away from the desktop process. It reads the candles the desk writes, answers
+// re-tune and re-test requests for the bots on paper, and reports its own memory so the governor
+// can share the computer fairly.
+import { freemem } from 'node:os';
+import { getHeapStatistics } from 'node:v8';
+import { parentPort } from 'node:worker_threads';
+import { loadBasket, fileInfo } from './bars.mjs';
+import { Breeder, retune } from './breed.mjs';
+import { judge } from './gauntlet.mjs';
+import { runMany } from './backtest.mjs';
+
+let cfg = null;
+let states = {};
+let running = false;
+let stop = false;
+let wake = null;
+const queue = [];
+const sleep = (ms) =>
+  new Promise((ok) => {
+    const t = setTimeout(ok, ms);
+    wake = () => {
+      clearTimeout(t);
+      ok();
+    };
+  });
+const post = (m) => parentPort.postMessage(m);
+const heap = () => {
+  const h = getHeapStatistics();
+  return { used: h.used_heap_size, total: h.total_heap_size, limit: h.heap_size_limit };
+};
+
+// the basket's data, read again only when the files changed
+const baskets = new Map();
+function basket(style) {
+  const coins = cfg?.basket?.[style] ?? [];
+  const sig = coins.map((c) => `${c}:${fileInfo(cfg.dir, c).mtime}`).join('|');
+  const had = baskets.get(style);
+  // re-read at most every 30 minutes: the newest hour matters little to sixty days
+  if (had && (had.sig === sig || Date.now() - had.at < 30 * 60_000) && had.coins.join() === coins.join()) return had;
+  // the scalpers and the intraday bots trade the same basket by default: one copy of the candles for both
+  const twin = [...baskets.entries()].find(([k, x]) => k !== style && x.sig === sig && x.coins.join() === coins.join());
+  const datas = twin ? twin[1].datas : loadBasket(cfg.dir, coins, cfg.days ?? 60, cfg.minDays ?? 10);
+  const b = { sig, at: Date.now(), coins, datas, breeder: null };
+  // the breeder keeps its parents across a re-read
+  if (had?.breeder) {
+    had.breeder.setData(datas);
+    b.breeder = had.breeder;
+  }
+  baskets.set(style, b);
+  return b;
+}
+
+function breederFor(style, b) {
+  if (b.breeder) {
+    b.breeder.costs = cfg.costs ?? b.breeder.costs;
+    return b.breeder;
+  }
+  const br = new Breeder({ datas: b.datas, style, costs: cfg.costs, seed: (Date.now() ^ 0x5bd1e995) >>> 0, perGen: cfg.perGen ?? 72 });
+  // restore the islands from the desk's saved state
+  const st = states[style];
+  if (st?.islands)
+    for (const [m, x] of Object.entries(st.islands)) {
+      const I = br.islands.get(m);
+      if (!I) continue;
+      I.elite = (x.elite ?? []).filter((e) => e && e.g);
+      I.tried = x.tried ?? 0;
+      I.passed = x.passed ?? 0;
+      I.best = Number.isFinite(x.best) ? x.best : -Infinity;
+    }
+  if (st) {
+    br.gen = st.gen ?? 0;
+    br.tested = st.tested ?? 0;
+  }
+  b.breeder = br;
+  return br;
+}
+
+function saveState(style, br) {
+  states[style] = {
+    gen: br.gen,
+    tested: br.tested,
+    islands: Object.fromEntries([...br.islands.entries()].map(([m, x]) => [m, { elite: x.elite, tried: x.tried, passed: x.passed, best: Number.isFinite(x.best) ? x.best : null }])),
+  };
+  return states[style];
+}
+
+/** the desk's requests (re-tune a paper bot, re-test it on the newest data) come before breeding */
+async function serveQueue() {
+  while (queue.length && !stop) {
+    const q = queue.shift();
+    try {
+      const b = basket(q.bot.style);
+      const datas = q.bot.coins?.length ? new Map([...b.datas].filter(([c]) => q.bot.coins.includes(c))) : b.datas;
+      if (!datas.size) throw new Error('no candles yet for its coins');
+      if (q.type === 'retune') {
+        const r = retune(datas, q.bot, { costs: cfg.costs, shouldStop: () => stop });
+        post({ type: 'retuned', reqId: q.reqId, id: q.bot.id, result: r });
+      } else if (q.type === 'retest') {
+        const res = runMany(datas, [{ id: 'x', model: q.bot.model, g: q.bot.g }], { costs: cfg.costs, shouldStop: () => stop });
+        if (!res) continue;
+        const j = judge(datas, q.bot, { trades: res.get('x') }, { trials: q.trials ?? 200, costs: cfg.costs, shouldStop: () => stop });
+        post({ type: 'retested', reqId: q.reqId, id: q.bot.id, stage: j.stage, report: j.report, trades: res.get('x').slice(-200) });
+      }
+    } catch (err) {
+      post({ type: 'reqFailed', reqId: q.reqId, id: q.bot?.id, why: String(err?.message ?? err) });
+    }
+    await sleep(50);
+  }
+}
+
+async function loop() {
+  if (running) return;
+  running = true;
+  stop = false;
+  let k = 0;
+  try {
+    while (!stop) {
+      await serveQueue();
+      if (stop) break;
+      if (cfg.paused) {
+        post({ type: 'heap', heap: heap(), note: cfg.pausedWhy || 'paused' });
+        await sleep(15_000);
+        continue;
+      }
+      if (freemem() < (cfg.minFreeBytes ?? 350e6)) {
+        post({ type: 'note', note: `waiting: the computer has ${Math.round(freemem() / 1e6)} MB of memory free — breeding resumes when more is free`, heap: heap() });
+        await sleep(30_000);
+        continue;
+      }
+      const styles = (cfg.styles ?? ['scalp', 'intraday']).filter((s) => cfg.basket?.[s]?.length);
+      if (!styles.length) {
+        await sleep(20_000);
+        continue;
+      }
+      // scalpers first: two scalping generations for each intraday one
+      const style = styles.length > 1 ? (k++ % 3 === 2 ? styles[1] : styles[0]) : styles[0];
+      const t0 = Date.now();
+      let b;
+      try {
+        b = basket(style);
+      } catch (err) {
+        post({ type: 'note', note: `could not read the candles (${err?.message ?? err})` });
+        await sleep(30_000);
+        continue;
+      }
+      if (b.datas.size < Math.min(2, b.coins.length)) {
+        post({ type: 'note', note: `waiting for candles: ${b.datas.size} of ${b.coins.length} coins have ten days or more`, heap: heap() });
+        await sleep(30_000);
+        continue;
+      }
+      let res = null;
+      try {
+        const br = breederFor(style, b);
+        res = br.step({ shouldStop: () => stop || queue.length > 0 });
+        if (res) post({ type: 'gen', style, gen: res.gen, tested: res.tested, found: res.found, summary: br.summary(), state: saveState(style, br), ms: Date.now() - t0, coins: [...b.datas.keys()], heap: heap() });
+      } catch (err) {
+        post({ type: 'note', note: `a ${style} generation stopped (${err?.message ?? err})`, heap: heap() });
+        await sleep(20_000);
+        continue;
+      }
+      const ms = Date.now() - t0;
+      // the pace: gentle about 40 % of a core, balanced about 75 %, full all of one
+      const pace = cfg.pace ?? 'balanced';
+      const rest = pace === 'full' ? 150 : pace === 'balanced' ? ms * 0.33 : ms * 1.5;
+      await sleep(Math.max(500, rest));
+    }
+  } finally {
+    running = false;
+  }
+}
+
+parentPort.on('message', (m) => {
+  if (m.type === 'start') {
+    cfg = m.cfg;
+    states = m.states ?? states;
+    void loop();
+  } else if (m.type === 'config') {
+    cfg = { ...cfg, ...m.cfg };
+    wake?.();
+  } else if (m.type === 'retune' || m.type === 'retest') {
+    queue.push(m);
+    wake?.();
+  } else if (m.type === 'heap?') {
+    post({ type: 'heap', heap: heap() });
+  } else if (m.type === 'stop') {
+    stop = true;
+    wake?.();
+  }
+});
