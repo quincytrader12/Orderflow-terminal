@@ -33,6 +33,7 @@ import { nyOffset, quarters, inKillzone, inSilverBullet, inMacro, ny, WINDOWS, W
 const MIN = 60_000;
 const H = 3_600_000;
 const KEEP_LEVELS = 80;
+export const CYCLES = ['c90', 'sess', 'day', 'week', 'month'];
 const KEEP_ZONES = 24;
 const DAY = 24 * H;
 const WIN = WINDOW_IDS.map((id) => [id, WINDOWS[id][0] === 'ny', WINDOWS[id][1], WINDOWS[id][2]]);
@@ -133,6 +134,14 @@ export class Engine {
     this.utcMon = null;
     this.gaps = [];
     this.bprs = [];
+    /**
+     * Daye's cycles, each in four quarters (and an X): the 90-minute block in 22.5-minute quarters ('c90'),
+     * the 6-hour session in 90-minute ones ('sess'), the day in sessions ('day'), the week in days (Monday to
+     * Thursday, Friday and the weekend as X: 'week') and the month in weeks (weeks counted by their Monday,
+     * the fifth as X: 'month'). Each keeps its quarters' ranges (and closes), the correlated market's, the
+     * last cycle's, and its true open — the first price of its second quarter.
+     */
+    this.cyc = Object.fromEntries(CYCLES.map((id) => [id, { key: null, idx: -1, q: [], pq: [], prev: null, prevPq: null, to: NaN }]));
     this.close1659 = NaN;
     this.fri1659 = NaN;
   }
@@ -276,6 +285,7 @@ export class Engine {
         if (pair.l < r.l) r.l = pair.l;
       }
     }
+    this.cycles(t, q, o, h, l, c, pair);
     // the true opens: the first price of each cycle's second quarter
     if (t >= q.dayTrue && t < q.dayTrue + MIN) this.midnightOpen = o;
     if (t >= q.sessTrue && t < q.sessTrue + MIN) this.sessTrueOpen = o;
@@ -287,6 +297,60 @@ export class Engine {
       if (q.wq === 4) this.fri1659 = c;
     }
     this.windows(t, o, h, l, c);
+  }
+
+  /** Daye's cycles, minute by minute (see `cyc`) */
+  cycles(t, q, o, h, l, c, pair) {
+    const wk = q.weekTrue - 24 * H;
+    if (this.mWeek !== wk) {
+      // the month a week belongs to is its Monday's; its quarter is which Monday of that month it is
+      const m = ny(wk + 6 * H);
+      const d = new Date(m.local);
+      this.mWeek = wk;
+      this.mKey = d.getUTCFullYear() * 100 + d.getUTCMonth();
+      this.mIdx = Math.min(4, Math.floor((m.date - 1) / 7));
+    }
+    const at = {
+      c90: [q.start90, q.q22],
+      sess: [q.sessStart, q.q90],
+      day: [q.dayStart, q.q],
+      week: [wk, Math.min(4, q.wq)],
+      month: [this.mKey, this.mIdx],
+    };
+    const pv = pair && pair.c > 0 ? pair : null;
+    for (const id of CYCLES) {
+      const C = this.cyc[id];
+      const [key, idx] = at[id];
+      if (C.key !== key) {
+        if (C.key !== null) {
+          C.prev = C.q;
+          C.prevPq = C.pq;
+        }
+        Object.assign(C, { key, q: [], pq: [], to: NaN });
+      }
+      C.idx = idx;
+      let r = C.q[idx];
+      if (!r) r = C.q[idx] = { t, o, h, l, c, ch: c, cl: c };
+      else {
+        if (h > r.h) r.h = h;
+        if (l < r.l) r.l = l;
+        r.c = c;
+        if (c > r.ch) r.ch = c;
+        if (c < r.cl) r.cl = c;
+      }
+      // the true open: the second quarter's first price (only when its first quarter was seen whole)
+      if (idx === 1 && !Number.isFinite(C.to) && C.q[0] && r.t === t) C.to = o;
+      if (pv) {
+        const x = C.pq[idx];
+        if (!x) C.pq[idx] = { h: pv.h, l: pv.l, ch: pv.c, cl: pv.c };
+        else {
+          if (pv.h > x.h) x.h = pv.h;
+          if (pv.l < x.l) x.l = pv.l;
+          if (pv.c > x.ch) x.ch = pv.c;
+          if (pv.c < x.cl) x.cl = pv.c;
+        }
+      }
+    }
   }
 
   /** the session windows, minute by minute */
@@ -771,6 +835,22 @@ export class Engine {
         return Number.isFinite(this.midnightOpen) ? (this.price > this.midnightOpen ? 1 : -1) : 0;
       case 'trend':
         return this.trend;
+      case 'toTrend':
+      case 'toDisc': {
+        // Daye's stacked true opens (month, week, day, session): most of them below price is a bullish
+        // stack; 'toDisc' buys the other way, from below them (discount)
+        let up = 0;
+        let n = 0;
+        for (const id of ['month', 'week', 'day', 'sess']) {
+          const to = this.cyc[id].to;
+          if (!Number.isFinite(to)) continue;
+          n++;
+          if (this.price > to) up++;
+        }
+        if (n < 3) return 0;
+        const side = up * 4 >= n * 3 ? 1 : (n - up) * 4 >= n * 3 ? -1 : 0;
+        return kind === 'toTrend' ? side : -side;
+      }
       case 'moDisc':
         // ICT: on a bullish day buy below the midnight open, on a bearish one sell above it
         return Number.isFinite(this.midnightOpen) ? (this.price < this.midnightOpen ? 1 : -1) : 0;

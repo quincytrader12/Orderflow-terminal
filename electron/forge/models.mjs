@@ -33,10 +33,13 @@
 // rejection blocks; and the opening range breakouts (classic, first candle, volatility, ACD); and the
 // models the deep research found missing, in schools2.mjs (One Shot One Kill, London close, PM session,
 // last hour, IPDA, Raschke's turtle soup, ADR, propulsion blocks, liquidity voids, continuation from the
-// extreme, Wyckoff LPS, CRT purge rules, the failed ORB, Initial Balance, open types, intraday momentum).
+// extreme, Wyckoff LPS, CRT purge rules, the failed ORB, Initial Balance, open types, intraday momentum);
+// and in schools3.mjs Quarterly Theory's PSP / PSC and sequential SMT, SMC's two-level structure
+// (structure.mjs), ICT's short / intermediate / long-term highs and lows and SD projections.
 import { KZ_IDS } from './time.mjs';
-import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES } from './schools.mjs';
+import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES, barAt } from './schools.mjs';
 import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
+import { MORE3_MODELS, MORE3_DECIDE, more3Words, MORE3_OWN_TARGET, MORE3_SOURCES } from './schools3.mjs';
 
 const MIN = 60_000;
 
@@ -47,7 +50,7 @@ export const STRUCT = {
 };
 const COMMON = {
   kz: KZ_IDS,
-  bias: ['none', 'htf', 'day', 'open', 'trend', 'moDisc'],
+  bias: ['none', 'htf', 'day', 'open', 'trend', 'moDisc', 'toTrend', 'toDisc'],
   tgt: ['liq', 'rr'],
   rr: [1.5, 2, 2.5, 3, 4, 5],
   minRR: [1, 1.5, 2, 3],
@@ -74,12 +77,13 @@ export const MODELS = {
   smcOb: { school: 'SMC', name: 'SMC OB', title: 'SMC order block', genes: { needIdm: [false, true], needFvg: [false, true], needSweep: [false, true], at: ['edge', 'mt'] } },
   breaker: { school: 'ICT', name: 'Breaker', title: 'Breaker block', genes: { unicorn: [false, true], needSweep: [true, false], at: ['edge', 'ce'] } },
   turtle: { school: 'ICT', name: 'Turtle Soup', title: 'Turtle soup / liquidity raid', genes: { level: ['any', 'eq', 'session', 'swing', 'htf'], confirm: ['raid', 'cisd'] } },
-  qt: { school: 'QT', name: 'Quarterly', title: 'Quarterly Theory (Daye)', genes: { cycle: ['day', 'sess'], phase: ['q2', 'q23'], trig: ['cisd', 'close', 'mss'], trueOpen: [false, true], psp: [false, true], qtgt: ['q1', 'liq', 'rr'] } },
+  qt: { school: 'QT', name: 'Quarterly', title: 'Quarterly Theory (Daye)', genes: { cycle: ['day', 'sess', '90m', 'week', 'month'], phase: ['q2', 'q23', 'q4'], seq: ['any', 'amdx', 'xamd', 'auto'], trig: ['cisd', 'close', 'mss'], trueOpen: [false, true], psp: [false, true], qtgt: ['q1', 'liq', 'rr', 'to'] } },
   smt: { school: 'ICT', name: 'SMT', title: 'SMT divergence', genes: { trig: ['cisd', 'mss'], within: [3, 6, 12], raidOnly: [false, true] } },
   ifvg: { school: 'ICT', name: 'iFVG', title: 'Inversion fair value gap', genes: { needSweep: [true, false], at: ['edge', 'ce'] } },
   mtf: { school: 'ICT', name: 'HTF gap', title: 'HTF gap + LTF shift', genes: { trig: ['mss', 'cisd'], stopAt: ['ltf', 'htf'] } },
   ...SCHOOL_MODELS,
   ...MORE_MODELS,
+  ...MORE3_MODELS,
 };
 export const MODEL_IDS = Object.keys(MODELS);
 
@@ -384,43 +388,68 @@ const DECIDE = {
   },
 
   qt(e, g, st, ev) {
-    const q = e.q;
-    if (!q) return null;
-    const day = g.cycle === 'day';
-    const arr = day ? e.dq : e.sq;
-    const cur = day ? q.q : q.q90;
-    const id = day ? q.dayStart : q.sessStart;
-    const q1 = arr[0];
-    if (!q1 || cur < 1 || (g.phase === 'q2' && cur !== 1) || cur > 2) return null;
-    if (st.used === id) return null;
-    // the run of the first quarter since the second began (the false move), in this cycle
-    if (st.id !== id) Object.assign(st, { id, hi: -Infinity, lo: Infinity, phi: -Infinity, plo: Infinity });
-    const i = e.i;
-    st.hi = Math.max(st.hi, e.s.h[i]);
-    st.lo = Math.min(st.lo, e.s.l[i]);
-    if (Number.isFinite(e.ps.h[i])) {
-      st.phi = Math.max(st.phi, e.ps.h[i]);
-      st.plo = Math.min(st.plo, e.ps.l[i]);
+    const C = e.cyc[{ day: 'day', sess: 'sess', '90m': 'c90', week: 'week', month: 'month' }[g.cycle]];
+    if (!C || C.key === null || st.used === C.key) return null;
+    const cur = C.idx;
+    const q1 = C.q[0];
+    if (!q1) return null;
+    // the sequence: AMDX when Q1 stayed inside the last cycle's Q4 (Q1 was the accumulation, Q2 the
+    // manipulation); XAMD when it did not (Q1 was the reversal, so Q2 accumulates and Q3 manipulates)
+    let seq = g.seq ?? 'any';
+    if (seq !== 'any') {
+      const p4 = C.prev?.[3];
+      if (!p4) return null;
+      const amdx = q1.h <= p4.h && q1.l >= p4.l;
+      if ((seq === 'amdx' && !amdx) || (seq === 'xamd' && amdx)) return null;
+      if (seq === 'auto') seq = amdx ? 'amdx' : 'xamd';
     }
-    const tookH = st.hi > q1.h;
-    const tookL = st.lo < q1.l;
+    // the quarter whose range is raided, and the quarters that may trade it
+    let ref = 0;
+    let ok = cur === 1 || (g.phase === 'q23' && cur === 2);
+    if (g.phase === 'q4') {
+      // the X: the fourth quarter (and Friday / the fifth week) reverses the third's delivery
+      ref = 2;
+      ok = cur >= 3;
+    } else if (seq === 'xamd') {
+      ref = 1;
+      ok = cur === 2 || (g.phase === 'q23' && cur === 3);
+    }
+    if (!ok) return null;
+    const R = C.q[ref];
+    const next = C.q[ref + 1];
+    if (!R || !next) return null;
+    // the run since the raided quarter ended (the false move), and the correlated market's
+    const j = barAt(e, next.t);
+    if (j > e.i) return null;
+    const hi = hiSince(e, j);
+    const lo = loSince(e, j);
+    const tookH = hi > R.h;
+    const tookL = lo < R.l;
     if (tookH === tookL) return null;
     const dir = tookL ? 1 : -1;
+    const i = e.i;
     const p = e.price;
-    if (p >= q1.h || p <= q1.l) return null;
-    const ok = g.trig === 'close' ? (dir > 0 ? e.s.c[i - 1] < q1.l : e.s.c[i - 1] > q1.h) : trigger(ev, g.trig, dir);
-    if (!ok) return null;
-    const to = day ? e.midnightOpen : e.sessTrueOpen;
+    if (p >= R.h || p <= R.l) return null;
+    const trig = g.trig === 'close' ? (dir > 0 ? e.s.c[i - 1] < R.l : e.s.c[i - 1] > R.h) : trigger(ev, g.trig, dir);
+    if (!trig) return null;
+    const to = C.to;
     if (g.trueOpen && (!Number.isFinite(to) || (dir > 0 ? p >= to : p <= to))) return null;
     if (g.psp) {
-      // the precision swing point: the correlated market did not take its own first-quarter level
-      const pq = (day ? e.pdq : e.psq)?.[0];
-      if (!pq || !Number.isFinite(st.plo)) return null;
-      if (dir > 0 ? st.plo < pq.l : st.phi > pq.h) return null;
+      // SSMT: the correlated market did not take its own level of the same quarter
+      const pq = C.pq[ref];
+      if (!pq) return null;
+      let ph = -Infinity;
+      let pl = Infinity;
+      for (let x = j; x <= i; x++) {
+        if (Number.isFinite(e.ps.h[x])) ph = Math.max(ph, e.ps.h[x]);
+        if (Number.isFinite(e.ps.l[x])) pl = Math.min(pl, e.ps.l[x]);
+      }
+      if (!Number.isFinite(pl) || (dir > 0 ? pl < pq.l : ph > pq.h)) return null;
     }
-    st.used = id;
-    const target = g.qtgt === 'q1' ? (dir > 0 ? q1.h : q1.l) : NaN;
-    return { dir, stop: dir > 0 ? st.lo : st.hi, target, why: `Q2 ran the Q1 ${dir > 0 ? 'low' : 'high'}${g.psp ? ', SSMT' : ''}` };
+    st.used = C.key;
+    const target = g.qtgt === 'q1' ? (dir > 0 ? R.h : R.l) : g.qtgt === 'to' ? (Number.isFinite(to) ? to : NaN) : NaN;
+    const qn = (k) => (k === 4 ? 'X' : `Q${k + 1}`);
+    return { dir, stop: dir > 0 ? lo : hi, target, why: `${qn(cur)} ran the ${qn(ref)} ${dir > 0 ? 'low' : 'high'} (${g.cycle} cycle${seq === 'any' ? '' : `, ${seq.toUpperCase()}`})${g.psp ? ', SSMT' : ''}` };
   },
 
   smt(e, g, st, ev) {
@@ -459,7 +488,7 @@ const DECIDE = {
     return null;
   },
 };
-Object.assign(DECIDE, SCHOOL_DECIDE, MORE_DECIDE);
+Object.assign(DECIDE, SCHOOL_DECIDE, MORE_DECIDE, MORE3_DECIDE);
 
 // ----- words
 
@@ -471,7 +500,7 @@ export function botName(model, g) {
 }
 
 const KZW = { any: '', london: 'London', ny: 'New York', londonNy: 'London + NY', pm: 'NY PM', all: 'killzones', noLunch: 'no NY lunch' };
-const BIASW = { none: '', htf: 'HTF bias', day: 'daily bias', open: 'midnight-open bias', trend: 'with trend', moDisc: 'buy below / sell above the midnight open' };
+const BIASW = { none: '', htf: 'HTF bias', day: 'daily bias', open: 'midnight-open bias', trend: 'with trend', moDisc: 'buy below / sell above the midnight open', toTrend: 'with the stacked true opens', toDisc: 'against the stacked true opens (discount)' };
 
 /** the genes that matter, in a trader's words */
 export function describe(model, g) {
@@ -506,7 +535,7 @@ export function describe(model, g) {
       out.push(`${g.level === 'any' ? 'any' : g.level} levels`, g.confirm === 'raid' ? 'on the raid close' : 'on CISD');
       break;
     case 'qt':
-      out.push(g.cycle === 'day' ? 'daily cycle' : '90-minute cycle', g.phase === 'q2' ? 'Q2 only' : 'Q2–Q3', `${g.trig.toUpperCase()} trigger`, g.trueOpen ? 'from the true open' : '', g.psp ? 'SSMT vs Q1' : '', { q1: 'to Q1 far side', liq: 'to liquidity', rr: `${g.rr}R` }[g.qtgt]);
+      out.push({ day: 'daily cycle', sess: 'session cycle (90m quarters)', '90m': '90-minute cycle (22.5m quarters)', week: 'weekly cycle', month: 'monthly cycle' }[g.cycle], { q2: 'Q2 only', q23: 'Q2–Q3', q4: 'Q4 / X reversal' }[g.phase], { any: '', amdx: 'AMDX', xamd: 'XAMD', auto: 'AMDX / XAMD read' }[g.seq ?? 'any'], `${g.trig.toUpperCase()} trigger`, g.trueOpen ? 'from the true open' : '', g.psp ? 'SSMT' : '', { q1: 'to the quarter far side', liq: 'to liquidity', rr: `${g.rr}R`, to: 'to the true open' }[g.qtgt]);
       break;
     case 'smt':
       out.push(`${g.trig.toUpperCase()} within ${g.within}`, g.raidOnly ? 'raids only' : '');
@@ -518,11 +547,11 @@ export function describe(model, g) {
       out.push(`${tfWord(g.htf)} gap`, `${g.trig.toUpperCase()} trigger`, g.stopAt === 'htf' ? 'stop past the HTF gap' : 'stop at the LTF swing');
       break;
     default:
-      out.push(...(schoolWords(model, g) ?? moreWords(model, g) ?? []));
+      out.push(...(schoolWords(model, g) ?? moreWords(model, g) ?? more3Words(model, g) ?? []));
   }
   if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
-  if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
+  if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };
@@ -538,12 +567,13 @@ export const SOURCES = {
   smcOb: 'SMC order block with inducement: the liquidity in front of the block taken first.',
   breaker: 'ICT breaker: an order block that failed after a liquidity run; the unicorn adds an overlapping gap.',
   turtle: 'Turtle soup: a raid of resting liquidity and the close back.',
-  qt: 'Daye Quarterly Theory: AMDX quarters, the true open, the precision swing point (SMT between quarters).',
+  qt: 'Daye Quarterly Theory: every cycle (month in weeks, week in days, day in sessions, session in 90 minutes, 90 minutes in 22.5) in four quarters plus an X; AMDX or XAMD read from the first quarter, the true open, SSMT between the quarters.',
   smt: 'ICT SMT divergence: correlated markets disagree at a swing — one takes liquidity, the other does not.',
   ifvg: 'ICT inversion fair value gap: a gap closed through flips sides.',
   mtf: 'Top-down: a higher-timeframe gap as the point of interest, a lower-timeframe shift as the entry.',
   ...SCHOOL_SOURCES,
   ...MORE_SOURCES,
+  ...MORE3_SOURCES,
 };
 
 /** the models a style breeds: the weekly ones only intraday (a scalper's hold cannot reach the week's other side) */
