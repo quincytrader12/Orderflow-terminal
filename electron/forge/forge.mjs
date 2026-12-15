@@ -1,7 +1,9 @@
 // The Bot Forge desk: the always-on part of the Forge, in the desktop process.
 //
-//   candles    sixty days of 1-minute history for the basket (Binance's perpetuals, then Hyperliquid's own
-//              candles over the newest days), kept on disk; Hyperliquid's trades build each new minute live
+//   candles    sixty days of 1-minute history for the basket, kept on disk: Hyperliquid's own newest ~3.5 days
+//              first (the breeder starts on them), the older days filled in behind from Binance, OKX, Bybit
+//              (spot, as the edge finder did), Coinbase or Bitstamp, whichever answers; Hyperliquid's trades
+//              build each new minute live
 //   breeder    a thread (forgeWorker.mjs) breeding bots from the ICT, SMC, CRT, Quarterly Theory and opening range models
 //              and taking them through the gauntlet (gauntlet.mjs)
 //   paper      the twelve strongest on paper on Hyperliquid's live minutes — the same engine and the same
@@ -98,12 +100,35 @@ const RETUNE_MS = 6 * HOUR;
 const OFFER_TTL = 7 * DAY;
 const CURVE_KEEP = 1500;
 const TRADES_KEEP = 400;
-/** history sources, in order: the long history first */
+/**
+ * history sources, in order — the edge finder's own (spot markets first: they answer in countries where the
+ * futures APIs turn connections away), then the futures, then the exchanges that serve the US
+ */
 const HISTORY = [
+  ['binance', (c) => `${c}/USDT`],
+  ['okx', (c) => `${c}/USDT`],
+  ['bybit', (c) => `${c}/USDT`],
   ['binanceusdm', (c) => `${c}/USDT:USDT`],
-  ['bybit', (c) => `${c}/USDT:USDT`],
   ['okx', (c) => `${c}/USDT:USDT`],
+  ['bybit', (c) => `${c}/USDT:USDT`],
+  ['coinbase', (c) => `${c}/USD`],
+  ['bitstamp', (c) => `${c}/USD`],
 ];
+/** the backfill goes back in blocks this long, each one joined to the start of the file (a cut-off download never leaves a hole) */
+const BACK_BLOCK = 3 * DAY;
+
+const firstRowTime = (file) => {
+  try {
+    if (statSync(file).size < 48) return 0;
+    const fd = openSync(file, 'r');
+    const b = Buffer.alloc(8);
+    readSync(fd, b, 0, 8, 0);
+    closeSync(fd);
+    return b.readDoubleLE(0);
+  } catch {
+    return 0;
+  }
+};
 
 const lastRowTime = (file) => {
   try {
@@ -759,53 +784,121 @@ export class ForgeDesk {
     return [...s];
   }
 
+  /** one block of history from the first source that has the coin (the one that answered last time first) */
+  async fromHistory(coin, H, since, max, stopAt) {
+    const key = ([id, sym]) => `${id} ${sym(coin)}`;
+    const order = [...HISTORY].sort((a, b) => (key(b) === H.src) - (key(a) === H.src));
+    let err = null;
+    for (const [id, sym] of order) {
+      try {
+        const got = await this.ccxt.history(id, sym(coin), '1m', since, max, { stopAt });
+        if (got.length) {
+          H.src = key([id, sym]);
+          return { got, err: null };
+        }
+      } catch (e) {
+        err = `${id}: ${String(e?.message ?? e)}`;
+      }
+    }
+    return { got: [], err };
+  }
+
+  /** the newest minutes onto a coin's file; the feed catches up from them */
+  saveBars(coin, H, bars) {
+    const closed = bars.filter((b) => b.time + MIN <= this.now());
+    if (!closed.length) return;
+    const info = mergeBars(this.barsDir, coin, closed, this.cfg.days + 15);
+    H.rows = info.rows;
+    H.first = info.first;
+    H.last = info.last;
+    const f = this.feeds.get(coin);
+    // a feed that fell behind catches up from the file's newest minutes
+    if (f && info.last > f.lastT) for (const b of closed) if (b.time > f.lastT) this.pushDone(f, { t: b.time, o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume });
+  }
+
   async topUp() {
     if (this.history.busy || this.cfg.on === false) return;
     this.history.busy = true;
+    const pause = () => new Promise((r) => setTimeout(r, this.history.pauseMs ?? 1500));
     try {
-      // the HFT desk's coins are on the same exchange: one coin at a time, never a burst
-      for (const coin of this.basketCoins()) {
+      const coins = this.basketCoins();
+      // 1 · the newest minutes of every coin first (Hyperliquid's ~3.5 days arrive in one request each), so the
+      // breeder can start within minutes; the HFT desk's coins are on the same exchange: one coin at a time
+      for (const coin of coins) {
         const file = barsFile(this.barsDir, coin);
         const last = lastRowTime(file);
         const H = (this.history.coins[coin] ??= { state: 'waiting', rows: 0, error: null, at: 0 });
+        if (!H.rows && last > 0) H.rows = Math.floor(statSync(file).size / 48);
         if (last > this.now() - 20 * MIN && H.at > this.now() - 6 * HOUR) continue;
         H.state = 'loading';
         this.emit('changed', { what: 'history' });
         const since = last > 0 ? last + MIN : this.now() - (this.cfg.days + 2) * DAY;
         let got = [];
         let err = null;
-        if (this.now() - since > 3 * DAY) {
-          for (const [id, sym] of HISTORY) {
-            try {
-              got = await this.ccxt.history(id, sym(coin), '1m', since, Math.ceil((this.now() - since) / MIN) + 10, { stopAt: this.now() + 8 * MIN });
-              if (got.length) break;
-            } catch (e) {
-              err = String(e?.message ?? e);
-            }
+        // the app was closed for days: the gap from another exchange first
+        if (last > 0 && this.now() - since > 3 * DAY) {
+          const r = await this.fromHistory(coin, H, since, Math.ceil((this.now() - since) / MIN) + 10, this.now() + 8 * MIN);
+          got = r.got;
+          err = r.err;
+        }
+        // Hyperliquid's own minutes over the newest days (they win over the other exchange's) — not after a cut-off
+        // download, which would leave a gap between the two filled with flat minutes (the next round carries on)
+        if (!got.partial)
+          try {
+            const hl = await this.ccxt.history('hyperliquid', hlSymbol(coin), '1m', Math.max(since, this.now() - 3.4 * DAY), 5000, { stopAt: this.now() + 2 * MIN });
+            got = got.concat(hl);
+          } catch (e) {
+            err = err ?? `hyperliquid: ${String(e?.message ?? e)}`;
           }
+        // nothing on disk and Hyperliquid did not answer: the whole window from another exchange
+        if (!got.length && last === 0) {
+          const r = await this.fromHistory(coin, H, since, Math.ceil((this.now() - since) / MIN) + 10, this.now() + 8 * MIN);
+          got = r.got;
+          err = r.err ?? err;
         }
-        // Hyperliquid's own minutes over the newest days (they win over the other exchange's)
-        try {
-          const hl = await this.ccxt.history('hyperliquid', hlSymbol(coin), '1m', Math.max(since, this.now() - 3.4 * DAY), 5000, { stopAt: this.now() + 2 * MIN });
-          got = got.concat(hl);
-        } catch (e) {
-          err = err ?? String(e?.message ?? e);
-        }
-        if (got.length) {
-          const closed = got.filter((b) => b.time + MIN <= this.now());
-          const info = mergeBars(this.barsDir, coin, closed, this.cfg.days + 15);
-          H.rows = info.rows;
-          H.first = info.first;
-          H.last = info.last;
-          const f = this.feeds.get(coin);
-          // a feed that fell behind catches up from the file's newest minutes
-          if (f && info.last > f.lastT) for (const b of closed) if (b.time > f.lastT) this.pushDone(f, { t: b.time, o: b.open, h: b.high, l: b.low, c: b.close, v: b.volume });
-        }
-        H.state = got.length ? 'ok' : 'error';
-        H.error = got.length ? null : err;
+        if (got.length) this.saveBars(coin, H, got);
+        const ok = got.length > 0 || last > this.now() - 20 * MIN;
+        H.state = ok ? 'ok' : 'error';
+        H.error = ok ? null : err;
         H.at = this.now();
         this.emit('changed', { what: 'history' });
-        await new Promise((r) => setTimeout(r, 1500));
+        await pause();
+      }
+      // 2 · the older history behind it, newest block first, each block ending where the file starts — a download
+      // cut short never leaves a hole, and the breeder's window grows towards the full sixty days as it arrives
+      for (const coin of coins) {
+        if (this.cfg.on === false) break;
+        const file = barsFile(this.barsDir, coin);
+        const H = this.history.coins[coin];
+        const want = this.now() - this.cfg.days * DAY;
+        let start = firstRowTime(file);
+        if (!H || !(start > want + 2 * HOUR) || H.backDone || H.backAt > this.now() - HOUR) continue;
+        H.backAt = this.now();
+        H.state = 'loading';
+        this.emit('changed', { what: 'history' });
+        const stopAt = this.now() + 10 * MIN;
+        while (start > want + 2 * HOUR && this.now() < stopAt) {
+          const from = Math.max(want, start - BACK_BLOCK);
+          const r = await this.fromHistory(coin, H, from, Math.ceil((start - from) / MIN), stopAt);
+          const block = r.got.filter((b) => b.time < start);
+          // keep only a block that reaches the file's start
+          if (!block.length || r.got.partial || block[block.length - 1].time < start - 30 * MIN) {
+            // no exchange has older minutes of this coin (listed recently): stop asking
+            if (!block.length && !r.err) H.backDone = true;
+            H.backError = r.err;
+            break;
+          }
+          this.saveBars(coin, H, block);
+          const next = firstRowTime(file);
+          if (!(next < start)) break;
+          start = next;
+          H.backError = null;
+          this.emit('changed', { what: 'history' });
+        }
+        if (!(start > want + 2 * HOUR)) H.backDone = true;
+        H.state = 'ok';
+        this.emit('changed', { what: 'history' });
+        await pause();
       }
     } finally {
       this.history.busy = false;
@@ -858,7 +951,7 @@ export class ForgeDesk {
       // yours, pinned or live: never dropped by the desk — you decide
       if (d.by !== 'auto' || d.pinned || d.mode === 'live') {
         d.failedOpt = { at: this.now(), why: `failed re-optimisation on the newest data${best}` };
-        this.say(`${d.name} no longer passes parameter optimisation on the newest data${best} — kept because ${d.mode === 'live' ? 'it is set live' : d.pinned ? 'it is pinned' : 'you put it on paper'}`, 'warn');
+        this.say(`${d.name} no longer passes re-fit${best} — kept (${d.mode === 'live' ? 'live' : d.pinned ? 'pinned' : 'yours'})`, 'warn');
         return;
       }
       if ([...this.live.pos.values()].some((p) => p.id === d.id && p.state !== 'done')) return;

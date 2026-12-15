@@ -58,7 +58,7 @@ export function useForge(): ForgeView | null {
 
 const STYLE_WORD = { scalp: "Scalper", intraday: "Intraday" } as const;
 
-export function ForgeDesk({ explain }: { explain: boolean }) {
+export function ForgeDesk() {
   const s = useForge();
   const [sel, setSel] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
@@ -97,7 +97,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
         <span className="grow" />
         <ForgeSettings s={s} busy={busy} onApply={(patch) => act(api.config(patch), "Settings saved.")} />
         {s.armed ? (
-          <button className="btn hft-armed" disabled={busy} onClick={() => act(api.arm(false), "Disarmed: no new live entries. Open positions keep their stop and target on the exchange.")} title="Bots set live send real orders. Click to disarm.">
+          <button className="btn hft-armed" disabled={busy} onClick={() => act(api.arm(false), "Disarmed.")} title="Bots set live send real orders. Click to disarm.">
             ● ARMED
           </button>
         ) : (
@@ -107,10 +107,10 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
             data-forge-arm
             title={live.length ? "Send real orders for the bots you set live" : "Set at least one bot live first"}
             onClick={() => {
-              if (!s.hasKey) return setMsg("Connect a Hyperliquid API wallet first (Connect → Hyperliquid). Use an API wallet, never your main wallet's key.");
-              if (!live.length) return setMsg("Set a bot live first — arming only affects bots set live.");
+              if (!s.hasKey) return setMsg("Connect a Hyperliquid API wallet first (never the main wallet key).");
+              if (!live.length) return setMsg("No bot is set live.");
               if (window.confirm(`Arm the Bot Forge?\n\nReal orders will be sent on Hyperliquid for: ${live.map((d) => d.name).join(", ")}.\n\nEach entry carries its stop and target on the exchange. The gate: ${gateWords(s.cfg.gate)}. A bot new to live trades at half the risk beside its paper twin and is paused by itself if live does clearly worse.`))
-                act(api.arm(true), "Armed. Real orders go out for the bots set live.");
+                act(api.arm(true), "Armed.");
             }}
           >
             Arm live
@@ -121,7 +121,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
           disabled={busy}
           data-forge-kill
           onClick={() => {
-            if (window.confirm("Kill switch: cancel every Forge order, close every Forge position at market, disarm, and put every live bot back on paper?")) act(api.kill(), "Kill switch: every Forge position closed, disarmed, every bot on paper.");
+            if (window.confirm("Kill switch: cancel every Forge order, close every Forge position at market, disarm, and put every live bot back on paper?")) act(api.kill(), "Kill switch: all closed, disarmed.");
           }}
           title="Stop everything: every Forge order cancelled, every Forge position closed, disarmed"
         >
@@ -134,11 +134,6 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
         </div>
       )}
       <MemGauge />
-      {explain && (
-        <p className="muted hft-explain">
-          Each bot is one of 57 trade models from five schools — ICT (2022 model, Silver Bullet, Power of Three, the Judas swing in Asia, London and New York, OTE, breakers and unicorns, inversion gaps, turtle soup and Raschke's turtle soup, SMT, the first presented FVG, opening-range raids and the Venom model, macros, the market maker buy and sell models, CBDR deviations, weekly profiles, One Shot One Kill, the London close reversal, the PM session and last-hour models, IPDA 20 / 40 / 60-day ranges, average daily range exhaustion, balanced price ranges, propulsion blocks, liquidity voids, CME opening gaps, short-, intermediate- and long-term highs and lows, standard-deviation projections of the shift), SMC (two-level swing and internal structure with BOS and CHoCH, protected and weak highs and lows, order blocks with inducement, continuation from the extreme, change of character at extreme and decisional blocks, mitigation blocks, quasimodo, SR flips, supply and demand, Wyckoff springs and last points of support, rejection blocks), CRT (the range candle at any timeframe with body or wick closes, the 50% filter, double purges and mother candles, the 1 am / 5 am / 9 am models, the Judas inside the candle, daily and weekly CRT, the Monday model), Quarterly Theory (90-minute, session, daily, weekly and monthly cycles with true opens, the AMDX and XAMD sequences, the Q4 reversal, precision swing points and the SMT between quarters against a correlated coin), and opening ranges (the classic ORB on every session open and the Asian range, its failed breakout, the Initial Balance, Dalton's open types, the first-candle ORB, intraday momentum, Crabel and Williams volatility breakouts with NR4 / NR7 days, Fisher's ACD) . A bot is a pattern the market repeats, not an indicator to be nudged: the breeder breeds the pattern (the model's own choices and its timeframes), and the pattern lab finds every time it occurred, measures how often it repeats and how it resolved — how far price ran its way before the invalidation, how deep it went against it first, how often it reached 1, 2, 3 R — and fits the execution from those statistics: the stop past the pattern's invalidation, the target the hit rates pay best for (the model's own, the next liquidity or a multiple of R), the hold, the breakeven, and the conditions it resolves best under (sessions, bias, news, weekends), always at the centre of a plateau of neighbouring choices. The news filter keeps a bot out of new trades around scheduled events — FOMC decisions only, high-impact US news, or high-impact news in the major currencies — read from ForexFactory's weekly calendar and the Federal Reserve's meeting calendar. The breeder tries thousands, each on several coins at once with the same settings. Any bot that shows signs of life — it passed parameter optimisation — goes straight on paper on Hyperliquid's live minutes with the same code, while the rest of the gauntlet keeps scoring it: profit on data it never saw, steady across the months, still positive at worse fills, better than random entries at the same time of day, the pattern still repeating and still paying on the held-out data with its neighbouring brackets in profit too, and — for the last step — a walk-forward test that fits the execution again on each fold, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. It is dropped only if it stops passing parameter optimisation on the newest data. A bot is offered to you for live only when its paper record confirms its test.
-        </p>
-      )}
       <NewsLine n={s.news} />
       <h4 className="hft-h">The gauntlet</h4>
       <Funnel s={s} stageIdx={stageIdx} />
@@ -146,14 +141,14 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       <h4 className="hft-h">Bots found · {s.cands.length}</h4>
       {!s.cands.length ? (
         <div className="muted hft-empty">
-          {Object.values(s.history.coins).some((h) => h.rows > 14400)
-            ? "None has passed parameter optimisation yet. The breeder keeps going — after fees most rule sets lose; the first one that shows signs of life goes straight on paper."
-            : "The breeder starts once ten days of 1-minute candles are on disk for the basket (the first download takes a few minutes). Leave the app running."}
+          {Object.values(s.history.coins).filter((h) => h.rows >= 3 * 1440).length >= 2
+            ? "None yet."
+            : "Loading candles…"}
         </div>
       ) : (
         <CandTable s={s} sel={sel} onSel={setSel} stageIdx={stageIdx} stageName={stageName} />
       )}
-      {pick && <CandDetail c={pick} s={s} busy={busy} onDeploy={() => act(api.deploy(pick.id), `${pick.name} is on paper on Hyperliquid — its charts are below.`)} stageName={stageName} />}
+      {pick && <CandDetail c={pick} s={s} busy={busy} onDeploy={() => act(api.deploy(pick.id), `${pick.name} on paper.`)} stageName={stageName} />}
       <div className="hft-dep-bar">
         <h4 className="hft-h">
           Training on paper · {s.deployed.length} of {s.cfg.paperN}
@@ -163,11 +158,11 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Every bot that shows signs of life — it passed parameter optimisation (“${stageName("trained")}”) — goes on paper by itself, up to ${s.cfg.paperN} at once (at most ${s.cfg.perModel} of one model); the rest of the gauntlet keeps scoring it while it trades. A bot is dropped only when it no longer passes parameter optimisation: every 6 hours its pattern's occurrences are found again on the newest data and the execution re-fitted from their statistics (sooner if its paper record is plainly losing); it keeps the execution that still passes — or leaves if none does. A stronger newcomer never pushes one out; pinned bots, yours and live ones are never dropped by the desk. Confirmed = its test reaches “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ paper trades over ${s.confirm.scalp.hours}+ hours (intraday ${s.confirm.intraday.trades} over ${s.confirm.intraday.hours} h), profit factor ≥ ${s.confirm.pf}, t ≥ ${s.confirm.t}, at least half its tested edge, parameters settled — then a Telegram message. Nothing goes live by itself.`
-          : "Automatic paper trading is off (Forge settings): put bots on paper yourself from the list above."}
+          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades} trades / ${s.confirm.scalp.hours} h, PF ${s.confirm.pf}, t ${s.confirm.t}`
+          : "Auto-paper off"}
       </div>
       {!s.deployed.length ? (
-        <div className="muted hft-empty">Nothing on paper yet. A bot goes on paper as soon as it passes parameter optimisation.</div>
+        <div className="muted hft-empty">Nothing on paper.</div>
       ) : (
         <>
           <div className="hft-deployed" data-forge-deployed>
@@ -231,7 +226,7 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
         ))}
       </div>
       <div className="hft-pipe-foot muted">
-        Basket: <span className="mono">{s.cfg.basket.scalp.join(" ")}</span> · {s.cfg.days} days of 1-minute candles · hover a step for what it tests
+        <span className="mono">{s.cfg.basket.scalp.join(" ")}</span> · {s.cfg.days} d · 1m
       </div>
     </div>
   );
@@ -609,9 +604,8 @@ function CandDetail({ c, s, busy, onDeploy, stageName }: { c: ForgeCand; s: Forg
         </button>
       </div>
       <p>{c.words}</p>
-      {m?.source && <p className="muted">{m.source}</p>}
       <p>
-        Reached <b>{stageName(c.stage)}</b> · trades {c.coins.join(", ")} with the same settings · found {ago(c.found)}.
+        <b>{stageName(c.stage)}</b> · {c.coins.join(" ")} · {ago(c.found)}
       </p>
       {c.test && <p className="muted">{proofWords(c.test)}</p>}
       {c.test?.pattern && <PatternCard p={c.test.pattern} />}
@@ -729,7 +723,6 @@ function BotInfo({ d, stageName, onClose }: { d: ForgeBot; stageName: (id: strin
         </button>
       </div>
       <p>{d.words}</p>
-      {d.source && <p className="muted">{d.source}</p>}
       <p>
         Test: <b>{stageName(d.stage)}</b>
         {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · trades {d.coins.join(", ")}
@@ -780,7 +773,7 @@ function LivePanel({ s }: { s: ForgeView }) {
           <span className="muted">Trades today</span> <b>{L.day.trades}</b>
         </span>
       </div>
-      <div className="muted">Gate: {gateWords(s.cfg.gate)}. The Forge never trades a coin the HFT desk or the swarm holds live (Hyperliquid keeps one position a coin), and they keep off its coins.</div>
+      <div className="muted">Gate: {gateWords(s.cfg.gate)}</div>
       {L.open.length > 0 && (
         <table className="pro-table compact" data-forge-open>
           <thead>
@@ -927,8 +920,8 @@ function NewsLine({ n }: { n?: ForgeView["news"] }) {
     <div className="muted hft-explain" data-forge-news>
       <b>Economic calendar</b>{" "}
       {n.events
-        ? `· ${n.fomc} FOMC decisions${n.since ? ` · other news recorded since ${day(n.since)} (${n.weeks} week${n.weeks === 1 ? "" : "s"}; ForexFactory shows one week at a time, so this history grows while the app runs — before it, the news filter knows the FOMC decisions only)` : ""}${n.next ? ` · next high-impact US: ${n.next.title}, ${when(n.next.t)}` : ""}`
-        : "· not read yet (it loads a few seconds after the Forge starts)"}
+        ? `· ${n.fomc} FOMC${n.since ? ` · news since ${day(n.since)}` : ""}${n.next ? ` · next: ${n.next.title}, ${when(n.next.t)}` : ""}`
+        : "· loading"}
       {n.error && <span className="hft-note warn"> {n.error}</span>}
     </div>
   );

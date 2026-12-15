@@ -129,9 +129,12 @@ export function firstStages(trades, cov, splitT, pace = HFT_MIN_PER_DAY) {
  * The breeder: rounds of strategies on one coin's tape. Pure apart from the tape it is given;
  * `state` (per coin: tried, the spread of the trial Sharpes, the candidates) is kept by the caller.
  */
+/** the tape a coin needs before the breeder starts on it (its tests firm up as the tape grows) */
+export const HFT_MIN_TAPE = 3_600_000;
+
 export function breedRound(tape, state, { batch = 24, seed = Date.now() & 0xffff, costs = HFT_COSTS, pace = HFT_MIN_PER_DAY, keep = 40, now = Date.now() } = {}) {
   const cov = coverage(tape.days);
-  if (cov.covered < 2 * 3_600_000) return { ok: false, why: `${(cov.covered / 3_600_000).toFixed(1)} hours recorded — the breeder starts at 2`, cov };
+  if (cov.covered < HFT_MIN_TAPE) return { ok: false, why: `${(cov.covered / 3_600_000).toFixed(1)} h of tape (starts at ${HFT_MIN_TAPE / 3_600_000} h)`, cov };
   const splitT = cov.at(0.7);
   const fams = familiesFor(tape);
   const rng = rngOf(seed);

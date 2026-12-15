@@ -5,7 +5,7 @@
 import { freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { parentPort } from 'node:worker_threads';
-import { loadBasket, fileInfo } from './bars.mjs';
+import { loadBasket, fileSize } from './bars.mjs';
 import { Breeder, retune } from './breed.mjs';
 import { judge, windows } from './gauntlet.mjs';
 import { scanMany, cardOf } from './patterns.mjs';
@@ -38,14 +38,17 @@ function basket(style) {
   // the desk's economic calendar (re-read only when the file changed)
   newsFromFile(cfg?.calendar);
   const coins = cfg?.basket?.[style] ?? [];
-  const sig = coins.map((c) => `${c}:${fileInfo(cfg.dir, c).mtime}`).join('|');
+  const sizes = coins.map((c) => fileSize(cfg.dir, c));
+  const sig = coins.map((c, i) => `${c}:${sizes[i]}`).join('|');
   const had = baskets.get(style);
-  // re-read at most every 30 minutes: the newest hour matters little to sixty days
-  if (had && (had.sig === sig || Date.now() - had.at < 30 * 60_000) && had.coins.join() === coins.join()) return had;
+  // re-read at most every 30 minutes (the newest hour matters little to sixty days) — at once when a coin's history
+  // grew by a tenth or more (the older days arriving behind the first ones)
+  const grew = had && sizes.some((z, i) => z > (had.sizes?.[i] ?? 0) * 1.1 + 48 * 1440);
+  if (had && !grew && (had.sig === sig || Date.now() - had.at < 30 * 60_000) && had.coins.join() === coins.join()) return had;
   // the scalpers and the intraday bots trade the same basket by default: one copy of the candles for both
   const twin = [...baskets.entries()].find(([k, x]) => k !== style && x.sig === sig && x.coins.join() === coins.join());
-  const datas = twin ? twin[1].datas : loadBasket(cfg.dir, coins, cfg.days ?? 60, cfg.minDays ?? 10);
-  const b = { sig, at: Date.now(), coins, datas, breeder: null };
+  const datas = twin ? twin[1].datas : loadBasket(cfg.dir, coins, cfg.days ?? 60, cfg.minDays ?? 3);
+  const b = { sig, sizes, at: Date.now(), coins, datas, breeder: null };
   // the breeder keeps its parents across a re-read
   if (had?.breeder) {
     had.breeder.setData(datas);
@@ -154,7 +157,7 @@ async function loop() {
         continue;
       }
       if (b.datas.size < Math.min(2, b.coins.length)) {
-        post({ type: 'note', note: `waiting for candles: ${b.datas.size} of ${b.coins.length} coins have ten days or more`, heap: heap() });
+        post({ type: 'note', note: `loading candles (${b.datas.size}/${b.coins.length} coins ready)`, heap: heap() });
         await sleep(30_000);
         continue;
       }

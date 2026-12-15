@@ -2203,7 +2203,7 @@ app.whenReady().then(async () => {
           } catch (e) {
             log('warn', 'HFT desk failed to start', e);
           }
-        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 100_000);
+        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 25_000);
       // the Bot Forge: its candles, its breeder thread, the twelve strongest bots on paper on Hyperliquid;
       // real orders only for the bots you set live, while you have armed it
       if (process.env.NOVUS_NO_FORGE !== '1')
@@ -2244,7 +2244,7 @@ app.whenReady().then(async () => {
           } catch (e) {
             log('warn', 'Bot Forge failed to start', e);
           }
-        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 130_000);
+        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 45_000);
       // the memory governor: the HFT desk and the Forge share the computer (memGov.mjs)
       const gov = setInterval(() => {
         try {
@@ -2252,7 +2252,7 @@ app.whenReady().then(async () => {
           const was = memGov.last?.forge;
           memGov = { st: g.st, last: g };
           forge?.govern({ pace: g.forge === 'gentle' ? 'gentle' : null, pause: g.forge === 'pause' ? g.why : null });
-          if (forge && was && was !== g.forge) forge.say(g.forge === 'run' ? `the breeder is back to its own pace (${g.why})` : g.forge === 'gentle' ? `the breeder slows down to leave room (${g.why})` : `the breeder waits for memory (${g.why}) — the bots on paper and live carry on`);
+          if (forge && was && was !== g.forge) forge.say(g.forge === 'run' ? `breeder resumed (${g.why})` : g.forge === 'gentle' ? `breeder slowed (${g.why})` : `breeder paused for memory (${g.why})`);
         } catch (e) {
           log('warn', 'memory governor failed', e);
         }

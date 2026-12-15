@@ -162,13 +162,13 @@ try {
   await page.waitForSelector('[data-hft-detail]', { timeout: 5000 });
   const detail = await page.locator('[data-hft-detail]').innerText();
   expect(/Win rate/i.test(detail) && /Sharpe/i.test(detail) && /drawdown/i.test(detail), 'its numbers like any other strategy: win rate, Sharpe, drawdown');
-  expect(/Cont|Budish|Stoikov|Avellaneda|Kyle|Bacry|Gould|Makarov|Hasbrouck|Nagel|Bouchaud|Chordia|Brogaard|Cao|Cartea|Guéant|Easley|Brock|Huang/.test(detail), 'with the papers it is built on');
+  expect(!/Budish|Stoikov|Avellaneda/.test(detail), 'no research text in the detail (data only)');
   await page.screenshot({ path: `${OUT}hft-detail.png` });
   // good strategies go on paper by themselves: nobody has to be there to deploy them
   await page.waitForSelector('[data-hft-dep]', { timeout: 60_000 });
   const dep = await page.locator('[data-hft-dep]').first().innerText();
   expect(/found by the desk/.test(dep) && /paper/i.test(dep), `the best one went on paper by itself (${dep.split('\n')[0].slice(0, 80)})`);
-  expect(/Strategies that pass the gauntlet .* go on paper by themselves/.test(await page.locator('[data-hft-auto]').innerText()), 'the desk says what it puts on paper and when one is ready for live');
+  expect(/^Auto-paper from “.+” · \d+\/\d+ · retire after \d+ losing trades · ready: /.test(await page.locator('[data-hft-auto]').innerText()), 'one short line: what goes on paper and when one is ready for live');
   // its charts: the price with its trades, and its record next to it
   await page.waitForSelector('[data-hft-dep] [data-hft-charts]', { timeout: 10_000 });
   const rec = await page.locator('[data-hft-dep] [data-hft-record]').first().innerText();

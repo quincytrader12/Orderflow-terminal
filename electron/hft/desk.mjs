@@ -708,7 +708,7 @@ export class HftDesk {
       this.addDeployed(x, true);
       this.lastSwap = now;
       this.swaps = (this.swaps ?? 0) + 1;
-      this.say(`swapped in: “${x.name}” (test t ${(x.oos?.t ?? 0).toFixed(1)}, ${(x.oos?.avgNet ?? 0).toFixed(2)} bps a trade) takes the place of “${d.name}” (strength ${fit.toFixed(1)} with its live record) — clearly stronger, so the top ${this.cfg.autoMax} stay the fittest`);
+      this.say(`swapped in: “${x.name}” (test t ${(x.oos?.t ?? 0).toFixed(1)}, ${(x.oos?.avgNet ?? 0).toFixed(2)} bps) replaces “${d.name}” (${fit.toFixed(1)})`);
       return { in: x, out: d };
     }
     return null;
@@ -762,7 +762,7 @@ export class HftDesk {
     const added = [];
     for (const x of pool) {
       if (room <= 0) {
-        if (!this.fullSaid) this.say(`${pool.length - added.length} more strategies passed the gauntlet, but the desk's ${this.cfg.autoMax} places are full (the limit in HFT settings) — they wait for a place, or swap in once one is clearly stronger than the weakest`);
+        if (!this.fullSaid) this.say(`${pool.length - added.length} more passed — all ${this.cfg.autoMax} places are full`);
         this.fullSaid = true;
         break;
       }
@@ -771,7 +771,7 @@ export class HftDesk {
       perKind[kind(x)] = (perKind[kind(x)] ?? 0) + 1;
       room--;
       added.push(x);
-      this.say(`on paper by itself: “${x.name}” passed the gauntlet to “${HFT_STAGES[stageRank(x.stage)]?.name ?? x.stage}” — it now trades the live feed on paper`);
+      this.say(`on paper: “${x.name}” (${HFT_STAGES[stageRank(x.stage)]?.name ?? x.stage})`);
     }
     if (room > 0) this.fullSaid = false;
     return added;
@@ -816,7 +816,7 @@ export class HftDesk {
         delete this.records[d.id];
         delete this.curves[d.id];
         this.retire(d.id);
-        this.say(`retired from paper: “${d.name}” lost money on the live feed (${life.trades} trades, ${life.avgNet.toFixed(2)} bps a trade) — its place goes to the next strategy`);
+        this.say(`retired from paper: “${d.name}” lost money on the live feed (${life.trades} trades, ${life.avgNet.toFixed(2)} bps)`);
         changed = true;
         continue;
       }
@@ -1240,7 +1240,7 @@ export class HftDesk {
       this.breed[m.coin] = m.state;
       this.breedNote = m.ok ? `${m.coin}: round done in ${(m.ms / 1000).toFixed(1)} s · ${m.state.tried.toLocaleString('en-US')} tried on ${m.hours.toFixed(1)} h of tape` : `${m.coin}: ${m.why}`;
       const best = m.state.cands?.[0];
-      if (best && stageRank(best.stage) >= stageRank('random') && best.id !== was?.id) this.say(`${m.coin}: “${best.name}” passed the gauntlet to “${HFT_STAGES[stageRank(best.stage)].name}” — ${best.oos.perDay.toFixed(0)} trades a day, ${best.oos.avgNet.toFixed(2)} bps a trade net, win rate ${(best.oos.winRate * 100).toFixed(0)} %`);
+      if (best && stageRank(best.stage) >= stageRank('random') && best.id !== was?.id) this.say(`${m.coin}: “${best.name}” → “${HFT_STAGES[stageRank(best.stage)].name}” · ${best.oos.perDay.toFixed(0)}/day · ${best.oos.avgNet.toFixed(2)} bps · ${(best.oos.winRate * 100).toFixed(0)} % won`);
       this.autoPaper();
     } else if (m.type === 'note') this.breedNote = m.note;
     else if (m.type === 'error') this.say(`breeder: ${m.error}`, 'warn');
@@ -1839,7 +1839,7 @@ export class HftDesk {
     this.cfg.costs = { ...this.cfg.costs, latMs: want };
     for (const r of [...this.runners.values(), ...this.twins.values()]) r.c.latMs = want;
     this.worker?.postMessage({ type: 'config', cfg: this.workerCfg() });
-    this.say(`the delay to Hyperliquid measures ${Math.round(L.measured)} ms (${L.from === 'orders' ? 'real orders' : 'timed requests'}) — the tests and paper trades now assume ${want} ms (was ${was})`, 'warn');
+    this.say(`the delay to Hyperliquid measures ${Math.round(L.measured)} ms — tests now use ${want} ms (was ${was})`, 'warn');
     this.save();
   }
 
@@ -1868,7 +1868,7 @@ export class HftDesk {
     this.cfg.costs = { ...this.cfg.costs, ...want };
     for (const r of [...this.runners.values(), ...this.twins.values()]) Object.assign(r.c, want);
     this.worker?.postMessage({ type: 'config', cfg: this.workerCfg() });
-    this.say(`your Hyperliquid fees: ${want.takerBps} bps taking, ${want.makerBps} bps resting${want.makerBps < 0 ? ' (a rebate)' : ''} (the tests assumed ${was.takerBps} / ${was.makerBps}) — every strategy is now priced at these`, 'warn');
+    this.say(`your Hyperliquid fees: ${want.takerBps} bps taking, ${want.makerBps} bps resting${want.makerBps < 0 ? ' (a rebate)' : ''} (was ${was.takerBps} / ${was.makerBps})`, 'warn');
     this.save();
     return this.fees;
   }

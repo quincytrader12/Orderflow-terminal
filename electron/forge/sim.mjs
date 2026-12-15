@@ -12,6 +12,19 @@
 export const FORGE_COSTS = { takerBps: 4.5, makerBps: 1.5, slipBps: 1, thrBps: 1 };
 const MIN = 60_000;
 
+/**
+ * Where trading starts in a history: after `warmDays` of warm-up for the engine (the previous days' ranges,
+ * the structure), or after a quarter of a history shorter than four times that (the first days on disk).
+ */
+export function warmFrom(t, warmDays = 3) {
+  const n = t.length;
+  if (!n) return 0;
+  const w = Math.min(warmDays * 86_400_000, (t[n - 1] - t[0]) * 0.25);
+  let from = 0;
+  while (from < n && t[from] < t[0] + w) from++;
+  return from;
+}
+
 export class BotSim {
   /**
    * @param o.costs  FORGE_COSTS-shaped

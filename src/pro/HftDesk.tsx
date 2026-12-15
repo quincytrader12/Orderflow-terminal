@@ -42,7 +42,7 @@ export function useHft(): HftView | null {
   return s;
 }
 
-export function HftDesk({ explain }: { explain: boolean }) {
+export function HftDesk() {
   const s = useHft();
   const [sel, setSel] = useState<string | null>(null);
   const [msg, setMsg] = useState("");
@@ -102,7 +102,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
       {s.gate.killed && (
         <div className="lab-error">
           Kill switch on since {clock(s.gate.killed.at)} — {s.gate.killed.why}.{" "}
-          <button className="btn" onClick={() => act(api.resetKill(), "Kill switch reset. The desk stays disarmed until you arm it.")}>
+          <button className="btn" onClick={() => act(api.resetKill(), "Kill switch reset (disarmed).")}>
             Reset
           </button>
         </div>
@@ -113,25 +113,18 @@ export function HftDesk({ explain }: { explain: boolean }) {
           {msg}
         </div>
       )}
-      {explain && (
-        <p className="muted hft-explain">
-          The big firms win the speed race with microwave towers and chips; this desk copies the rest of the machine. Every trade and every change at the best prices is recorded to disk (the tape); a breeder tests strategies built on the research of market microstructure on it — with the time an order takes to reach the exchange, the queue ahead of a resting order and every fee — and only those that trade all day, hold up on tape they never saw and survive worse fills are listed. Deployed ones trade on paper on the live feed with the same code; real orders only for strategies you set to live, while the desk is armed, through the risk gate.
-        </p>
-      )}
-      <Machine s={s} explain={explain} />
+      <Machine s={s} />
       <h4 className="hft-h">The gauntlet</h4>
       <Funnel s={s} />
       <h4 className="hft-h">Strategies found · {cands.length}</h4>
       {!cands.length ? (
         <div className="muted hft-empty">
-          {Object.values(s.breeder.perCoin).some((x) => x.hours >= 2)
-            ? "None has passed training yet — the breeder keeps going, and most never will: at real costs, most high-frequency ideas lose."
-            : "The breeder starts once two hours of tape are recorded on a coin. Leave the app running: the longer the tape, the more honest the tests."}
+          {Object.values(s.breeder.perCoin).some((x) => x.hours >= 1) ? "None yet." : "Recording tape…"}
         </div>
       ) : (
         <CandTable cands={cands} sel={sel} onSel={setSel} deployedIds={deployedIds} stageName={stageName} stageIdx={stageIdx} total={s.stages.length} />
       )}
-      {pick && <CandDetail c={pick} s={s} busy={busy} deployed={deployedIds.has(pick.id)} onDeploy={() => act(api.deploy(pick.id), `Deployed on paper: ${pick.name}. It trades the live feed tick by tick — compare its paper numbers with its test below.`)} stageName={stageName} />}
+      {pick && <CandDetail c={pick} s={s} busy={busy} deployed={deployedIds.has(pick.id)} onDeploy={() => act(api.deploy(pick.id), `${pick.name} on paper.`)} stageName={stageName} />}
       <div className="hft-dep-bar">
         <h4 className="hft-h">
           Deployed · {s.deployed.length}
@@ -142,8 +135,8 @@ export function HftDesk({ explain }: { explain: boolean }) {
           className="btn primary"
           data-hft-top
           disabled={busy || !cands.length}
-          title="The 12 strongest strategies the gauntlet has proven, all trading the live feed on paper (never live). From then on the desk keeps its top 12: a newcomer takes a place only when it is clearly stronger than the weakest."
-          onClick={() => act(api.paperTop(12), "The top 12 strategies are on paper. The desk keeps the fittest 12 from now on. Nothing goes live unless you set it live and arm the desk.")}
+          title="Top 12 on paper (never live)"
+          onClick={() => act(api.paperTop(12), "Top 12 on paper.")}
         >
           Load top 12 on paper
         </button>
@@ -151,12 +144,12 @@ export function HftDesk({ explain }: { explain: boolean }) {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-hft-auto>
         {s.cfg.autoPaper
-          ? `Strategies that pass the gauntlet to “${stageName(s.cfg.autoStage)}” go on paper by themselves (up to ${s.cfg.autoMax} at once; ${s.deployed.filter((d) => d.auto).length} now). One that loses money over ${s.retireTrades} live-feed trades is retired. Ready for live = ${s.ready.trades}+ trades over ${s.ready.hours}+ hours, in profit with t ≥ ${s.ready.t} and profit factor ≥ ${s.ready.pf} — you get a Telegram message; it never goes live by itself.`
-          : "Automatic paper trading is off (HFT settings): deploy strategies yourself from the list above."}
+          ? `Auto-paper from “${stageName(s.cfg.autoStage)}” · ${s.deployed.filter((d) => d.auto).length}/${s.cfg.autoMax} · retire after ${s.retireTrades} losing trades · ready: ${s.ready.trades} trades / ${s.ready.hours} h, t ${s.ready.t}, PF ${s.ready.pf}`
+          : "Auto-paper off"}
       </div>
       {s.deployed.length > 0 && <PickBar s={s} picked={picked} setPicked={setPicked} busy={busy} act={act} setMsg={setMsg} />}
       {!s.deployed.length ? (
-        <div className="muted hft-empty">Nothing on paper yet. Strategies that pass the gauntlet go on paper by themselves — or pick one above and deploy it.</div>
+        <div className="muted hft-empty">Nothing on paper.</div>
       ) : (
         <div className="hft-deployed">
           {runners(s).map((d) => (
@@ -180,7 +173,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
         </div>
       )}
       <h4 className="hft-h">Risk gate</h4>
-      <Gate s={s} explain={explain} />
+      <Gate s={s} />
       <h4 className="hft-h">Desk log</h4>
       <div className="hft-notes">
         {s.notes.map((n, i) => (
@@ -194,7 +187,7 @@ export function HftDesk({ explain }: { explain: boolean }) {
 }
 
 /** the market as the strategies read it, per coin, live */
-function Machine({ s, explain }: { s: HftView; explain: boolean }) {
+function Machine({ s }: { s: HftView }) {
   return (
     <table className="pro-table compact hft-machine" data-hft-machine>
       <thead>
@@ -243,11 +236,6 @@ function Machine({ s, explain }: { s: HftView; explain: boolean }) {
           </tr>
         ))}
       </tbody>
-      {explain && (
-        <caption className="muted">
-          What the strategies read on every tick (updated every 2 s here). Green leans up, red down. The feed lag is how late Hyperliquid's book reaches this computer.
-        </caption>
-      )}
     </table>
   );
 }
@@ -482,25 +470,22 @@ function CandDetail({ c, s, busy, deployed, onDeploy, stageName }: { c: HftCand;
         </button>
       </div>
       <p>{c.rule}</p>
-      <p className="muted">
-        {fam?.plain} <i>{fam?.papers.join("; ")}</i>
-      </p>
       <p>
-        Reached <b>{stageName(c.stage)}</b>
-        {c.why ? ` — stopped there: ${c.why}` : ""}. Bred on {c.hours.toFixed(1)} h of {c.coin} tape, one of {c.tried.toLocaleString("en-US")} tried on it
+        <b>{stageName(c.stage)}</b>
+        {c.why ? ` — ${c.why}` : ""} · {c.hours.toFixed(1)} h {c.coin} tape · 1 of {c.tried.toLocaleString("en-US")}
         {c.beat !== null ? ` · beat ${c.beat} of 100 random bots` : ""}
         {c.nudge ? ` · ${c.nudge.kept} of ${c.nudge.tried} nudged copies in profit` : ""}
         {c.dsr !== null ? ` · chance the edge is real ${pc(c.dsr)}` : ""}
         {c.fillRate !== null ? ` · resting entries filled ${pc(c.fillRate)}` : ""}
-        {c.missed ? ` · ${c.missed} entries missed (price ran past the band)` : ""}.
+        {c.missed ? ` · ${c.missed} missed` : ""}
       </p>
       {c.newest && (
         <p className={c.stale ? "down" : "muted"}>
-          On the newest tape ({ago(c.newest.at, s.at)}): {stageName(c.newest.stage)}, {f(c.newest.avgNet, 2)} bps a trade, {f(c.newest.perDay, 0)} a day{c.newest.why ? ` — ${c.newest.why}` : ""}.
+          Newest tape ({ago(c.newest.at, s.at)}): {stageName(c.newest.stage)} · {f(c.newest.avgNet, 2)} bps · {f(c.newest.perDay, 0)}/day{c.newest.why ? ` — ${c.newest.why}` : ""}
         </p>
       )}
       <StatRows a={c.is} b={c.oos} la="Training (first 70 %)" lb="Unseen tape (last 30 %)" />
-      {c.double && <p className="muted">With worse fills (three times the slippage, half again the latency): {f(c.double.avgNet, 2)} bps a trade over {c.double.trades} trades.</p>}
+      {c.double && <p className="muted">Worse fills: {f(c.double.avgNet, 2)} bps · {c.double.trades} trades</p>}
     </div>
   );
 }
@@ -828,7 +813,7 @@ function gateWords(c: HftGateCfg) {
   ].join(" · ");
 }
 
-function Gate({ s, explain }: { s: HftView; explain: boolean }) {
+function Gate({ s }: { s: HftView }) {
   const g = s.gate;
   const names: Record<string, string> = { size: "Size", band: "Price band", position: "Position", stack: "Stacking", rate: "Message rate", loss: "Loss limit", data: "Stale data / spread", killed: "Kill switch" };
   return (
@@ -852,11 +837,6 @@ function Gate({ s, explain }: { s: HftView; explain: boolean }) {
       </div>
       {s.exposure && <Exposure s={s} />}
       <Latency s={s} />
-      {explain && (
-        <p className="muted">
-          Every live order passes every gate before it leaves this computer (blocked counts above). Orders on their way or resting count as held. Any cap set to 0 is off. Closing a position is never blocked. The kill switch fires by itself at the day&apos;s loss limit (when one is set) or after {g.cfg.maxErrors} failed orders in a row (an order that simply found no fill at its price is not a failure). The order ticket&apos;s ⚙ limits are for your manual orders: they do not hold HFT orders back.
-        </p>
-      )}
     </div>
   );
 }

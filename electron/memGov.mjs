@@ -49,7 +49,7 @@ export function govern(s, st = {}, now = Date.now()) {
   return {
     level: LEVELS[level],
     forge: level >= 2 ? 'pause' : level >= 1 ? 'gentle' : 'run',
-    why: level === 0 ? `${mb} MB free — everything runs` : level === 1 ? `${mb} MB free — the Forge breeds gently` : `${mb} MB free — only the HFT breeder and trading run`,
+    why: `${mb} MB free`,
     st: { level, since: level !== st.level ? now : (st.since ?? now), clearSince },
   };
 }

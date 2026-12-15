@@ -17,7 +17,7 @@
 //             overfitting (CSCV, Bailey et al.) over the brackets the lab chose among at most 35%; the
 //             deflated Sharpe ratio (Bailey & López de Prado), for the number of patterns tried, at least 90%
 import { runMany, slice } from './backtest.mjs';
-import { statsOf, FORGE_COSTS } from './sim.mjs';
+import { statsOf, FORGE_COSTS, warmFrom } from './sim.mjs';
 import { neighbours } from './models.mjs';
 import { patternTest, patternWalk } from './patterns.mjs';
 
@@ -49,8 +49,7 @@ export function windows(data, warmDays = 3) {
   }
   const n = data.t.length;
   const t0 = data.t[0];
-  let from = 0;
-  while (from < n && data.t[from] < t0 + warmDays * DAY) from++;
+  const from = warmFrom(data.t, warmDays);
   const split = from + Math.floor((n - from) * 0.7);
   return { from, split, to: n, tFrom: data.t[from] ?? t0, tSplit: data.t[split] ?? t0, tTo: (data.t[n - 1] ?? t0) + MIN };
 }

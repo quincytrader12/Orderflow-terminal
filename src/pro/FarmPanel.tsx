@@ -6,11 +6,12 @@ import { ForgeDesk } from "./ForgeDesk";
 import type { PanelProps } from "../ui/controls";
 
 export interface FarmConfig {
-  explain: boolean;
+  /** kept for saved layouts; the desks no longer show explanations */
+  explain?: boolean;
   /** the Bot Forge (the default) or the HFT desk ('candles' from older layouts opens the Forge) */
   view?: "forge" | "hft" | "candles";
 }
-export const FARM_PANEL_DEFAULTS: FarmConfig = { explain: true };
+export const FARM_PANEL_DEFAULTS: FarmConfig = {};
 
 const DESKS: { id: "forge" | "hft"; code: string; name: string; what: string }[] = [
   { id: "forge", code: "FRG", name: "Bot Forge", what: "ICT, SMC, CRT, Quarterly Theory and opening range bots — bred, proven, trained on paper on Hyperliquid" },
@@ -31,11 +32,8 @@ export function FarmPanel({ config: c, setConfig }: PanelProps<FarmConfig>) {
           ))}
         </div>
         <span className="grow" />
-        <label className="check">
-          <input type="checkbox" checked={c.explain} onChange={(e) => setConfig({ explain: e.target.checked })} /> Explain
-        </label>
       </div>
-      <div className="pro-scroll">{view === "forge" ? <ForgeDesk explain={c.explain} /> : <HftDesk explain={c.explain} />}</div>
+      <div className="pro-scroll">{view === "forge" ? <ForgeDesk /> : <HftDesk />}</div>
     </div>
   );
 }

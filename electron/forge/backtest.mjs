@@ -2,7 +2,7 @@
 // concept engine, so a generation of a hundred bots costs a few engine passes, not a hundred.
 import { Engine } from './concepts.mjs';
 import { Bot, engineKey } from './models.mjs';
-import { BotSim, FORGE_COSTS } from './sim.mjs';
+import { BotSim, FORGE_COSTS, warmFrom } from './sim.mjs';
 
 const MIN = 60_000;
 
@@ -65,9 +65,7 @@ export { MIN };
 export function runMany(datas, bots, { costs = FORGE_COSTS, shouldStop = null, warmDays = 3 } = {}) {
   const out = new Map(bots.map((b) => [b.id, []]));
   for (const [coin, data] of datas) {
-    const t0 = data.t[0];
-    let from = 0;
-    while (from < data.t.length && data.t[from] < t0 + warmDays * 86_400_000) from++;
+    const from = warmFrom(data.t, warmDays);
     const res = runBots(data, bots, { from, costs, shouldStop });
     if (!res) return null;
     for (const b of bots) for (const tr of res.get(b.id).trades) out.get(b.id).push({ ...tr, coin });

@@ -27,6 +27,8 @@ async function loop() {
   running = true;
   stop = false;
   let k = 0;
+  // coins in a row that were not ready (too little tape): the breeder rests only once none of them is
+  let idle = 0;
   const retested = {};
   try {
     while (!stop) {
@@ -38,7 +40,7 @@ async function loop() {
       const coin = coins[k++ % coins.length];
       // the computer is short of memory: the breeder waits (it is the one part that can)
       if (freemem() < (cfg.minFreeBytes ?? 200e6)) {
-        post({ type: 'note', coin, note: `waiting: the computer has ${Math.round(freemem() / 1e6)} MB of memory free — the breeder resumes when more is free` });
+        post({ type: 'note', coin, note: `paused: ${Math.round(freemem() / 1e6)} MB free` });
         await sleep(60_000);
         continue;
       }
@@ -75,7 +77,8 @@ async function loop() {
       post({ type: 'round', coin, ok: res.ok, why: res.why ?? '', ms, state: st, hours: (res.cov?.covered ?? 0) / 3_600_000 });
       // the pace: gentle about 40 % of a core, balanced about 75 %, full all of one
       const rest = cfg.pace === 'full' ? 200 : cfg.pace === 'balanced' ? ms * 0.33 : ms * 1.5;
-      await sleep(res.ok ? Math.max(2000, rest) : 60_000);
+      idle = res.ok ? 0 : idle + 1;
+      await sleep(res.ok ? Math.max(2000, rest) : idle >= coins.length ? 30_000 : 500);
     }
   } finally {
     running = false;

@@ -24,7 +24,7 @@ import { Engine } from './concepts.mjs';
 import { Bot, MODELS, geneSpace, engineKey } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, statsOf } from './sim.mjs';
+import { FORGE_COSTS, statsOf, warmFrom } from './sim.mjs';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -153,9 +153,7 @@ export function scanCoin(data, specs, { from = 0, to = data.t.length, shouldStop
 export function scanMany(datas, specs, { shouldStop = null, warmDays = 3 } = {}) {
   const out = new Map(specs.map((b) => [b.id, new Map()]));
   for (const [coin, data] of datas) {
-    const t0 = data.t[0];
-    let from = 0;
-    while (from < data.t.length && data.t[from] < t0 + warmDays * DAY) from++;
+    const from = warmFrom(data.t, warmDays);
     const res = scanCoin(data, specs, { from, shouldStop });
     if (!res) return null;
     for (const b of specs) {

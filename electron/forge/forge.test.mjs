@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { ForgeDesk, changes, slimReport } from './forge.mjs';
 import { ForgeLive } from './live.mjs';
 import { randomGenes } from './models.mjs';
+import { barsFile, readRows, loadBasket } from './bars.mjs';
+import { mergeBars } from './bars.mjs';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -283,6 +285,112 @@ describe('Bot Forge desk', () => {
     expect(changes({ rr: 2 }, { rr: 2 })).toBe('no change');
     expect(slimReport(null)).toBe(null);
     expect(slimReport({ is: { trades: 3, avgR: 1, junk: 5 } }).is).toEqual({ trades: 3, avgR: 1, winRate: undefined, pf: undefined, t: undefined, perDay: undefined, maxDD: undefined, sumR: undefined, holdMin: undefined });
+  });
+});
+
+describe('Bot Forge history', () => {
+  const DAY = 86_400_000;
+  /** minutes [from, to) of a made-up market */
+  const bars = (from, to) => {
+    const out = [];
+    for (let t = Math.ceil(from / MIN) * MIN; t < to; t += MIN) out.push({ time: t, open: 100, high: 101, low: 99, close: 100 + Math.sin(t / 3e6), volume: 1 });
+    return out;
+  };
+  /** Binance, Bybit and OKX refuse, spot and futures (as they do in the US), Coinbase has every minute, Hyperliquid its newest 5,000 */
+  function usCcxt(now, { cutOnce = false, noOld = [] } = {}) {
+    const calls = [];
+    let cut = cutOnce;
+    return {
+      calls,
+      async history(id, sym, tf, since, max) {
+        calls.push(id);
+        if (['binance', 'binanceusdm', 'bybit', 'okx'].includes(id)) throw new Error('451 restricted location');
+        if (id === 'hyperliquid') return bars(Math.max(since, now() - 5000 * MIN), now());
+        if (id === 'bitstamp') throw new Error(`${sym} is not listed on Bitstamp`);
+        const coin = sym.split('/')[0];
+        if (noOld.includes(coin)) return [];
+        const got = bars(since, Math.min(now(), since + max * MIN));
+        if (cut && got.length > 100) {
+          // a download that ran out of time: the first part only
+          cut = false;
+          const part = got.slice(0, got.length >> 1);
+          part.partial = true;
+          return part;
+        }
+        return got;
+      },
+    };
+  }
+  const gaps = (rows) => {
+    let worst = 0;
+    for (let i = 6; i < rows.length; i += 6) worst = Math.max(worst, rows[i] - rows[i - 6]);
+    return worst;
+  };
+
+  it('starts on Hyperliquid\'s newest days and fills the older ones in behind from an exchange the US can reach', async () => {
+    let now = Date.UTC(2026, 6, 14, 12, 0);
+    const ccxt = usCcxt(() => now);
+    const { fd, dir } = desk({ ccxt, now: () => now });
+    fd.cfg.days = 12;
+    fd.cfg.basket = { scalp: ['BTC'], intraday: ['BTC'] };
+    fd.history.pauseMs = 0;
+    await fd.topUp();
+    for (const coin of ['BTC', 'ETH']) {
+      const rows = readRows(barsFile(join(dir, 'bars'), coin));
+      expect(rows[0]).toBeLessThanOrEqual(now - 12 * DAY + 2 * HOUR);
+      expect(gaps(rows)).toBe(MIN);
+      expect(fd.history.coins[coin].state).toBe('ok');
+      expect(fd.history.coins[coin].backDone).toBe(true);
+    }
+    // Hyperliquid first for every coin, then the backfill
+    expect(ccxt.calls.slice(0, 2)).toEqual(['hyperliquid', 'hyperliquid']);
+    expect(ccxt.calls).toContain('coinbase');
+    // the next round asks for the newest minutes only
+    ccxt.calls.length = 0;
+    now += 30 * MIN;
+    fd.history.coins.BTC.at = 0;
+    fd.history.coins.ETH.at = 0;
+    await fd.topUp();
+    expect(ccxt.calls).toEqual(['hyperliquid', 'hyperliquid']);
+    fd.stop();
+  });
+
+  it('a backfill cut short leaves no hole: the block is dropped and fetched again', async () => {
+    let now = Date.UTC(2026, 6, 14, 12, 0);
+    const ccxt = usCcxt(() => now, { cutOnce: true });
+    const { fd, dir } = desk({ ccxt, now: () => now });
+    fd.cfg.days = 9;
+    fd.cfg.basket = { scalp: ['BTC'], intraday: ['BTC'] };
+    fd.history.pauseMs = 0;
+    await fd.topUp();
+    const file = barsFile(join(dir, 'bars'), 'BTC');
+    expect(gaps(readRows(file))).toBe(MIN);
+    // the cut block stopped this coin's backfill for the hour; the next round carries on, still without holes
+    now += 61 * MIN;
+    await fd.topUp();
+    const rows = readRows(file);
+    expect(gaps(rows)).toBe(MIN);
+    expect(rows[0]).toBeLessThanOrEqual(now - 9 * DAY + 2 * HOUR);
+    fd.stop();
+  });
+
+  it('a coin no exchange in reach has older minutes of waits instead of cutting the basket down to its few days', async () => {
+    let now = Date.UTC(2026, 6, 14, 12, 0);
+    const ccxt = usCcxt(() => now, { noOld: ['HYPE'] });
+    const { fd, dir } = desk({ ccxt, now: () => now });
+    fd.cfg.days = 12;
+    fd.cfg.basket = { scalp: ['BTC', 'HYPE'], intraday: ['BTC'] };
+    fd.history.pauseMs = 0;
+    await fd.topUp();
+    expect(fd.history.coins.HYPE.state).toBe('ok');
+    const b = loadBasket(join(dir, 'bars'), ['BTC', 'ETH', 'HYPE'], 12, 3);
+    expect([...b.keys()].sort()).toEqual(['BTC', 'ETH']);
+    // with only Hyperliquid's days on disk for every coin, all of them are used (the breeder starts at once)
+    const d2 = mkdtempSync(join(tmpdir(), 'forge-'));
+    dirs.push(d2);
+    for (const c of ['BTC', 'ETH', 'HYPE']) mergeBars(d2, c, bars(now - 5000 * MIN, now), 30);
+    expect(loadBasket(d2, ['BTC', 'ETH', 'HYPE'], 60, 3).size).toBe(3);
+    fd.stop();
   });
 });
 

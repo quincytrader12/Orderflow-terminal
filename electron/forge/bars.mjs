@@ -50,6 +50,15 @@ export function mergeBars(dir, coin, bars, keepDays = 75) {
   return { rows: kept.length, first: kept[0] ?? 0, last: kept[kept.length - 1] ?? 0 };
 }
 
+/** a coin's file size in bytes (0 when there is none): cheap, no read */
+export function fileSize(dir, coin) {
+  try {
+    return statSync(barsFile(dir, coin)).size;
+  } catch {
+    return 0;
+  }
+}
+
 export function fileInfo(dir, coin) {
   const file = barsFile(dir, coin);
   if (!existsSync(file)) return { rows: 0, first: 0, last: 0, mtime: 0 };
@@ -110,7 +119,7 @@ export function toData(rows, pairRows = null, days = 60) {
 export const pairOf = (coin) => (coin === 'BTC' ? 'ETH' : 'BTC');
 
 /** the basket as data, read from disk */
-export function loadBasket(dir, coins, days = 60, minDays = 10) {
+export function loadBasket(dir, coins, days = 60, minDays = 3) {
   const out = new Map();
   const cache = new Map();
   const rowsOf = (c) => {
@@ -123,5 +132,10 @@ export function loadBasket(dir, coins, days = 60, minDays = 10) {
     const d = toData(rows, rowsOf(pairOf(coin)), days);
     if (d) out.set(coin, d);
   }
-  return out;
+  // the basket is tested over the minutes every coin has: a coin with only its newest days (no exchange in reach
+  // has its older ones) waits until its history grows, rather than cutting the others' sixty days down to it
+  const span = (d) => d.t[d.t.length - 1] - d.t[0];
+  const longest = Math.max(0, ...[...out.values()].map(span));
+  const full = [...out].filter(([, d]) => span(d) >= longest * 0.5);
+  return full.length >= 2 ? new Map(full) : out;
 }
