@@ -394,6 +394,74 @@ describe('Bot Forge history', () => {
   });
 });
 
+describe('Bot Forge start-up', () => {
+  const DAY = 86_400_000;
+  const mk = (from, to, p = 100) => {
+    const out = [];
+    for (let t = from; t < to; t += MIN) out.push({ time: t, open: p, high: p + 1, low: p - 1, close: p + Math.sin(t / 7e6), volume: 1 });
+    return out;
+  };
+
+  it('candles added after the end or before the start of a file land as a full merge would put them', () => {
+    const d1 = mkdtempSync(join(tmpdir(), 'forge-'));
+    const d2 = mkdtempSync(join(tmpdir(), 'forge-'));
+    dirs.push(d1, d2);
+    const t0 = Date.UTC(2026, 5, 1);
+    const mid = mk(t0 + 5 * DAY, t0 + 8 * DAY);
+    const after = mk(t0 + 8 * DAY, t0 + 8 * DAY + 600 * MIN);
+    const before = mk(t0 + 2 * DAY, t0 + 5 * DAY);
+    mergeBars(d1, 'BTC', mid, 30);
+    expect(mergeBars(d1, 'BTC', after, 30).rows).toBe(mid.length + after.length);
+    expect(mergeBars(d1, 'BTC', before, 30).first).toBe(before[0].time);
+    // the same candles merged in one go
+    mergeBars(d2, 'BTC', [...before, ...mid, ...after], 30);
+    expect([...readRows(barsFile(d1, 'BTC'))]).toEqual([...readRows(barsFile(d2, 'BTC'))]);
+    // an overlap still merges (the newer copy of a minute wins)
+    mergeBars(d1, 'BTC', [{ ...after[5], close: 7 }], 30);
+    const rows = readRows(barsFile(d1, 'BTC'));
+    const k = (after[5].time - before[0].time) / MIN;
+    expect(rows[k * 6]).toBe(after[5].time);
+    expect(rows[k * 6 + 4]).toBe(7);
+  });
+
+  it('a full desk loads its bots a little at a time: start() returns at once, every bot ends up trading', async () => {
+    const { fd, dir, at } = desk();
+    fd.cfg.paperN = 12;
+    const now = at();
+    for (const c of ['BTC', 'ETH', 'SOL']) mergeBars(join(dir, 'bars'), c, mk(now - 6 * DAY, now - MIN), 30);
+    for (let i = 0; i < 12; i++) fd.addCand(cand(['crt', 'qt', 'ote', 'smt'][i % 4], i + 1), ['BTC', 'ETH', 'SOL']);
+    fd.roster();
+    fd.save();
+    fd.stop();
+    const again = new ForgeDesk({ ccxt: mockCcxt(), dir, now: () => now, log: () => {} });
+    again.history.pauseMs = 0;
+    const t = performance.now();
+    again.start();
+    expect(performance.now() - t).toBeLessThan(50);
+    expect(again.run.size).toBeLessThan(again.deployed.length);
+    for (let k = 0; k < 400 && (again.attachQ?.length || again.warmQ?.length); k++) await new Promise((r) => setTimeout(r, 15));
+    expect(again.deployed.length).toBeGreaterThan(0);
+    for (const d of again.deployed) expect(again.run.get(d.id)?.keys.size).toBe(d.coins.length);
+    // warm: each engine has the stored minutes up to the newest
+    for (const E of again.engines.values()) {
+      expect(E.warm).toBe(null);
+      expect(E.lastT).toBe(now - 2 * MIN);
+    }
+    // a generation sending more bots to paper while the desk runs: they load in the background too
+    again.cfg.paperN = 18;
+    for (let i = 12; i < 18; i++) again.addCand(cand(['crt', 'qt', 'ote', 'smt'][i % 4], i + 1), ['BTC', 'ETH', 'SOL']);
+    const n0 = again.deployed.length;
+    const t2 = performance.now();
+    again.roster();
+    expect(performance.now() - t2).toBeLessThan(50);
+    expect(again.deployed.length).toBeGreaterThan(n0);
+    for (let k = 0; k < 400 && (again.attachQ?.length || again.warmQ?.length); k++) await new Promise((r) => setTimeout(r, 15));
+    for (const d of again.deployed) expect(again.run.get(d.id)?.keys.size).toBe(d.coins.length);
+    for (const E of again.engines.values()) expect(E.warm).toBe(null);
+    again.stop();
+  });
+});
+
 describe('Bot Forge live orders', () => {
   const bot = { id: 'b1', name: 'CRT · 5m/1h' };
   const setup = (px = 100) => {

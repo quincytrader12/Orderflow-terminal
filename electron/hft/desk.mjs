@@ -15,13 +15,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { availableParallelism, totalmem } from 'node:os';
-import { TapeWriter, BOOK, LEAD, TRADE, listTapes, readM1 } from './tape.mjs';
+import { TapeWriter, BOOK, LEAD, TRADE, listTapes } from './tape.mjs';
 import { TickState } from './state.mjs';
 import { Runner, statsOf, lifeOf, pnlOf, HFT_COSTS } from './runner.mjs';
 import { FAMILIES, describe } from './families.mjs';
 import { RiskGate, GATE_DEFAULTS, GATE_OLD_DEFAULTS } from './riskGate.mjs';
 import { HFT_MIN_PER_DAY, HFT_STAGES, stageRank } from './gauntlet.mjs';
 import { hostSeries, biasLookup } from './bias.mjs';
+import { readM1Tail } from './sim.mjs';
 import { PAPERS } from '../../src/lab/papers.ts';
 import { randomBytes } from 'node:crypto';
 import { tapText } from './readyCard.mjs';
@@ -294,7 +295,8 @@ export class HftDesk {
     // the 1-minute candles recorded so far, for the candle strategies the HFT strategies lean on
     try {
       const p = join(this.tapeDir, coin, 'm1.bin');
-      if (existsSync(p)) c.m1 = readM1(readFileSync(p)).slice(-3000);
+      // the file only grows: its tail (the newest 3,000 minutes), not the whole of it
+      if (existsSync(p)) c.m1 = readM1Tail(p, 3000);
     } catch {
       /* none yet */
     }

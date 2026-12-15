@@ -134,3 +134,24 @@ describe('the tape on disk (read a window at a time)', () => {
     }
   });
 });
+
+describe('the newest one-minute candles', () => {
+  it('readM1Tail gives what reading the whole file gives, newest n', async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { m1Buf, readM1 } = await import('./tape.mjs');
+    const { readM1Tail } = await import('./sim.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'm1tail-'));
+    const bars = [];
+    for (let i = 0; i < 9000; i++) bars.push({ time: 1.7e12 + i * 60_000, open: 1, high: 2, low: 0.5, close: 1 + i / 1e4, volume: 3, buyVolume: 1 });
+    // a minute written twice (the later copy wins), as the recorder can
+    bars.push({ ...bars[8990], close: 9 });
+    const p = join(dir, 'm1.bin');
+    writeFileSync(p, m1Buf(bars));
+    const all = readM1(m1Buf(bars)).slice(-3000);
+    expect(readM1Tail(p, 3000)).toEqual(all);
+    expect(readM1Tail(join(dir, 'none.bin'), 3000)).toEqual([]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});

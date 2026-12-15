@@ -83,6 +83,32 @@ export function readM1Since(path, since = -Infinity) {
   return Number.isFinite(from) ? bars.filter((b) => b.time >= from) : bars;
 }
 
+/** the newest `n` one-minute candles of `m1.bin`, read from its tail (twice the records: a minute can be written twice) */
+export function readM1Tail(path, n) {
+  let size = 0;
+  try {
+    size = statSync(path).size;
+  } catch {
+    return [];
+  }
+  const whole = Math.floor(size / M1_REC) * M1_REC;
+  const bytes = Math.min(whole, n * 2 * M1_REC);
+  if (!bytes) return [];
+  const buf = Buffer.alloc(bytes);
+  const fd = openSync(path, 'r');
+  try {
+    let got = 0;
+    while (got < bytes) {
+      const k = readSync(fd, buf, got, bytes - got, whole - bytes + got);
+      if (k <= 0) break;
+      got += k;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return readM1(buf).slice(-n);
+}
+
 /** a tape file as a view from the first record at or after `ms` into its day (records are in time order) */
 function viewFrom(path, size, ms) {
   const n = Math.floor(size / REC);

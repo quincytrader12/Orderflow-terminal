@@ -3,6 +3,8 @@ import { app, BrowserWindow, clipboard, crashReporter, dialog, globalShortcut, i
 import { card as tgCard, head as tgHead, note as tgNote } from '../src/shared/tgcard.ts';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
+import { enableCompileCache } from 'node:module';
 import { basename, dirname, join, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -154,6 +156,13 @@ if (process.env.NOVUS_USER_DATA) app.setPath('userData', process.env.NOVUS_USER_
 const userDataDir = app.getPath('userData');
 initLog(join(userDataDir, 'logs'));
 log('info', `starting Novus Ordo ${app.getVersion()} on ${process.platform} ${process.arch}, electron ${process.versions.electron}`);
+// the exchange library is large: its compiled code is kept on disk, so later launches skip most of the compile
+try {
+  const cc = enableCompileCache?.(join(userDataDir, 'code-cache'));
+  if (cc?.message) log('info', `code cache: ${cc.message}`);
+} catch {
+  /* best effort */
+}
 process.on('uncaughtException', (e) => {
   log('error', 'uncaught exception', e);
   try {
@@ -1844,6 +1853,26 @@ app.whenReady().then(async () => {
   }
   if (unclean) log('warn', `the last session did not close properly (started ${new Date(unclean.t || 0).toISOString()})`);
   startHeartbeat();
+  // the main thread's longest stall over the first two minutes (start-up: the desks, the feeds, the window), logged once
+  try {
+    const lag = monitorEventLoopDelay({ resolution: 10 });
+    lag.enable();
+    const t0 = Date.now();
+    const big = [];
+    let last = performance.now();
+    const tick = setInterval(() => {
+      const now = performance.now();
+      if (now - last > 120 && big.length < 8) big.push(`${Math.round(now - last - 20)} ms at +${((Date.now() - t0) / 1000).toFixed(1)} s`);
+      last = now;
+    }, 20);
+    setTimeout(() => {
+      lag.disable();
+      clearInterval(tick);
+      log('info', `start-up: main thread worst stall ${Math.round(lag.max / 1e6)} ms, 99% under ${Math.round(lag.percentile(99) / 1e6)} ms (first 2 minutes)${big.length ? ` · over 100 ms: ${big.join(', ')}` : ''}`);
+    }, 120_000).unref?.();
+  } catch {
+    /* best effort */
+  }
   boot = startStartup(userDataDir, logFile(), log);
   const say = (name, words) => {
     boot.step(name);

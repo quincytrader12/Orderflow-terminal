@@ -1,8 +1,11 @@
 // The Forge's 1-minute candles on disk: one file per coin, rows of six little-endian doubles
 // (time, open, high, low, close, volume), in time order. The desk writes them (history once, then
 // Hyperliquid's own candles as they close); the breeder's thread reads them.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, appendFileSync, openSync, readSync, closeSync } from 'node:fs';
+import { endianness } from 'node:os';
 import { join } from 'node:path';
+
+const LE = endianness() === 'LE';
 
 const ROW = 6;
 const MIN = 60_000;
@@ -14,6 +17,8 @@ export function readRows(file) {
   if (!existsSync(file)) return new Float64Array(0);
   const buf = readFileSync(file);
   const n = Math.floor(buf.length / (ROW * 8));
+  // the file's bytes are the rows (little-endian, as every PC is): one copy, not a read per number
+  if (LE) return new Float64Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + n * ROW * 8));
   const out = new Float64Array(n * ROW);
   const dv = new DataView(buf.buffer, buf.byteOffset, n * ROW * 8);
   for (let i = 0; i < n * ROW; i++) out[i] = dv.getFloat64(i * 8, true);
@@ -28,6 +33,10 @@ export function readRows(file) {
 export function mergeBars(dir, coin, bars, keepDays = 75) {
   mkdirSync(dir, { recursive: true });
   const file = barsFile(dir, coin);
+  // the common cases without rewriting the file: newer minutes after its end (each top-up), older ones before its
+  // start (the history filled in behind) — a full merge only when they overlap or the oldest days are due to go
+  const fast = edgeMerge(file, bars, keepDays);
+  if (fast) return fast;
   const old = readRows(file);
   const m = new Map();
   for (let i = 0; i < old.length; i += ROW) m.set(old[i], [old[i + 1], old[i + 2], old[i + 3], old[i + 4], old[i + 5]]);
@@ -57,6 +66,58 @@ export function fileSize(dir, coin) {
   } catch {
     return 0;
   }
+}
+
+const rowsBuf = (list) => {
+  const buf = Buffer.alloc(list.length * ROW * 8);
+  list.forEach((b, k) => {
+    buf.writeDoubleLE(b.time, k * 48);
+    buf.writeDoubleLE(b.open, k * 48 + 8);
+    buf.writeDoubleLE(b.high, k * 48 + 16);
+    buf.writeDoubleLE(b.low, k * 48 + 24);
+    buf.writeDoubleLE(b.close, k * 48 + 32);
+    buf.writeDoubleLE(b.volume ?? 0, k * 48 + 40);
+  });
+  return buf;
+};
+
+function edgeMerge(file, bars, keepDays) {
+  let size = 0;
+  try {
+    size = statSync(file).size;
+  } catch {
+    return null;
+  }
+  const n = Math.floor(size / 48);
+  if (!n || size % 48) return null;
+  const good = bars.filter((b) => b.high >= b.low && b.close > 0 && b.time % MIN === 0).sort((a, b) => a.time - b.time);
+  const list = good.filter((b, i) => i === good.length - 1 || b.time !== good[i + 1].time);
+  if (!list.length) return null;
+  const fd = openSync(file, 'r');
+  const head = Buffer.alloc(8);
+  const tail = Buffer.alloc(8);
+  readSync(fd, head, 0, 8, 0);
+  readSync(fd, tail, 0, 8, (n - 1) * 48);
+  closeSync(fd);
+  const first = head.readDoubleLE(0);
+  const last = tail.readDoubleLE(0);
+  const keep = keepDays * 86_400_000;
+  if (list[0].time > last) {
+    const newLast = list[list.length - 1].time;
+    // the oldest days are due to go (a day past the window): the full merge cuts them
+    if (first < newLast - keep - 86_400_000) return null;
+    appendFileSync(file, rowsBuf(list));
+    return { rows: n + list.length, first, last: newLast };
+  }
+  if (list[list.length - 1].time < first) {
+    const kept = list.filter((b) => b.time >= last - keep);
+    if (!kept.length) return { rows: n, first, last };
+    const tmp = `${file}.tmp`;
+    writeFileSync(tmp, Buffer.concat([rowsBuf(kept), readFileSync(file)]));
+    renameSync(tmp, file);
+    return { rows: n + kept.length, first: kept[0].time, last };
+  }
+  return null;
 }
 
 export function fileInfo(dir, coin) {

@@ -233,7 +233,17 @@ export class ForgeDesk {
     }
   }
 
+  /** one write for a burst of changes (a generation sending a dozen bots to paper at once) */
+  saveSoon() {
+    if (!this.started || this.stopped) return this.save();
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => this.save(), 300);
+    this.saveTimer.unref?.();
+  }
+
   save() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = null;
     try {
       const body = JSON.stringify({
         v: 1,
@@ -273,7 +283,9 @@ export class ForgeDesk {
     this.started = true;
     if (this.cfg.on === false) return;
     this.say('starting: candles, the breeder and the bots on paper');
-    for (const d of this.deployed) this.attach(d);
+    // the bots on paper load a coin at a time between the app's other work (live ones first): a full desk warms
+    // hundreds of engines on the stored minutes, which in one go would hold the app for seconds at start-up
+    this.attachSoon([...this.deployed.filter((d) => d.mode === 'live'), ...this.deployed.filter((d) => d.mode !== 'live')]);
     this.syncFeeds();
     const every = (ms, fn) => {
       const t = setInterval(() => {
@@ -307,6 +319,9 @@ export class ForgeDesk {
   }
 
   stop() {
+    this.stopped = true;
+    clearTimeout(this.attachTimer);
+    this.attachTimer = null;
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     for (const coin of this.feeds.keys()) this.ccxt.unsubscribe?.(`forge:${coin}`);
@@ -505,10 +520,10 @@ export class ForgeDesk {
     };
     this.deployed.push(d);
     this.records[d.id] ??= { trades: [], tot: null, curve: [], from: this.now() };
-    this.attach(d);
+    this.attachLater(d);
     this.syncFeeds();
     this.say(`${d.name} is on paper on Hyperliquid (${d.coins.join(', ')}) — ${STAGE_WORD[d.stage]}`);
-    this.save();
+    this.saveSoon();
     this.emit('changed', { what: 'deployed' });
     return d;
   }
@@ -528,10 +543,13 @@ export class ForgeDesk {
   // ----- paper trading on the live minutes
 
   /** a deployed bot's engines (shared with bots of the same structure on the same coin), sims and bots */
-  attach(d) {
-    const r = { sims: new Map(), bots: new Map(), keys: new Map() };
-    this.run.set(d.id, r);
-    for (const coin of d.coins) {
+  attach(d, coins = d.coins) {
+    let r = this.run.get(d.id);
+    if (!r || coins === d.coins) {
+      r = { sims: new Map(), bots: new Map(), keys: new Map() };
+      this.run.set(d.id, r);
+    }
+    for (const coin of coins) {
       const key = `${coin}|${engineKey(d.g)}`;
       const E = this.engineFor(coin, d.g, key);
       E.users.add(d.id);
@@ -539,6 +557,73 @@ export class ForgeDesk {
       r.bots.set(coin, new Bot(d.model, d.g));
       r.sims.set(coin, new BotSim({ costs: this.cfg.costs, keep: 50 }));
     }
+  }
+
+  /** a bot put on paper (or re-tuned) while the desk runs loads in the background slices too: a generation can send a dozen at once */
+  attachLater(d) {
+    if (this.started && !this.stopped) this.attachSoon([d]);
+    else this.attach(d);
+  }
+
+  /**
+   * Bots attached a coin at a time, about 12 ms of work per slice with as long a pause between, so the windows' messages,
+   * the feeds and the timers keep flowing while a full desk loads. Each coin's stored minutes are read once for the
+   * whole load (not once per engine) and let go when it is done.
+   */
+  attachSoon(list) {
+    const q = (this.attachQ ??= []);
+    for (const d of list) for (const coin of d.coins) q.push([d, coin]);
+    if (this.attachTimer || !q.length) return;
+    this.rowCache ??= new Map();
+    const step = () => {
+      this.attachTimer = null;
+      const until = performance.now() + 12;
+      const W = (this.warmQ ??= []);
+      this.slicing = true;
+      while ((q.length || W.length) && performance.now() < until) {
+        if (W.length) {
+          // an engine part-way through its warm-up first (one no bot uses any more is dropped)
+          if (!W[0].users.size || this.warmStep(W[0], until)) W.shift();
+          continue;
+        }
+        const [d, coin] = q.shift();
+        // retired, or attached in full meanwhile (re-tuned, deployed again)
+        if (!this.deployed.includes(d) || this.run.get(d.id)?.keys.has(coin)) continue;
+        this.attach(d, [coin]);
+      }
+      this.slicing = false;
+      if ((q.length || W.length) && this.started && !this.stopped) {
+        this.attachTimer = setTimeout(step, 12);
+        this.attachTimer.unref?.();
+      } else {
+        q.length = 0;
+        // stopped part-way: nothing more to warm
+        W.length = 0;
+        this.rowCache = null;
+      }
+    };
+    this.attachTimer = setTimeout(step, 0);
+    this.attachTimer.unref?.();
+  }
+
+  /** a coin's stored minutes (from the load's cache while bots are loading) */
+  storedRows(coin) {
+    const c = this.rowCache;
+    if (!c) return readRows(barsFile(this.barsDir, coin));
+    if (!c.has(coin)) c.set(coin, readRows(barsFile(this.barsDir, coin)));
+    return c.get(coin);
+  }
+
+  /** the correlated coin's minutes by time over the warm-up (cached with the rows) */
+  pairMap(coin, since) {
+    const key = `pm|${pairOf(coin)}|${since}`;
+    const c = this.rowCache;
+    if (c?.has(key)) return c.get(key);
+    const prow = this.storedRows(pairOf(coin));
+    const pm = new Map();
+    for (let i = 0; i < prow.length; i += 6) if (prow[i] >= since) pm.set(prow[i], { h: prow[i + 2], l: prow[i + 3], c: prow[i + 4] });
+    c?.set(key, pm);
+    return pm;
   }
 
   detach(d) {
@@ -558,26 +643,51 @@ export class ForgeDesk {
     let E = this.engines.get(key);
     if (E) return E;
     const e = new Engine({ tf: g.tf, htf: g.htf, anchor: g.anchor, k: g.k, dispK: g.dispK });
-    E = { e, users: new Set(), coin, lastT: 0 };
+    E = { e, users: new Set(), coin, lastT: 0, warm: null };
     const warmDays = g.htf >= 1440 ? 12 : 5;
-    const rows = readRows(barsFile(this.barsDir, coin));
-    const prow = readRows(barsFile(this.barsDir, pairOf(coin)));
-    const pm = new Map();
-    for (let i = 0; i < prow.length; i += 6) if (prow[i] >= this.now() - warmDays * DAY) pm.set(prow[i], { h: prow[i + 2], l: prow[i + 3], c: prow[i + 4] });
-    const pend = this.feeds.get(coin)?.done ?? [];
-    for (let i = 0; i < rows.length; i += 6) {
-      const t = rows[i];
-      if (t < this.now() - warmDays * DAY) continue;
-      e.push(t, rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4], rows[i + 5], pm.get(t) ?? null);
-      E.lastT = t;
+    const rows = this.storedRows(coin);
+    // the warm-up's start on the minute (so bots loading together share the pair's map)
+    const since = Math.floor((this.now() - warmDays * DAY) / MIN) * MIN;
+    // the first stored minute of the warm-up (the rows are in time order)
+    let lo = 0;
+    for (let hi = rows.length / 6; lo < hi; ) {
+      const mid = (lo + hi) >> 1;
+      if (rows[mid * 6] < since) lo = mid + 1;
+      else hi = mid;
     }
-    // the minutes the feed built since the file was written
-    for (const b of pend) if (b.t > E.lastT) {
-      e.push(b.t, b.o, b.h, b.l, b.c, b.v, this.pairBar(coin, b.t));
-      E.lastT = b.t;
-    }
+    E.warm = { rows, pm: this.pairMap(coin, since), i: lo * 6 };
     this.engines.set(key, E);
+    // while the desk loads, the warm-up runs in slices (attachSoon); otherwise at once
+    if (this.slicing || this.attachQ?.length || this.warmQ?.length) (this.warmQ ??= []).push(E);
+    else this.warmStep(E);
     return E;
+  }
+
+  /**
+   * An engine fed its stored minutes, then the ones the feed built since the file was written; with `until`
+   * (a performance.now() time) it stops there and carries on at the next call. Returns true once warm.
+   */
+  warmStep(E, until = Infinity) {
+    const w = E.warm;
+    if (!w) return true;
+    const { rows, pm } = w;
+    let n = 0;
+    for (let i = w.i; i < rows.length; i += 6) {
+      const t = rows[i];
+      E.e.push(t, rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4], rows[i + 5], pm.get(t) ?? null);
+      E.lastT = t;
+      if ((++n & 127) === 0 && performance.now() >= until) {
+        w.i = i + 6;
+        return false;
+      }
+    }
+    for (const b of this.feeds.get(E.coin)?.done ?? [])
+      if (b.t > E.lastT) {
+        E.e.push(b.t, b.o, b.h, b.l, b.c, b.v, this.pairBar(E.coin, b.t));
+        E.lastT = b.t;
+      }
+    E.warm = null;
+    return true;
   }
 
   pairBar(coin, t) {
@@ -598,7 +708,8 @@ export class ForgeDesk {
     }
     const pair = this.pairBar(coin, b.t);
     for (const [key, E] of this.engines) {
-      if (E.coin !== coin || b.t <= E.lastT) continue;
+      // still warming (the desk is loading): it takes this minute from the feed when its warm-up ends
+      if (E.coin !== coin || E.warm || b.t <= E.lastT) continue;
       // a missed minute: the engine's clock must not skip
       const closed = E.e.push(b.t, b.o, b.h, b.l, b.c, b.v, pair);
       E.lastT = b.t;
@@ -973,7 +1084,7 @@ export class ForgeDesk {
     d.params.push({ at: this.now(), g: res.g, why: `execution re-fitted from the pattern's newest statistics: ${fmtR(res.before?.rec)} → ${fmtR(res.after?.rec)} R a trade on the last 3 weeks`, from: changes(old, res.g) });
     if (d.params.length > 20) d.params.splice(1, d.params.length - 20);
     d.settledAt = this.now();
-    this.attach(d);
+    this.attachLater(d);
     this.syncFeeds();
     this.say(`${d.name} re-tuned on the newest data (${changes(old, res.g)})${was !== engineKey(res.g) ? ' — new structure' : ''}`);
   }
