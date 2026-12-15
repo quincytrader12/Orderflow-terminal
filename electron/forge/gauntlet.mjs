@@ -6,14 +6,20 @@
 //   holdout   on the last 30% it never saw: still positive, and at least 40% of the training average
 //   steady    in profit in at least two of three thirds, and still in profit without its best 5% of trades
 //   costs     still in profit with triple slippage, a deeper trade-through for limit fills and a dearer taker fee
-//   random    beats at least 75 of 100 bots that enter at random with the same stops, targets and holds
-//   nudge     at least 4 of 6 neighbours (one gene moved one step) are also in profit — a plateau, not a spike
-//   proof     walk-forward: re-chosen among its neighbours on each anchored fold, the choice still wins
-//             on the fold after; the probability of backtest overfitting (CSCV, Bailey et al.) at most 35%;
-//             the deflated Sharpe ratio (Bailey & López de Prado), for the number of bots tried, at least 90%
+//   random    beats at least 75 of 100 bots that enter on random days at the same time of day, with the same
+//             stops, targets and holds — so the edge is the sequence's, not just the session's
+//   nudge     (Repeats) the pattern keeps repeating on the held-out data — at least half as often a week as
+//             in training — its instances there are still in profit with the fitted execution, and at
+//             least two thirds of the neighbouring brackets (stop, target, hold one step away) are in profit.
+//             Bots without a pattern record: at least 4 of 6 one-gene neighbours in profit.
+//   proof     walk-forward: on each anchored fold the pattern lab fits the execution again from the pattern's
+//             statistics up to the fold, and it still wins on the fold after; the probability of backtest
+//             overfitting (CSCV, Bailey et al.) over the brackets the lab chose among at most 35%; the
+//             deflated Sharpe ratio (Bailey & López de Prado), for the number of patterns tried, at least 90%
 import { runMany, slice } from './backtest.mjs';
 import { statsOf, FORGE_COSTS } from './sim.mjs';
 import { neighbours } from './models.mjs';
+import { patternTest, patternWalk } from './patterns.mjs';
 
 export const STAGES = ['bred', 'trained', 'holdout', 'steady', 'costs', 'random', 'nudge', 'proof'];
 export const STAGE_WORD = {
@@ -23,7 +29,7 @@ export const STAGE_WORD = {
   steady: 'Steady',
   costs: 'Costs',
   random: 'Beats random',
-  nudge: 'Plateau',
+  nudge: 'Repeats',
   proof: 'Proven',
 };
 export const stageAt = (s) => Math.max(0, STAGES.indexOf(s));
@@ -31,7 +37,7 @@ const MIN = 60_000;
 const DAY = 86_400_000;
 
 export const MIN_TRADES = { scalp: 30, intraday: 15 };
-const MIN_OOS = { scalp: 10, intraday: 5 };
+export const MIN_OOS = { scalp: 10, intraday: 5 };
 
 /** the windows of a history: warm-up, training, held out */
 export function windows(data, warmDays = 3) {
@@ -125,7 +131,16 @@ export function randomBaseline(datas, trades, hold, costs = FORGE_COSTS, runs = 
       const { o, h, l, c } = data;
       const span = w.to - w.from - hold - 2;
       if (span <= 10) return { beat: 0, runs };
-      const x = w.from + Math.floor(rnd() * span);
+      // the same minute of the day on another day (the candles are whole minutes, gaps filled)
+      let x = w.from + Math.floor(rnd() * span);
+      const x0 = lowerBound(data.t, tr.t0);
+      const dLo = Math.ceil((w.from - x0) / 1440);
+      const dHi = Math.floor((w.from + span - x0) / 1440);
+      if (dHi - dLo >= 3) {
+        let d = 0;
+        for (let k = 0; k < 4 && d === 0; k++) d = dLo + Math.floor(rnd() * (dHi - dLo + 1));
+        if (d !== 0) x = x0 + d * 1440;
+      }
       const dir = rnd() < 0.5 ? 1 : -1;
       const entry = o[x] * (tr.makerIn ? 1 : 1 + (dir * costs.slipBps) / 1e4);
       const risk = (entry * tr.riskBps) / 1e4;
@@ -155,6 +170,17 @@ export function randomBaseline(datas, trades, hold, costs = FORGE_COSTS, runs = 
   }
   return { beat, runs };
 }
+
+const lowerBound = (a, v) => {
+  let lo = 0;
+  let hi = a.length;
+  while (lo < hi) {
+    const m = (lo + hi) >> 1;
+    if (a[m] < v) lo = m + 1;
+    else hi = m;
+  }
+  return lo;
+};
 
 /** the probability of backtest overfitting by combinatorially symmetric cross-validation */
 export function pbo(matrix, S = 8) {
@@ -326,10 +352,11 @@ export function segments(trades, w, S = 8) {
  * @param o.trials  how many bots of its model were tried (for the deflated Sharpe)
  * @returns { stage, report }
  */
-export function judge(datas, bot, full, { trials = 100, costs = FORGE_COSTS, rnd = Math.random, shouldStop = null } = {}) {
+export function judge(datas, bot, full, { trials = 100, costs = FORGE_COSTS, rnd = Math.random, shouldStop = null, pattern = null } = {}) {
   const w = windows(datas);
   const style = bot.style;
   const rep = { tested: Date.now() };
+  if (pattern?.card) rep.pattern = { ...pattern.card };
   const ho = holdout(full.trades, w, style);
   rep.is = ho.is;
   rep.oos = ho.oos;
@@ -352,6 +379,23 @@ export function judge(datas, bot, full, { trials = 100, costs = FORGE_COSTS, rnd
   const rb = randomBaseline(datas, slice(full.trades, w.tFrom, w.tTo), bot.g.hold, costs);
   rep.random = rb.beat;
   if (rb.beat < 75) return { stage: 'costs', report: rep };
+  if (pattern?.occ) {
+    // the pattern keeps repeating, and keeps its edge, on data the fit never saw
+    const pt = patternTest(datas, pattern.occ, bot.g, bot.model, style, w, { costs, minOos: MIN_OOS[style] });
+    rep.pattern = { ...(rep.pattern ?? {}), repeat: { is: +pt.repeat.is.toFixed(2), oos: +pt.repeat.oos.toFixed(2) }, oosEdge: Number.isFinite(pt.edge.avgR) ? +pt.edge.avgR.toFixed(3) : null, oosN: pt.edge.n, oosHit: pt.oosCard?.hit ?? null };
+    rep.nudge = pt.plateau.good;
+    rep.nudgeOf = pt.plateau.of;
+    rep.plateau = pt.plateau.avg;
+    rep.neighbours = pt.plateau.cells;
+    if (!pt.ok) return { stage: 'random', report: rep };
+    const wf = patternWalk(datas, pattern.occ, bot.g, bot.model, style, w, { costs, minN: MIN_TRADES[style] });
+    rep.wf = { folds: wf.folds, oosAvgR: wf.oosAvgR, wfe: wf.wfe };
+    rep.pbo = pbo(pt.matrix);
+    // the lab chose among brackets and conditions too: counted as a few more tries per pattern
+    rep.dsr = deflatedSharpe(rep.all, trials * 4);
+    if (wf.ok && rep.pbo <= 0.35 && rep.dsr >= 0.9) return { stage: 'proof', report: rep };
+    return { stage: 'nudge', report: rep };
+  }
   // neighbours: the plateau
   const nb = neighbours(bot.g, bot.model, style, rnd, 6).map((g, k) => ({ id: `n${k}`, model: bot.model, g }));
   const rn = runMany(datas, nb, { costs, shouldStop });

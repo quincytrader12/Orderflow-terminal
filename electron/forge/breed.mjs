@@ -1,13 +1,23 @@
-// The Forge breeder: an island per trade model (so CRT never crowds out Quarterly Theory), each
-// generation's children drawn from the island's best — mutated one or two genes, or crossed with
-// another parent — and a share of fresh random bots so the search never stops exploring. Parents are
-// chosen on the training window only; the held-out window is looked at only by the gauntlet.
+// The Forge breeder: an island per trade model (so CRT never crowds out Quarterly Theory). What it breeds
+// is the pattern — the model's own genes and the engine's structure (timeframes, swing size, displacement):
+// each generation's children are drawn from the island's best patterns, mutated or crossed, with a share of
+// fresh random ones so the search never stops exploring. The execution — stop, target, hold, breakeven,
+// order life — and the conditions — sessions, bias, news, weekends — are not bred or nudged: the pattern lab
+// (patterns.mjs) finds every occurrence of the pattern, measures how often it repeats and how it resolves,
+// and fits them from those statistics. Everything is chosen on the training window only; the held-out
+// window is looked at only by the gauntlet.
 import { modelsFor, randomGenes, mutate, cross, STRUCT, engineKey, fixGenes } from './models.mjs';
 import { runMany, slice } from './backtest.mjs';
 import { statsOf, FORGE_COSTS } from './sim.mjs';
-import { windows, trainScore, passesTrained, judge, stageAt } from './gauntlet.mjs';
+import { windows, trainScore, passesTrained, judge, stageAt, MIN_TRADES, MIN_OOS } from './gauntlet.mjs';
+import { scanMany, fitPattern, replay, cardOf, FIT_KEYS, patternKey } from './patterns.mjs';
 
 const ELITE = 6;
+
+/** the fitted execution holds up on the part of the training window it was not fitted on */
+export function validates(val, style) {
+  return val.trades >= MIN_OOS[style] && val.avgR > 0 && val.t >= 1 && val.pf >= 1.1;
+}
 
 export class Breeder {
   /**
@@ -91,15 +101,16 @@ export class Breeder {
       for (let k = 0, tries = 0; k < n && tries < n * 6; tries++) {
         let g;
         const roll = r();
-        if (I.elite.length && roll < 0.55) g = mutate(I.elite[Math.floor(r() * I.elite.length)].g, model, this.style, r, 1 + (r() < 0.3 ? 1 : 0));
+        if (I.elite.length && roll < 0.55) g = mutate(I.elite[Math.floor(r() * I.elite.length)].g, model, this.style, r, 1 + (r() < 0.3 ? 1 : 0), FIT_KEYS);
         else if (I.elite.length > 1 && roll < 0.8) {
           const a = I.elite[Math.floor(r() * I.elite.length)];
           const b = I.elite[Math.floor(r() * I.elite.length)];
-          g = mutate(cross(a.g, b.g, model, this.style, r), model, this.style, r, 1);
+          g = mutate(cross(a.g, b.g, model, this.style, r), model, this.style, r, 1, FIT_KEYS);
         } else g = randomGenes(model, this.style, r);
         // onto one of the generation's engines
         if (!keys.has(engineKey(g))) Object.assign(g, structs[Math.floor(r() * structs.length)]);
-        const key = JSON.stringify(g);
+        // the same pattern is the same bot: its execution is fitted, not drawn
+        const key = patternKey(model, g);
         if (I.seen.has(key)) continue;
         I.seen.add(key);
         if (I.seen.size > 20_000) I.seen.clear();
@@ -111,35 +122,75 @@ export class Breeder {
   }
 
   /**
-   * One generation: breed, test on the training window, keep the best as parents, and take every bot
-   * with the barest result through the gauntlet. Returns the bots that reached at least 'holdout'.
+   * One generation: breed patterns, find every occurrence of each, fit each one's execution and conditions
+   * from its statistics on the training window, keep the best as parents, and take every bot with the
+   * barest result through the gauntlet. Returns the bots that reached at least `minStage`.
    */
   step({ shouldStop = null, minStage = 'trained' } = {}) {
     const kids = this.children();
-    const res = runMany(this.datas, kids, { costs: this.costs, shouldStop });
-    if (!res) return null;
+    // one engine group at a time (bots that share an engine share its pass): only one group's
+    // occurrences are held at once, and afterwards only those of the bots going on to the gauntlet
+    const groups = new Map();
+    for (const b of kids) {
+      const k = engineKey(b.g);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(b);
+    }
+    const occ = new Map();
+    const w = this.w;
+    const days = (w.tSplit - w.tFrom) / 86_400_000;
+    const minN = MIN_TRADES[this.style];
+    // the training window in two: the execution is fitted on the first two thirds and must prove itself on
+    // the last third (choosing the best of many brackets flatters the data it was chosen on)
+    const tFit = w.tFrom + (w.tSplit - w.tFrom) * (2 / 3);
+    const ready = [];
+    for (const group of groups.values()) {
+      const got = scanMany(this.datas, group, { shouldStop });
+      if (!got) return null;
+      for (const b of group) {
+        const I = this.islands.get(b.model);
+        I.tried++;
+        const o = got.get(b.id);
+        const fit = o ? fitPattern(this.datas, o, b.g, b.model, this.style, { costs: this.costs, t0: w.tFrom, t1: tFit, minN: Math.max(5, Math.round(minN * (2 / 3))) }) : null;
+        if (!fit) {
+          b.score = -Infinity;
+          continue;
+        }
+        b.g = fit.g;
+        b.card = fit.card;
+        const trades = replay(this.datas, o, b.g, b.model, { costs: this.costs, t0: w.tFrom, t1: w.tSplit });
+        const is = statsOf(trades, days);
+        const val = statsOf(slice(trades, tFit, w.tSplit));
+        b.val = val;
+        const valid = validates(val, this.style);
+        // parents are ranked by the whole training window, discounted when the fit did not hold up
+        const sc = trainScore(is, this.style, trades, w) * (valid ? 1 : 0.3);
+        b.score = sc;
+        b.is = is;
+        if (Number.isFinite(sc)) {
+          I.elite.push({ g: b.g, score: sc });
+          I.elite.sort((x, y) => y.score - x.score);
+          if (I.elite.length > ELITE) I.elite.length = ELITE;
+          I.best = I.elite[0].score;
+        }
+        if (passesTrained(is, this.style) && valid) {
+          ready.push(b);
+          occ.set(b.id, o);
+        }
+      }
+    }
     this.gen++;
     this.tested += kids.length;
-    const w = this.w;
     const found = [];
-    const days = (w.tSplit - w.tFrom) / 86_400_000;
-    for (const b of kids) {
-      const trades = res.get(b.id);
-      const is = statsOf(slice(trades, w.tFrom, w.tSplit), days);
+    if (!ready.length) return { gen: this.gen, tested: kids.length, found };
+    // the bots past training are run through the real backtest (the occurrences were for the statistics)
+    const res = runMany(this.datas, ready, { costs: this.costs, shouldStop });
+    if (!res) return null;
+    for (const b of ready) {
       const I = this.islands.get(b.model);
-      I.tried++;
-      const sc = trainScore(is, this.style, trades, w);
-      b.score = sc;
-      b.is = is;
-      if (Number.isFinite(sc)) {
-        I.elite.push({ g: b.g, score: sc });
-        I.elite.sort((x, y) => y.score - x.score);
-        if (I.elite.length > ELITE) I.elite.length = ELITE;
-        I.best = I.elite[0].score;
-      }
-      if (!passesTrained(is, this.style)) continue;
       I.passed++;
-      const j = judge(this.datas, b, { trades }, { trials: I.tried, costs: this.costs, rnd: this.rnd, shouldStop });
+      const trades = res.get(b.id);
+      const j = judge(this.datas, b, { trades }, { trials: I.tried, costs: this.costs, rnd: this.rnd, shouldStop, pattern: { occ: occ.get(b.id), card: b.card } });
       this.near.push({ model: b.model, stage: j.stage, is: j.report.is, oos: j.report.oos });
       if (this.near.length > 40) this.near.shift();
       if (stageAt(j.stage) >= stageAt(minStage)) found.push({ ...b, stage: j.stage, report: j.report, trades: trades.slice(-200) });
@@ -154,54 +205,47 @@ export class Breeder {
 }
 
 /**
- * Re-tune a bot on the newest data: it and twelve neighbours, each judged on the recent window, the
- * winner chosen by the average of itself and the plateau around it. The bot's genes change only if
- * the winner is clearly better (a fifth more R per trade and no fewer than two thirds the trades).
+ * Re-tune a bot on the newest data: its pattern's occurrences are found again over the whole history the
+ * desk holds (the newest days included), and its execution and conditions fitted again from the pattern's
+ * statistics. The bot's genes change only if the re-fit is clearly better on those statistics (a fifth
+ * more t and no fewer than two thirds the trades), and the choice must still pass parameter optimisation
+ * in the real backtest — over the whole window, enough trades, in profit, profit factor and t as in training.
  */
-export function retune(datas, bot, { costs = FORGE_COSTS, rnd = Math.random, recentDays = 21, shouldStop = null } = {}) {
+export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shouldStop = null } = {}) {
+  const style = bot.style ?? 'scalp';
+  const w = windows(datas);
+  const spec = [{ id: 'p', model: bot.model, g: bot.g }];
+  const occAll = scanMany(datas, spec, { shouldStop });
+  if (!occAll) return null;
+  const occ = occAll.get('p');
+  const fit = occ ? fitPattern(datas, occ, bot.g, bot.model, style, { costs, t0: w.tFrom, t1: w.tTo, minN: MIN_TRADES[style] }) : null;
   const cands = [{ id: 'me', model: bot.model, g: bot.g }];
-  const seen = new Set([JSON.stringify(bot.g)]);
-  for (let k = 0; cands.length < 13 && k < 80; k++) {
-    const g = mutate(bot.g, bot.model, bot.style, rnd, 1 + (k % 3 === 2 ? 1 : 0));
-    const key = JSON.stringify(g);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    cands.push({ id: `c${k}`, model: bot.model, g });
+  let better = false;
+  if (fit && JSON.stringify(fit.g) !== JSON.stringify(bot.g)) {
+    const rMe = statsOf(replay(datas, occ, bot.g, bot.model, { costs, t0: w.tFrom, t1: w.tTo }));
+    const rNew = statsOf(replay(datas, occ, fit.g, bot.model, { costs, t0: w.tFrom, t1: w.tTo }));
+    const tMe = Number.isFinite(rMe.t) ? rMe.t : -Infinity;
+    better = rNew.trades >= rMe.trades * 0.66 && rNew.t > (tMe > 0 ? tMe * 1.2 : tMe) + 0.1;
+    cands.push({ id: 'fit', model: bot.model, g: fit.g });
   }
   const res = runMany(datas, cands, { costs, shouldStop });
   if (!res) return null;
-  const w = windows(datas);
   const t0 = Math.max(w.tFrom, w.tTo - recentDays * 86_400_000);
   const st = new Map(cands.map((c) => [c.id, { rec: statsOf(slice(res.get(c.id), t0, w.tTo)), all: statsOf(slice(res.get(c.id), w.tFrom, w.tTo)) }]));
-  const val = (x) => (x.rec.trades >= 5 ? x.rec.avgR : -1) * 0.6 + (x.all.trades >= 10 ? x.all.avgR : -1) * 0.4;
-  const me = st.get('me');
-  const style = bot.style ?? 'scalp';
-  let best = null;
-  let bestV = val(me);
-  for (const c of cands.slice(1)) {
-    const x = st.get(c.id);
-    if (x.all.trades < me.all.trades * 0.66) continue;
-    const v = val(x);
-    if (v > bestV * 1.2 + 0.01 && x.rec.avgR > 0 && x.all.avgR > 0) {
-      best = c;
-      bestV = v;
-    }
-  }
-  // the optimisation must still pass: enough trades, in profit, profit factor and t as in training, over
-  // the whole window with the newest data. If the pick does not, the best of the rest that does is taken.
   const ok = (id) => passesTrained(st.get(id).all, style);
-  if (!ok(best ? best.id : 'me')) {
-    const alt = cands.filter((c) => ok(c.id)).sort((a, b) => val(st.get(b.id)) - val(st.get(a.id)))[0];
-    if (alt) best = alt.id === 'me' ? null : alt;
-  }
-  const pick = best ? best.id : 'me';
+  // the re-fit is taken when it is clearly better and passes in the real backtest, or when only it passes
+  let pick = 'me';
+  if (st.has('fit') && ok('fit') && (better || !ok('me'))) pick = 'fit';
+  const best = pick === 'fit' ? cands[1] : null;
   const pa = st.get(pick).all;
+  const card = occ ? cardOf(datas, occ, best ? best.g : bot.g, bot.model, style, { costs, t0: w.tFrom, t1: w.tTo }) : null;
   return {
     changed: !!best,
     passes: ok(pick),
     best: { trades: pa.trades, avgR: pa.avgR, pf: pa.pf, t: pa.t },
     g: best ? best.g : bot.g,
-    before: { rec: me.rec.avgR, all: me.all.avgR },
-    after: best ? { rec: st.get(best.id).rec.avgR, all: st.get(best.id).all.avgR } : null,
+    card,
+    before: { rec: st.get('me').rec.avgR, all: st.get('me').all.avgR },
+    after: best ? { rec: st.get('fit').rec.avgR, all: st.get('fit').all.avgR } : null,
   };
 }

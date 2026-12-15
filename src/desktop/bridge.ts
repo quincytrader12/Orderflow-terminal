@@ -875,6 +875,35 @@ export interface ForgeStats {
   sumR: number | null;
   holdMin: number | null;
 }
+/** how a bot's pattern repeats and resolves (patterns.mjs cardOf) */
+export interface ForgePattern {
+  /** independent instances, per week, share of weeks it showed up in */
+  n: number;
+  perWeek: number | null;
+  weeks: number | null;
+  coins: Record<string, number>;
+  long: number | null;
+  /** share of instances whose entry filled */
+  fill: number | null;
+  /** [R, share that reached it before the stop] */
+  hit: [number, number | null][];
+  /** run in its favour before the stop (R): quartiles */
+  mfe: (number | null)[];
+  /** depth against it before reaching 1 R, median and 80th percentile (R) */
+  mae1: number | null;
+  mae1hi: number | null;
+  /** minutes to 1 R (median) */
+  to1: number | null;
+  /** every instance traded with the fitted execution */
+  exp: { n: number; avgR: number | null; winRate: number | null; t: number | null };
+  months: { up: number; of: number };
+  kz: { id: string; n: number; avgR: number | null }[];
+  bias: { id: string; n: number; avgR: number | null }[];
+  repeat?: { is: number; oos: number };
+  oosEdge?: number | null;
+  oosN?: number;
+  oosHit?: [number, number | null][] | null;
+}
 export interface ForgeReport {
   is: ForgeStats | null;
   oos: ForgeStats | null;
@@ -884,8 +913,11 @@ export interface ForgeReport {
   costs?: { avgR: number; sumR: number } | null;
   /** how many of 100 random bots (same coins, hold and trade count) it beat */
   random?: number | null;
-  /** how many of its 6 nudged neighbours stayed in profit */
+  /** how many of its neighbours stayed in profit (bracket neighbours for a pattern-fitted bot, else 6 nudged genes) */
   nudge?: number | null;
+  nudgeOf?: number | null;
+  /** the pattern lab's statistics (training window; repeat and held-out figures once it got that far) */
+  pattern?: ForgePattern | null;
   plateau?: number | null;
   wf?: { folds: number; oosAvgR: number; wfe: number } | null;
   pbo?: number | null;
@@ -919,6 +951,8 @@ export interface ForgeBot {
   stageNow: string | null;
   test: ForgeReport | null;
   testNow: ForgeReport | null;
+  /** the pattern's statistics as of its latest re-fit or test */
+  pattern?: ForgePattern | null;
   at: number;
   by: 'auto' | 'you';
   mode: 'paper' | 'live';

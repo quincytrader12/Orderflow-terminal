@@ -7,7 +7,8 @@ import { getHeapStatistics } from 'node:v8';
 import { parentPort } from 'node:worker_threads';
 import { loadBasket, fileInfo } from './bars.mjs';
 import { Breeder, retune } from './breed.mjs';
-import { judge } from './gauntlet.mjs';
+import { judge, windows } from './gauntlet.mjs';
+import { scanMany, cardOf } from './patterns.mjs';
 import { runMany } from './backtest.mjs';
 import { newsFromFile } from './news.mjs';
 
@@ -100,9 +101,14 @@ async function serveQueue() {
         const r = retune(datas, q.bot, { costs: cfg.costs, shouldStop: () => stop });
         post({ type: 'retuned', reqId: q.reqId, id: q.bot.id, result: r });
       } else if (q.type === 'retest') {
-        const res = runMany(datas, [{ id: 'x', model: q.bot.model, g: q.bot.g }], { costs: cfg.costs, shouldStop: () => stop });
+        const one = [{ id: 'x', model: q.bot.model, g: q.bot.g }];
+        const res = runMany(datas, one, { costs: cfg.costs, shouldStop: () => stop });
         if (!res) continue;
-        const j = judge(datas, q.bot, { trades: res.get('x') }, { trials: q.trials ?? 200, costs: cfg.costs, shouldStop: () => stop });
+        // the pattern's occurrences on the newest data: how often it repeats there and how it resolves
+        const occ = scanMany(datas, one, { shouldStop: () => stop })?.get('x') ?? null;
+        const w = windows(datas);
+        const card = occ ? cardOf(datas, occ, q.bot.g, q.bot.model, q.bot.style ?? 'scalp', { costs: cfg.costs, t0: w.tFrom, t1: w.tSplit }) : null;
+        const j = judge(datas, q.bot, { trades: res.get('x') }, { trials: q.trials ?? 200, costs: cfg.costs, shouldStop: () => stop, pattern: occ ? { occ, card } : null });
         post({ type: 'retested', reqId: q.reqId, id: q.bot.id, stage: j.stage, report: j.report, trades: res.get('x').slice(-200) });
       }
     } catch (err) {

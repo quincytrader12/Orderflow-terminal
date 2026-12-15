@@ -120,9 +120,9 @@ export function fixGenes(g, style) {
 }
 
 /** a neighbour: `n` genes moved one step along their lists (or re-drawn, for unordered choices) */
-export function mutate(g, model, style, r = Math.random, n = 1) {
+export function mutate(g, model, style, r = Math.random, n = 1, skip = null) {
   const sp = geneSpace(model, style);
-  const keys = Object.keys(sp).filter((k) => sp[k].length > 1);
+  const keys = Object.keys(sp).filter((k) => sp[k].length > 1 && !skip?.has(k));
   const out = { ...g };
   for (let x = 0; x < n; x++) {
     const k = pick(keys, r);
@@ -169,14 +169,25 @@ export class Bot {
     this.st = {};
   }
 
+  /**
+   * The pattern itself on this bar, before any gate (session, bias, news, weekend) and before the
+   * execution (stop padding, target, reward, hold): { dir, type, entry, stop, target, far, hold, why } or null.
+   * The pattern lab records these to measure how often a sequence repeats and how it resolves.
+   */
+  setup(e) {
+    const ev = e.ev;
+    if (!ev || !Number.isFinite(e.atr) || e.s.c.length < 30) return null;
+    const fn = DECIDE[this.model];
+    return fn ? fn(e, this.g, this.st, ev) : null;
+  }
+
   /** the order for this bar, or null. `e` is the engine (it has just closed a bar). */
   decide(e) {
     const g = this.g;
     const ev = e.ev;
     if (!ev || !Number.isFinite(e.atr) || e.s.c.length < 30) return null;
     if (!g.wknd && e.q?.weekend) return null;
-    const fn = DECIDE[this.model];
-    const o = fn ? fn(e, g, this.st, ev) : null;
+    const o = this.setup(e);
     if (!o) return null;
     // models with their own clock (the Silver Bullet hours, the opening ranges, the CRT candles) skip the killzone gene
     if (g.kz !== 'any' && !MODELS[this.model]?.ownTime && !e.inKz(g.kz)) return null;
@@ -205,7 +216,8 @@ function finish(e, g, o) {
   if ((entry - stop) * dir < minRisk) stop = entry - dir * minRisk;
   const risk = (entry - stop) * dir;
   if (!(risk > 0) || risk / entry > 0.03) return null;
-  let target = o.far ? entry + dir * risk * 8 : o.target;
+  // tfix: the pattern lab found a fixed target (liquidity or a multiple of R) better than the model's own
+  let target = g.tfix ? NaN : o.far ? entry + dir * risk * 8 : o.target;
   if (!(target > 0) || (target - entry) * dir <= 0) {
     if (g.tgt === 'liq') {
       const lv = e.liquidity(dir, entry, risk * g.minRR);
@@ -558,7 +570,8 @@ export function describe(model, g) {
   if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
   if (NEWS_WORD[g.news]) out.push(`${NEWS_WORD[g.news]} (±${g.nwin ?? 30}m)`);
-  if (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model)) out.push(g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`);
+  if (g.tfix || (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model))) out.push(`${g.tfix ? 'target (fitted, not the model’s) ' : ''}${g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`}`);
+  if (g.pad) out.push(`stop ${g.pad} ATR past the pattern`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };

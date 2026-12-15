@@ -84,7 +84,8 @@ export const CONFIRM = {
 /**
  * A bot reaches paper as soon as it shows signs of life: it passed parameter optimisation (the breeder's
  * training step). It is dropped only when it no longer passes it: every 6 hours it is re-optimised on the
- * newest data (it and its neighbours), and a paper record that is plainly losing brings that forward.
+ * newest data (its pattern's occurrences found again and the execution fitted again from their statistics),
+ * and a paper record that is plainly losing brings that forward.
  */
 export const PAPER_FROM = 'trained';
 /** a paper record this poor asks for a re-optimisation now rather than at the next 6-hour round */
@@ -849,10 +850,11 @@ export class ForgeDesk {
     const d = this.deployed.find((x) => x.id === id);
     if (!d || !res) return;
     d.lastRetune = { at: this.now(), changed: res.changed, before: res.before, after: res.after, passes: res.passes !== false };
+    if (res.card) d.patternNow = res.card;
     const why = d.reoptWhy;
     d.reoptWhy = null;
     if (res.passes === false) {
-      const best = res.best ? ` (best of it and its neighbours: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
+      const best = res.best ? ` (best after re-fitting the execution to its pattern's newest statistics: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
       // yours, pinned or live: never dropped by the desk — you decide
       if (d.by !== 'auto' || d.pinned || d.mode === 'live') {
         d.failedOpt = { at: this.now(), why: `failed re-optimisation on the newest data${best}` };
@@ -874,7 +876,7 @@ export class ForgeDesk {
     d.g = res.g;
     d.key = this.keyOf(d.model, d.g);
     d.name = botName(d.model, d.g);
-    d.params.push({ at: this.now(), g: res.g, why: `re-tuned: ${fmtR(res.before?.rec)} → ${fmtR(res.after?.rec)} R a trade on the last 3 weeks`, from: changes(old, res.g) });
+    d.params.push({ at: this.now(), g: res.g, why: `execution re-fitted from the pattern's newest statistics: ${fmtR(res.before?.rec)} → ${fmtR(res.after?.rec)} R a trade on the last 3 weeks`, from: changes(old, res.g) });
     if (d.params.length > 20) d.params.splice(1, d.params.length - 20);
     d.settledAt = this.now();
     this.attach(d);
@@ -1257,6 +1259,7 @@ export class ForgeDesk {
         stageNow: d.stageNow ?? null,
         test: d.report ?? null,
         testNow: d.reportNow ?? null,
+        pattern: d.patternNow ?? d.reportNow?.pattern ?? d.report?.pattern ?? null,
         at: d.at,
         by: d.by,
         mode: d.mode,
@@ -1311,5 +1314,5 @@ export function changes(a, b) {
 export function slimReport(r) {
   if (!r) return null;
   const s = (x) => (x ? { trades: x.trades, avgR: x.avgR, winRate: x.winRate, pf: x.pf, t: x.t, perDay: x.perDay, maxDD: x.maxDD, sumR: x.sumR, holdMin: x.holdMin } : null);
-  return { is: s(r.is), oos: s(r.oos), all: s(r.all), thirds: r.thirds, mcDD: r.mcDD, costs: r.costs, random: r.random, nudge: r.nudge, plateau: r.plateau, wf: r.wf, pbo: r.pbo, dsr: r.dsr, neighbours: r.neighbours };
+  return { is: s(r.is), oos: s(r.oos), all: s(r.all), thirds: r.thirds, mcDD: r.mcDD, costs: r.costs, random: r.random, nudge: r.nudge, nudgeOf: r.nudgeOf, plateau: r.plateau, pattern: r.pattern ?? null, wf: r.wf, pbo: r.pbo, dsr: r.dsr, neighbours: r.neighbours };
 }

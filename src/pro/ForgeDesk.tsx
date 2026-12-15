@@ -1,12 +1,12 @@
 // The Bot Forge: bots built from Candle Range Theory, ICT (2022 model, Silver Bullet, Power of Three,
 // OTE, breakers, iFVG, turtle soup, SMT), Smart Money Concepts and Daye's Quarterly Theory, bred on
 // months of 1-minute history across a basket of coins, taken through an eight-step gauntlet (held-out
-// data, steadiness, dearer costs, random bots, nudged parameters, walk-forward + PBO + deflated Sharpe),
+// data, steadiness, dearer costs, random bots at the same time of day, the pattern repeating out of sample, walk-forward + PBO + deflated Sharpe),
 // then trained on paper on Hyperliquid's live minutes — the twelve strongest, on charts like the HFT
 // desk's. A bot whose paper record confirms its test is offered to you on Telegram; it goes live only
 // when you set it live AND arm the Forge.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { desktop, type ForgeBot, type ForgeCand, type ForgeCfg, type ForgeGate, type ForgeReport, type ForgeStats, type ForgeView, type HftChart } from "../desktop/bridge";
+import { desktop, type ForgeBot, type ForgeCand, type ForgeCfg, type ForgeGate, type ForgePattern, type ForgeReport, type ForgeStats, type ForgeView, type HftChart } from "../desktop/bridge";
 import { Popover } from "../ui/controls";
 import { StrategyCharts, type ChartSource } from "./HftCharts";
 import { MemGauge } from "./MemGauge";
@@ -136,7 +136,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       <MemGauge />
       {explain && (
         <p className="muted hft-explain">
-          Each bot is one of 57 trade models from five schools — ICT (2022 model, Silver Bullet, Power of Three, the Judas swing in Asia, London and New York, OTE, breakers and unicorns, inversion gaps, turtle soup and Raschke's turtle soup, SMT, the first presented FVG, opening-range raids and the Venom model, macros, the market maker buy and sell models, CBDR deviations, weekly profiles, One Shot One Kill, the London close reversal, the PM session and last-hour models, IPDA 20 / 40 / 60-day ranges, average daily range exhaustion, balanced price ranges, propulsion blocks, liquidity voids, CME opening gaps, short-, intermediate- and long-term highs and lows, standard-deviation projections of the shift), SMC (two-level swing and internal structure with BOS and CHoCH, protected and weak highs and lows, order blocks with inducement, continuation from the extreme, change of character at extreme and decisional blocks, mitigation blocks, quasimodo, SR flips, supply and demand, Wyckoff springs and last points of support, rejection blocks), CRT (the range candle at any timeframe with body or wick closes, the 50% filter, double purges and mother candles, the 1 am / 5 am / 9 am models, the Judas inside the candle, daily and weekly CRT, the Monday model), Quarterly Theory (90-minute, session, daily, weekly and monthly cycles with true opens, the AMDX and XAMD sequences, the Q4 reversal, precision swing points and the SMT between quarters against a correlated coin), and opening ranges (the classic ORB on every session open and the Asian range, its failed breakout, the Initial Balance, Dalton's open types, the first-candle ORB, intraday momentum, Crabel and Williams volatility breakouts with NR4 / NR7 days, Fisher's ACD) — with its own timeframes, killzone, bias filter, news filter, stop and target. The news filter keeps a bot out of new trades around scheduled events — FOMC decisions only, high-impact US news, or high-impact news in the major currencies — read from ForexFactory's weekly calendar and the Federal Reserve's meeting calendar. The breeder tries thousands, each on several coins at once with the same settings. Any bot that shows signs of life — it passed parameter optimisation — goes straight on paper on Hyperliquid's live minutes with the same code, while the rest of the gauntlet keeps scoring it: profit on data it never saw, steady across the months, still positive at worse fills, better than random entries, its neighbours in profit too, and — for the last step — a walk-forward test, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. It is dropped only if it stops passing parameter optimisation on the newest data. A bot is offered to you for live only when its paper record confirms its test.
+          Each bot is one of 57 trade models from five schools — ICT (2022 model, Silver Bullet, Power of Three, the Judas swing in Asia, London and New York, OTE, breakers and unicorns, inversion gaps, turtle soup and Raschke's turtle soup, SMT, the first presented FVG, opening-range raids and the Venom model, macros, the market maker buy and sell models, CBDR deviations, weekly profiles, One Shot One Kill, the London close reversal, the PM session and last-hour models, IPDA 20 / 40 / 60-day ranges, average daily range exhaustion, balanced price ranges, propulsion blocks, liquidity voids, CME opening gaps, short-, intermediate- and long-term highs and lows, standard-deviation projections of the shift), SMC (two-level swing and internal structure with BOS and CHoCH, protected and weak highs and lows, order blocks with inducement, continuation from the extreme, change of character at extreme and decisional blocks, mitigation blocks, quasimodo, SR flips, supply and demand, Wyckoff springs and last points of support, rejection blocks), CRT (the range candle at any timeframe with body or wick closes, the 50% filter, double purges and mother candles, the 1 am / 5 am / 9 am models, the Judas inside the candle, daily and weekly CRT, the Monday model), Quarterly Theory (90-minute, session, daily, weekly and monthly cycles with true opens, the AMDX and XAMD sequences, the Q4 reversal, precision swing points and the SMT between quarters against a correlated coin), and opening ranges (the classic ORB on every session open and the Asian range, its failed breakout, the Initial Balance, Dalton's open types, the first-candle ORB, intraday momentum, Crabel and Williams volatility breakouts with NR4 / NR7 days, Fisher's ACD) . A bot is a pattern the market repeats, not an indicator to be nudged: the breeder breeds the pattern (the model's own choices and its timeframes), and the pattern lab finds every time it occurred, measures how often it repeats and how it resolved — how far price ran its way before the invalidation, how deep it went against it first, how often it reached 1, 2, 3 R — and fits the execution from those statistics: the stop past the pattern's invalidation, the target the hit rates pay best for (the model's own, the next liquidity or a multiple of R), the hold, the breakeven, and the conditions it resolves best under (sessions, bias, news, weekends), always at the centre of a plateau of neighbouring choices. The news filter keeps a bot out of new trades around scheduled events — FOMC decisions only, high-impact US news, or high-impact news in the major currencies — read from ForexFactory's weekly calendar and the Federal Reserve's meeting calendar. The breeder tries thousands, each on several coins at once with the same settings. Any bot that shows signs of life — it passed parameter optimisation — goes straight on paper on Hyperliquid's live minutes with the same code, while the rest of the gauntlet keeps scoring it: profit on data it never saw, steady across the months, still positive at worse fills, better than random entries at the same time of day, the pattern still repeating and still paying on the held-out data with its neighbouring brackets in profit too, and — for the last step — a walk-forward test that fits the execution again on each fold, a low probability of overfitting and a deflated Sharpe that allows for how many were tried. It is dropped only if it stops passing parameter optimisation on the newest data. A bot is offered to you for live only when its paper record confirms its test.
         </p>
       )}
       <NewsLine n={s.news} />
@@ -163,7 +163,7 @@ export function ForgeDesk({ explain }: { explain: boolean }) {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Every bot that shows signs of life — it passed parameter optimisation (“${stageName("trained")}”) — goes on paper by itself, up to ${s.cfg.paperN} at once (at most ${s.cfg.perModel} of one model); the rest of the gauntlet keeps scoring it while it trades. A bot is dropped only when it no longer passes parameter optimisation: every 6 hours it and its neighbours are re-optimised on the newest data (sooner if its paper record is plainly losing), and it keeps the best settings that still pass — or leaves if none do. A stronger newcomer never pushes one out; pinned bots, yours and live ones are never dropped by the desk. Confirmed = its test reaches “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ paper trades over ${s.confirm.scalp.hours}+ hours (intraday ${s.confirm.intraday.trades} over ${s.confirm.intraday.hours} h), profit factor ≥ ${s.confirm.pf}, t ≥ ${s.confirm.t}, at least half its tested edge, parameters settled — then a Telegram message. Nothing goes live by itself.`
+          ? `Every bot that shows signs of life — it passed parameter optimisation (“${stageName("trained")}”) — goes on paper by itself, up to ${s.cfg.paperN} at once (at most ${s.cfg.perModel} of one model); the rest of the gauntlet keeps scoring it while it trades. A bot is dropped only when it no longer passes parameter optimisation: every 6 hours its pattern's occurrences are found again on the newest data and the execution re-fitted from their statistics (sooner if its paper record is plainly losing); it keeps the execution that still passes — or leaves if none does. A stronger newcomer never pushes one out; pinned bots, yours and live ones are never dropped by the desk. Confirmed = its test reaches “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ paper trades over ${s.confirm.scalp.hours}+ hours (intraday ${s.confirm.intraday.trades} over ${s.confirm.intraday.hours} h), profit factor ≥ ${s.confirm.pf}, t ≥ ${s.confirm.t}, at least half its tested edge, parameters settled — then a Telegram message. Nothing goes live by itself.`
           : "Automatic paper trading is off (Forge settings): put bots on paper yourself from the list above."}
       </div>
       {!s.deployed.length ? (
@@ -206,12 +206,12 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
   const counts = s.stages.map((_st, i) => (i === 0 ? tested : s.cands.filter((c) => stageIdx(c.stage) >= i).length));
   const plain: Record<string, string> = {
     bred: "every bot the breeder ran over the history",
-    trained: "parameter optimisation: in profit on the first 70% (enough trades, profit factor ≥ 1.15, t ≥ 1), weighted by how evenly over months and coins — passing it puts the bot on paper",
+    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold, breakeven) and conditions (sessions, bias, news) fitted from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — passing it puts the bot on paper",
     holdout: "still in profit on the last 30% it never saw",
     steady: "every third of the history positive; still positive without its best day",
     costs: "still positive at three times the slippage and a dearer taker fee",
-    random: "beats at least 75 of 100 random bots with the same coins, hold and number of trades",
-    nudge: "4 or more of 6 nudged copies still in profit (a plateau, not a spike)",
+    random: "beats at least 75 of 100 random bots entering on other days at the same time of day, with the same coins, brackets and number of trades",
+    nudge: "the pattern keeps repeating on the last 30% (at least half as often a week), its instances there are still in profit, and two thirds of the neighbouring brackets are too",
     proof: "walk-forward efficiency ≥ 0.4, probability of overfitting ≤ 35%, deflated Sharpe ≥ 90%",
   };
   const top = Math.max(1, counts[0] ?? 1);
@@ -333,7 +333,7 @@ function CandTable({ s, sel, onSel, stageIdx, stageName }: { s: ForgeView; sel: 
     ["all", "All", s.cands.length],
     ["scalp", "Scalpers", s.cands.filter((c) => c.style === "scalp").length],
     ["intraday", "Intraday", s.cands.filter((c) => c.style === "intraday").length],
-    ["proven", "Plateau +", s.cands.filter(proven).length],
+    ["proven", "Repeats +", s.cands.filter(proven).length],
     ["paper", "On paper", s.cands.filter((c) => c.onPaper).length],
   ];
   return (
@@ -485,12 +485,115 @@ function proofWords(r: ForgeReport | null) {
   if (r.thirds?.length) out.push(`thirds ${r.thirds.map((x) => sR(x, 1)).join(" / ")} R`);
   if (r.costs) out.push(`at dearer costs ${sR(r.costs.avgR)} R a trade`);
   if (r.random !== undefined && r.random !== null) out.push(`beat ${r.random} of 100 random bots`);
-  if (r.nudge !== undefined && r.nudge !== null) out.push(`${r.nudge} of 6 nudged copies in profit`);
+  if (r.pattern?.repeat) out.push(`repeats ${f(r.pattern.repeat.is, 1)} → ${f(r.pattern.repeat.oos, 1)} a week out of sample, ${sR(r.pattern.oosEdge)} R an instance there`);
+  if (r.nudge !== undefined && r.nudge !== null) out.push(r.pattern ? `${r.nudge} of ${r.nudgeOf ?? 6} neighbouring brackets in profit` : `${r.nudge} of 6 nudged copies in profit`);
   if (r.wf) out.push(`walk-forward ${r.wf.folds} folds, ${sR(r.wf.oosAvgR)} R a trade out of sample, efficiency ${f(r.wf.wfe, 2)}`);
   if (r.pbo !== undefined && r.pbo !== null) out.push(`probability of overfitting ${pc(r.pbo)}`);
   if (r.dsr !== undefined && r.dsr !== null) out.push(`deflated Sharpe ${pc(r.dsr)}`);
   if (r.mcDD !== undefined && Number.isFinite(r.mcDD)) out.push(`Monte Carlo drawdown ${f(r.mcDD, 1)} R (95%)`);
   return out.join(" · ");
+}
+
+const KZ_NAME: Record<string, string> = { any: "Any time", london: "London", ny: "New York", londonNy: "London + NY", pm: "NY PM", all: "Killzones", noLunch: "No NY lunch" };
+const BIAS_NAME: Record<string, string> = { none: "No bias", htf: "HTF bias", day: "Daily bias", open: "Midnight open", trend: "With trend", moDisc: "Midnight-open discount", toTrend: "Stacked true opens", toDisc: "True-open discount" };
+
+/** the pattern lab's statistics: how often the pattern repeats, how it resolves, where it works best */
+function PatternCard({ p }: { p: ForgePattern }) {
+  const ctx = (rows: { id: string; n: number; avgR: number | null }[]) =>
+    rows
+      .filter((x) => x.n >= 5 && x.avgR !== null)
+      .sort((a, b) => (b.avgR ?? 0) - (a.avgR ?? 0))
+      .slice(0, 5);
+  const kz = ctx(p.kz);
+  const bias = ctx(p.bias);
+  const cells: [string, string, string, string][] = [
+    ["Instances", p.n.toLocaleString("en-US"), "", "independent occurrences on the training window (a pattern still standing on the next bars is the same one)"],
+    ["A week", f(p.perWeek, 1), "", "how often it repeats"],
+    ["Weeks present", pc(p.weeks), "", "share of weeks it showed up in at least once"],
+    ["Filled", pc(p.fill), "", "share of instances whose entry filled"],
+    ["Long", pc(p.long), "", "share of instances that were longs"],
+    ["Edge per instance", `${sR(p.exp.avgR)} R`, tone(p.exp.avgR ?? 0), "every instance traded with the fitted execution, after fees and slippage"],
+    ["Win rate", pc(p.exp.winRate), "", ""],
+    ["Months in profit", `${p.months.up} / ${p.months.of}`, "", ""],
+  ];
+  if (p.repeat) cells.push(["A week, held out", f(p.repeat.oos, 1), p.repeat.oos >= 0.5 * p.repeat.is ? "up" : "down", `how often it repeated on the held-out 30% (${f(p.repeat.is, 1)} a week in training)`]);
+  if (p.oosEdge !== undefined) cells.push(["Edge, held out", `${sR(p.oosEdge)} R`, tone(p.oosEdge ?? 0), `${p.oosN ?? 0} instances on the held-out 30%`]);
+  const cols = Math.ceil(cells.length / 2);
+  return (
+    <div className="forge-pat" data-forge-pattern>
+      <div className="forge-pat-h">Pattern statistics</div>
+      <div className="hft-book forge-pat-kpi" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
+        {cells.map(([k, v, c, t], i) => (
+          <div key={k} title={t} className={`${i >= cols ? "r2" : ""}${(i + 1) % cols === 0 ? " end" : ""}`}>
+            <span>{k}</span>
+            <b className={c}>{v}</b>
+          </div>
+        ))}
+      </div>
+      <div className="forge-pat-row">
+        <div className="forge-pat-hits" title="share of filled instances that reached each multiple of the stop before the stop (no costs), within the hold">
+          <span className="forge-pat-k">Reached before the stop</span>
+          {p.hit.map(([k, v], i) => (
+            <div key={k} className="forge-pat-hit">
+              <i className="mono">{k}R</i>
+              <span className="forge-pat-bar">
+                <span style={{ width: `${Math.round((v ?? 0) * 100)}%` }} />
+                {p.oosHit?.[i]?.[1] !== undefined && p.oosHit?.[i]?.[1] !== null && <em style={{ left: `${Math.round((p.oosHit[i][1] ?? 0) * 100)}%` }} title="out of sample" />}
+              </span>
+              <b className="mono">{pc(v)}</b>
+            </div>
+          ))}
+        </div>
+        <div className="forge-pat-side">
+          <div>
+            <span className="forge-pat-k">Run in its favour (R)</span>
+            <b className="mono">{p.mfe.map((x) => f(x, 2)).join(" · ")}</b>
+            <i className="muted">quartiles, before the stop</i>
+          </div>
+          <div>
+            <span className="forge-pat-k">Against it before 1 R</span>
+            <b className="mono">
+              {f(p.mae1, 2)} R · {f(p.mae1hi, 2)} R
+            </b>
+            <i className="muted">median · 80% of winners</i>
+          </div>
+          <div>
+            <span className="forge-pat-k">Time to 1 R</span>
+            <b className="mono">{p.to1 === null ? "—" : `${Math.round(p.to1)} min`}</b>
+            <i className="muted">median</i>
+          </div>
+        </div>
+      </div>
+      {(kz.length > 0 || bias.length > 0) && (
+        <div className="forge-pat-ctx">
+          {kz.length > 0 && (
+            <div>
+              <span className="forge-pat-k">By session</span>
+              <div className="forge-pat-chips">
+                {kz.map((x) => (
+                  <span key={x.id} className="forge-pat-chip">
+                    {KZ_NAME[x.id] ?? x.id} <b className={`mono ${tone(x.avgR ?? 0)}`}>{sR(x.avgR)}</b> <i className="mono">n {x.n}</i>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          {bias.length > 0 && (
+            <div>
+              <span className="forge-pat-k">By bias</span>
+              <div className="forge-pat-chips">
+                {bias.map((x) => (
+                  <span key={x.id} className="forge-pat-chip">
+                    {BIAS_NAME[x.id] ?? x.id} <b className={`mono ${tone(x.avgR ?? 0)}`}>{sR(x.avgR)}</b> <i className="mono">n {x.n}</i>
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function CandDetail({ c, s, busy, onDeploy, stageName }: { c: ForgeCand; s: ForgeView; busy: boolean; onDeploy: () => void; stageName: (id: string) => string }) {
@@ -511,6 +614,7 @@ function CandDetail({ c, s, busy, onDeploy, stageName }: { c: ForgeCand; s: Forg
         Reached <b>{stageName(c.stage)}</b> · trades {c.coins.join(", ")} with the same settings · found {ago(c.found)}.
       </p>
       {c.test && <p className="muted">{proofWords(c.test)}</p>}
+      {c.test?.pattern && <PatternCard p={c.test.pattern} />}
       {c.test && <StatTable r={c.test} />}
     </div>
   );
@@ -631,6 +735,7 @@ function BotInfo({ d, stageName, onClose }: { d: ForgeBot; stageName: (id: strin
         {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · trades {d.coins.join(", ")}
       </p>
       {r && <p className="muted">{proofWords(r)}</p>}
+      {(d.pattern ?? r?.pattern) && <PatternCard p={(d.pattern ?? r?.pattern)!} />}
       {r && <StatTable r={r} />}
       {d.live && (
         <p>
