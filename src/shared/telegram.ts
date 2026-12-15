@@ -17,14 +17,38 @@ function checkToken(token: string) {
 
 export async function tgApi<T = any>(token: string, method: string, params: Record<string, unknown> = {}, fetchImpl: FetchLike = fetch): Promise<T> {
   checkToken(token);
-  const res = await fetchImpl(`https://api.telegram.org/bot${token}/${method}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
-  });
-  const j = await res.json();
-  if (!j.ok) throw new Error(j.description ?? `Telegram ${method} failed`);
-  return j.result as T;
+  // "Too many requests" (Telegram's flood limit, after a burst of messages) is waited out, and a dropped connection
+  // tried again, before it counts as a failure
+  for (let attempt = 0; ; attempt++) {
+    let j: { ok: boolean; result?: T; description?: string; error_code?: number; parameters?: { retry_after?: number } };
+    try {
+      const res = await fetchImpl(`https://api.telegram.org/bot${token}/${method}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      });
+      j = await res.json();
+    } catch (e) {
+      if (attempt < 2 && /^(send|edit)/.test(method)) {
+        await tgSleep(attempt ? 10_000 : 3000);
+        continue;
+      }
+      throw e;
+    }
+    if (j.ok) return j.result as T;
+    const wait = j.error_code === 429 ? Math.min(60, Number(j.parameters?.retry_after ?? 5)) : 0;
+    if (wait && attempt < 3) {
+      await tgSleep(wait * 1000 + 250);
+      continue;
+    }
+    throw new Error(j.description ?? `Telegram ${method} failed`);
+  }
+}
+
+/** how long a retry waits (tests make it instant) */
+export let tgSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+export function setTgSleep(fn: (ms: number) => Promise<void>) {
+  tgSleep = fn;
 }
 
 export async function tgMe(token: string, fetchImpl?: FetchLike) {

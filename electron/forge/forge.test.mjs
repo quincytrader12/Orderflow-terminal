@@ -276,7 +276,7 @@ describe('Bot Forge desk', () => {
     expect(fd.cfg.gate.riskUsd).toBe(1);
     expect(fd.cfg.gate.maxOpen).toBe(12);
     expect(fd.cfg.basket.scalp).toEqual(['BTC', 'ETH']);
-    expect(fd.cfg.pace).toBe('balanced');
+    expect(fd.cfg.pace).toBe('full');
     fd.stop();
   });
 
@@ -327,7 +327,7 @@ describe('Bot Forge history', () => {
     return worst;
   };
 
-  it('starts on Hyperliquid\'s newest days and fills the older ones in behind from an exchange the US can reach', async () => {
+  it('loads from the exchanges in reach, several coins at once, Hyperliquid only as the last resort', async () => {
     let now = Date.UTC(2026, 6, 14, 12, 0);
     const ccxt = usCcxt(() => now);
     const { fd, dir } = desk({ ccxt, now: () => now });
@@ -342,16 +342,33 @@ describe('Bot Forge history', () => {
       expect(fd.history.coins[coin].state).toBe('ok');
       expect(fd.history.coins[coin].backDone).toBe(true);
     }
-    // Hyperliquid first for every coin, then the backfill
-    expect(ccxt.calls.slice(0, 2)).toEqual(['hyperliquid', 'hyperliquid']);
-    expect(ccxt.calls).toContain('coinbase');
-    // the next round asks for the newest minutes only
+    // a blocked exchange is asked by the first wave of coins only, not on every block; Hyperliquid not at all
+    expect(ccxt.calls.filter((c) => c === 'binance').length).toBeLessThanOrEqual(3);
+    expect(ccxt.calls).not.toContain('hyperliquid');
+    expect(fd.history.coins.BTC.src).toBe('coinbase BTC/USD');
+    // the next round asks for the newest minutes only, straight from the exchange that answered
     ccxt.calls.length = 0;
     now += 30 * MIN;
     fd.history.coins.BTC.at = 0;
     fd.history.coins.ETH.at = 0;
     await fd.topUp();
-    expect(ccxt.calls).toEqual(['hyperliquid', 'hyperliquid']);
+    expect(ccxt.calls).toEqual(['coinbase', 'coinbase']);
+    fd.stop();
+  });
+
+  it('with no other exchange in reach, Hyperliquid\'s newest days still start the breeder', async () => {
+    const now = Date.UTC(2026, 6, 14, 12, 0);
+    const ccxt = usCcxt(() => now);
+    const real = ccxt.history;
+    ccxt.history = async (id, ...a) => (id === 'coinbase' ? Promise.reject(new Error('fetch failed')) : real(id, ...a));
+    const { fd, dir } = desk({ ccxt, now: () => now });
+    fd.cfg.days = 12;
+    fd.cfg.basket = { scalp: ['BTC'], intraday: ['BTC'] };
+    fd.history.pauseMs = 0;
+    await fd.topUp();
+    const rows = readRows(barsFile(join(dir, 'bars'), 'BTC'));
+    expect(rows.length / 6).toBeGreaterThan(3 * 1440);
+    expect(fd.history.coins.BTC.state).toBe('ok');
     fd.stop();
   });
 

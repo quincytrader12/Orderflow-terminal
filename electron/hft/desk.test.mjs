@@ -898,6 +898,24 @@ describe('the breeder pace', () => {
     void desk.stop();
     void again.stop();
   });
+
+  it('the Bot Forge comes first: a step back while it breeds, gentle when memory runs short', () => {
+    let breeding = false;
+    const { desk } = mkDesk({ cores: () => 8, forgeBreeding: () => breeding });
+    expect(desk.breedPace()).toBe('full');
+    breeding = true;
+    expect(desk.breedPace()).toBe('balanced');
+    desk.govern({ pace: 'gentle' });
+    expect(desk.breedPace()).toBe('gentle');
+    desk.govern({ pace: null });
+    breeding = false;
+    expect(desk.breedPace()).toBe('full');
+    // a slower pace you chose stays as slow
+    desk.setConfig({ pace: 'gentle' });
+    breeding = true;
+    expect(desk.breedPace()).toBe('gentle');
+    void desk.stop();
+  });
 });
 
 describe('the tests follow the live fills', () => {

@@ -6,7 +6,7 @@ import { desktop, type MemState } from "../desktop/bridge";
 
 const gb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.round(b / 1e6)} MB`);
 const NAMES: Record<string, string> = { core: "Core", hft: "HFT breeder", forge: "Forge breeder", windows: "Windows" };
-const LEVEL_WORD: Record<string, string> = { plenty: "Plenty", tight: "Tight", critical: "Critical" };
+const LEVEL_WORD: Record<string, string> = { plenty: "Plenty", snug: "Snug", tight: "Tight", critical: "Critical" };
 
 export function useMem(every = 5000): MemState | null {
   const [m, setM] = useState<MemState | null>(null);

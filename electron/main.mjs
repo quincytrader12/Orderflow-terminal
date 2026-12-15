@@ -24,12 +24,15 @@ import { DepositVerifier, proofAmount, proofSol } from './depositProof.mjs';
 import { DEFAULT_RPC, recentActivity, SOL_MINT, tokenInfo, walletBalances } from '../src/shared/solana.ts';
 import { TelegramCommands, tgDetectChat, tgMe, tgSendKeyboard as rawKeyboard, tgSendLong as rawLong, tgSendPhoto as rawPhoto } from '../src/shared/telegram.ts';
 import { Delivery } from './care/delivery.mjs';
+import { Outbox } from './care/outbox.mjs';
 
 /** every Telegram message, recorded: did it arrive? (care/delivery.mjs) */
 const delivery = new Delivery();
-const tgSendLong = (token, chat, html) => delivery.track(html, () => rawLong(token, chat, html));
-const tgSendPhoto = (token, chat, png, caption) => delivery.track(caption, () => rawPhoto(token, chat, png, caption));
-const tgSendKeyboard = (token, chat, html, keyboard) => delivery.track(html, () => rawKeyboard(token, chat, html, keyboard));
+// one queue, about a message a second: a burst of cards never trips Telegram's flood limit (care/outbox.mjs)
+const outbox = new Outbox();
+const tgSendLong = (token, chat, html) => outbox.send(() => delivery.track(html, () => rawLong(token, chat, html)));
+const tgSendPhoto = (token, chat, png, caption) => outbox.send(() => delivery.track(caption, () => rawPhoto(token, chat, png, caption)));
+const tgSendKeyboard = (token, chat, html, keyboard) => outbox.send(() => delivery.track(html, () => rawKeyboard(token, chat, html, keyboard)));
 import { parseSearch, searchUrl } from '../src/shared/xapi.ts';
 import { AttemptGate, isLedgerRecord, ledgerMatches, makeLedger, PUBLIC_CHANNELS } from '../src/shared/ledger.ts';
 import { createHash, randomBytes } from 'node:crypto';
@@ -1136,7 +1139,7 @@ function registerIpc() {
       level: g.level,
       why: g.why,
       forge: { state: forge?.worker ? (forge.pausedBy ? 'paused' : forge.workerPace === 'gentle' ? 'gentle' : 'running') : 'off' },
-      hft: { state: hft?.worker ? 'running' : 'off' },
+      hft: { state: hft?.worker ? (hft.breedPace?.() === 'gentle' ? 'gentle' : 'running') : 'off' },
       parts: memSplit({ mainRss, renderers, gpu, heaps: { hft: hftHeap, forge: forgeHeap } }),
     };
   });
@@ -2205,6 +2208,8 @@ app.whenReady().then(async () => {
               },
               log,
               makeWorker: () => new Worker(hftWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 384 } }),
+              // the Bot Forge comes first: while its breeder runs, the HFT breeder takes a smaller share of the processor
+              forgeBreeding: () => !!forge?.worker && !forge.pausedBy && !/^loading candles/.test(forge.workerNote ?? ''),
               swarmHolds: (coin) => (cswarm?.mode === 'live' && !!cswarm.openOn(coin)) || !!forge?.live.holds(coin),
               secretOf: () => cswarm?.secretId ?? '',
               // live HFT trades go to the trade journal (paper ones would be thousands a day: they stay on the desk)
@@ -2232,7 +2237,7 @@ app.whenReady().then(async () => {
           } catch (e) {
             log('warn', 'HFT desk failed to start', e);
           }
-        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 4000);
+        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 6000);
       // the Bot Forge: its candles, its breeder thread, the twelve strongest bots on paper on Hyperliquid;
       // real orders only for the bots you set live, while you have armed it
       if (process.env.NOVUS_NO_FORGE !== '1')
@@ -2245,7 +2250,7 @@ app.whenReady().then(async () => {
                 for (const w of BrowserWindow.getAllWindows()) if (!w.webContents.isDestroyed()) w.webContents.send(`forge:${ch}`, payload);
               },
               log,
-              makeWorker: () => new Worker(forgeWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 320 } }),
+              makeWorker: () => new Worker(forgeWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 448 } }),
               // Hyperliquid keeps one position a coin: the Forge keeps off what the HFT desk or the swarm holds live
               othersHold: (coin) => !!hft?.holdsLive?.(coin) || (cswarm?.mode === 'live' && !!cswarm.openOn(coin)),
               secretOf: () => cswarm?.secretId ?? '',
@@ -2273,13 +2278,15 @@ app.whenReady().then(async () => {
           } catch (e) {
             log('warn', 'Bot Forge failed to start', e);
           }
-        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 6000);
+        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 3000);
       // the memory governor: the HFT desk and the Forge share the computer (memGov.mjs)
       const gov = setInterval(() => {
         try {
           const g = memGovern({ free: freemem(), total: totalmem() }, memGov.st);
           const was = memGov.last?.forge;
           memGov = { st: g.st, last: g };
+          // the HFT breeder steps back first; the Forge's only when memory is really short
+          hft?.govern?.({ pace: g.hft === 'gentle' ? 'gentle' : null });
           forge?.govern({ pace: g.forge === 'gentle' ? 'gentle' : null, pause: g.forge === 'pause' ? g.why : null });
           if (forge && was && was !== g.forge) forge.say(g.forge === 'run' ? `breeder resumed (${g.why})` : g.forge === 'gentle' ? `breeder slowed (${g.why})` : `breeder paused for memory (${g.why})`);
         } catch (e) {

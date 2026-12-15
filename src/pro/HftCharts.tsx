@@ -394,7 +394,7 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
   return (
     <div className="hft-win-body" ref={ref} data-hft-charts>
       <div className="hft-win-main">
-        <div className="hft-win-tool">
+        <div className={`hft-win-tool ${windows.length > 5 ? "many" : ""}`}>
           {windows.map((m) => (
             <button key={m} className={`hft-tf ${m === minutes ? "active" : ""}`} onClick={() => setMinutes(m)} title={`the last ${winName(m)}`}>
               {winName(m)}

@@ -1069,7 +1069,7 @@ export interface CalendarView {
 export interface MemState {
   free: number;
   total: number;
-  level: 'plenty' | 'tight' | 'critical';
+  level: 'plenty' | 'snug' | 'tight' | 'critical';
   why: string;
   forge: { state: string };
   hft: { state: string };

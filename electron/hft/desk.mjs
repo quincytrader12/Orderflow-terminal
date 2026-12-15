@@ -134,7 +134,7 @@ export class HftDesk {
    * @param o.onReady (info) => a strategy's paper record just proved it ready for live (once per strategy; info.keyboard: its buttons)
    * @param o.onTrial (info) => a live trial ended: info.kind 'paused' (with buttons) or 'graduated'
    */
-  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, onDaily = () => {}, cores = () => availableParallelism() }) {
+  constructor({ ccxt, dir, emit = () => {}, log = () => {}, makeWorker = null, now = Date.now, swarmHolds = () => false, secretOf = () => '', onTrade = () => {}, onReady = () => {}, onTrial = () => {}, onDaily = () => {}, cores = () => availableParallelism(), forgeBreeding = () => false }) {
     this.ccxt = ccxt;
     this.dir = dir;
     this.tapeDir = join(dir, 'tape');
@@ -149,6 +149,7 @@ export class HftDesk {
     this.onTrial = onTrial;
     this.onDaily = onDaily;
     this.cores = cores;
+    this.forgeBreeding = forgeBreeding;
     if (!existsSync(this.tapeDir)) mkdirSync(this.tapeDir, { recursive: true });
     const saved = this.load();
     this.cfg = { ...DESK_DEFAULTS, ...(saved.cfg ?? {}), costs: { ...HFT_COSTS, ...(saved.cfg?.costs ?? {}) }, gate: { ...GATE_DEFAULTS, ...(saved.cfg?.gate ?? {}) } };
@@ -1194,8 +1195,17 @@ export class HftDesk {
   // ----- the breeder -----
   /** the pace the breeder runs at now: auto is as much as the computer can give without the screens stuttering */
   breedPace() {
-    if (this.cfg.pace !== 'auto') return this.cfg.pace;
-    return freePace(this.cores());
+    const own = this.cfg.pace !== 'auto' ? this.cfg.pace : freePace(this.cores());
+    // the Bot Forge comes first: while its breeder runs this one takes a step back, and further when memory is short
+    const order = ['gentle', 'balanced', 'full'];
+    let cap = this.forgeBreeding() ? (this.cores() >= 6 ? 'balanced' : 'gentle') : 'full';
+    if (this.govPace === 'gentle') cap = 'gentle';
+    return order[Math.min(order.indexOf(own), order.indexOf(cap))] ?? own;
+  }
+  /** the memory governor's word (memGov.mjs): 'gentle' when memory is getting short */
+  govern({ pace = null } = {}) {
+    this.govPace = pace;
+    this.refreshPace();
   }
   /** the pace changed (a setting): the breeder follows */
   refreshPace() {
@@ -1207,7 +1217,7 @@ export class HftDesk {
   }
   workerCfg() {
     this.sentPace = this.breedPace();
-    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.sentPace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 200e6 };
+    return { dir: this.tapeDir, coins: this.cfg.coins, pace: this.sentPace, breedDays: this.cfg.breedDays, costs: this.cfg.costs, minPerDay: this.cfg.minPerDay, tapeBytes: tapeBudget(), minFreeBytes: 350e6 };
   }
   startBreeder() {
     if (this.worker || !this.makeWorker) return;

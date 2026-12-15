@@ -227,6 +227,17 @@ export function StatusLine() {
   );
 }
 
+/** the reason in a few words (the whole of it is in the tooltip and on the Telegram panel) */
+function shortWhy(why = '') {
+  if (/bot token/i.test(why)) return 'bot token refused (paste a new one in Keys)';
+  if (/cannot find the chat|No chat/i.test(why)) return 'chat not found (detect it on the Telegram panel)';
+  if (/blocked/i.test(why)) return 'the bot is blocked in Telegram (press Unblock)';
+  if (/no longer in that chat/i.test(why)) return 'the bot left the chat';
+  if (/slow down/i.test(why)) return 'Telegram rate limit (it clears by itself)';
+  if (/could not be reached/i.test(why)) return 'api.telegram.org not reachable (internet, firewall or VPN)';
+  return why.length > 70 ? `${why.slice(0, 70)}…` : why || 'see the Telegram panel';
+}
+
 /** Telegram not getting the messages: said here, since the phone cannot say it */
 function TelegramWarning() {
   const [d, setD] = useState<TgDelivery | null>(null);
@@ -248,7 +259,7 @@ function TelegramWarning() {
   if (!d?.failing) return null;
   return (
     <span className="down" title={`${d.lastWhy}\nLast tried: ${d.lastFailWhat}`} data-tg-warning>
-      ⚠ TELEGRAM NOT DELIVERING — see the Telegram panel
+      ⚠ TELEGRAM NOT DELIVERING — {shortWhy(d.lastWhy)}
     </span>
   );
 }

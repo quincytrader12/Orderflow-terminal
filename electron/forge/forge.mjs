@@ -1,9 +1,9 @@
 // The Bot Forge desk: the always-on part of the Forge, in the desktop process.
 //
-//   candles    sixty days of 1-minute history for the basket, kept on disk: Hyperliquid's own newest ~3.5 days
-//              first (the breeder starts on them), the older days filled in behind from Binance, OKX, Bybit
-//              (spot, as the edge finder did), Coinbase or Bitstamp, whichever answers; Hyperliquid's trades
-//              build each new minute live
+//   candles    sixty days of 1-minute history for the basket, kept on disk, from Binance, OKX or Bybit (spot first, as
+//              the edge finder did), Coinbase or Bitstamp — Hyperliquid only as the last resort; every coin's newest
+//              days first, several coins at once (the breeder starts on them), the older days filled in behind;
+//              Hyperliquid's trades build each new minute live
 //   breeder    a thread (forgeWorker.mjs) breeding bots from the ICT, SMC, CRT, Quarterly Theory and opening range models
 //              and taking them through the gauntlet (gauntlet.mjs)
 //   paper      the twelve strongest on paper on Hyperliquid's live minutes — the same engine and the same
@@ -47,8 +47,8 @@ async function defaultFetchText(url) {
 export const FORGE_DEFAULTS = {
   on: true,
   breed: true,
-  /** the breeder's share of a core: 'gentle', 'balanced', 'full' (the memory governor may slow it) */
-  pace: 'balanced',
+  /** the breeder's share of a core: 'gentle', 'balanced', 'full' (the memory governor may slow it); the Forge comes first */
+  pace: 'full',
   styles: ['scalp', 'intraday'],
   /** the coins every bot of a style trades (the same genes on each: a bot must work across markets) */
   basket: { scalp: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE'], intraday: ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'HYPE'] },
@@ -116,6 +116,8 @@ const HISTORY = [
 ];
 /** the backfill goes back in blocks this long, each one joined to the start of the file (a cut-off download never leaves a hole) */
 const BACK_BLOCK = 3 * DAY;
+/** a coin with nothing on disk starts with its newest days (the breeder starts on these; the rest follows behind) */
+const FIRST_DAYS = 4;
 
 const firstRowTime = (file) => {
   try {
@@ -183,6 +185,8 @@ export class ForgeDesk {
       this.cfg.paperN = Math.max(this.cfg.paperN ?? 0, FORGE_DEFAULTS.paperN);
       this.cfg.perModel = Math.max(this.cfg.perModel ?? 0, FORGE_DEFAULTS.perModel);
     }
+    // v3: the Forge comes first — a whole core unless you chose a slower pace yourself
+    if ((s.cfgV ?? 1) < 3 && s.cfg && this.cfg.pace === 'balanced') this.cfg.pace = 'full';
     this.dropped = s.dropped ?? {};
     this.cands = s.cands ?? [];
     this.deployed = s.deployed ?? [];
@@ -247,7 +251,7 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 2,
+        cfgV: 3,
         cfg: this.cfg,
         dropped: this.dropped,
         cands: this.cands,
@@ -363,6 +367,8 @@ export class ForgeDesk {
       pace: this.workerPace ?? this.cfg.pace,
       paused: !!this.pausedBy,
       pausedWhy: this.pausedBy ?? '',
+      // the Forge breeds until the governor pauses it; the HFT breeder steps back long before (memGov.mjs)
+      minFreeBytes: 120e6,
       costs: this.cfg.costs,
     };
   }
@@ -897,19 +903,36 @@ export class ForgeDesk {
   }
 
   /** one block of history from the first source that has the coin (the one that answered last time first) */
+  /**
+   * A coin's minutes from the first exchange that has them (Binance spot first, as the edge finder did), Hyperliquid
+   * only when none does: its big candle requests queue behind every live feed in the app's Hyperliquid budget.
+   * An exchange that cannot be reached from this computer is skipped for a while, for every coin.
+   */
   async fromHistory(coin, H, since, max, stopAt) {
     const key = ([id, sym]) => `${id} ${sym(coin)}`;
-    const order = [...HISTORY].sort((a, b) => (key(b) === H.src) - (key(a) === H.src));
+    const bad = (this.history.bad ??= new Map());
+    const good = this.history.good;
+    const rank = (src) => (key(src) === H.src ? 0 : src[0] === good ? 1 : 2);
+    const order = HISTORY.map((src, i) => [src, i])
+      .filter(([[id]]) => !(bad.get(id) > this.now()))
+      .sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1])
+      .map(([src]) => src);
     let err = null;
-    for (const [id, sym] of order) {
+    for (const src of [...order, ['hyperliquid', hlSymbol]]) {
+      const [id, sym] = src;
+      if (this.now() >= stopAt) break;
       try {
         const got = await this.ccxt.history(id, sym(coin), '1m', since, max, { stopAt });
         if (got.length) {
-          H.src = key([id, sym]);
+          H.src = key(src);
+          if (id !== 'hyperliquid') this.history.good = id;
           return { got, err: null };
         }
       } catch (e) {
-        err = `${id}: ${String(e?.message ?? e)}`;
+        const m = String(e?.message ?? e);
+        err = `${id}: ${m}`;
+        // the exchange itself is out of reach (blocked here, down, too slow): not asked again for 15 minutes
+        if (!/not listed|does not have market|bad symbol/i.test(m)) bad.set(id, this.now() + 15 * MIN);
       }
     }
     return { got: [], err };
@@ -931,86 +954,66 @@ export class ForgeDesk {
   async topUp() {
     if (this.history.busy || this.cfg.on === false) return;
     this.history.busy = true;
-    const pause = (ms = 1500) => new Promise((r) => setTimeout(r, this.history.pauseMs ?? ms));
+    const pause = (ms) => new Promise((r) => setTimeout(r, this.history.pauseMs ?? ms));
+    // a few coins at a time (each exchange keeps its own pace)
+    const pool = async (list, fn, n = 3) => {
+      const q = [...list];
+      await Promise.all(Array.from({ length: Math.min(n, q.length) }, async () => {
+        while (q.length && this.cfg.on !== false) await fn(q.shift());
+      }));
+    };
     try {
       const coins = this.basketCoins();
-      // 1 · the newest minutes of every coin first (Hyperliquid's ~3.5 days arrive in one request each), so the
-      // breeder can start within minutes; the HFT desk's coins are on the same exchange: one coin at a time
-      for (const coin of coins) {
+      // 1 · every coin's newest days (or the gap since the app last ran), several coins at once: the breeder starts on these
+      await pool(coins, async (coin) => {
         const file = barsFile(this.barsDir, coin);
         const last = lastRowTime(file);
         const H = (this.history.coins[coin] ??= { state: 'waiting', rows: 0, error: null, at: 0 });
         if (!H.rows && last > 0) H.rows = Math.floor(statSync(file).size / 48);
-        if (last > this.now() - 20 * MIN && H.at > this.now() - 6 * HOUR) continue;
+        if (last > this.now() - 20 * MIN && H.at > this.now() - 6 * HOUR) return;
         H.state = 'loading';
         this.emit('changed', { what: 'history' });
-        const since = last > 0 ? last + MIN : this.now() - (this.cfg.days + 2) * DAY;
-        let got = [];
-        let err = null;
-        // the app was closed for days: the gap from another exchange first
-        if (last > 0 && this.now() - since > 3 * DAY) {
-          const r = await this.fromHistory(coin, H, since, Math.ceil((this.now() - since) / MIN) + 10, this.now() + 8 * MIN);
-          got = r.got;
-          err = r.err;
-        }
-        // Hyperliquid's own minutes over the newest days (they win over the other exchange's) — not after a cut-off
-        // download, which would leave a gap between the two filled with flat minutes (the next round carries on)
-        if (!got.partial)
-          try {
-            const hl = await this.ccxt.history('hyperliquid', hlSymbol(coin), '1m', Math.max(since, this.now() - 3.4 * DAY), 5000, { stopAt: this.now() + 2 * MIN });
-            got = got.concat(hl);
-          } catch (e) {
-            err = err ?? `hyperliquid: ${String(e?.message ?? e)}`;
-          }
-        // nothing on disk and Hyperliquid did not answer: the whole window from another exchange
-        if (!got.length && last === 0) {
-          const r = await this.fromHistory(coin, H, since, Math.ceil((this.now() - since) / MIN) + 10, this.now() + 8 * MIN);
-          got = r.got;
-          err = r.err ?? err;
-        }
-        if (got.length) this.saveBars(coin, H, got);
-        const ok = got.length > 0 || last > this.now() - 20 * MIN;
+        const since = last > 0 ? Math.max(last + MIN, this.now() - (this.cfg.days + 2) * DAY) : this.now() - FIRST_DAYS * DAY;
+        const r = await this.fromHistory(coin, H, since, Math.ceil((this.now() - since) / MIN) + 10, this.now() + 5 * MIN);
+        if (r.got.length) this.saveBars(coin, H, r.got);
+        const ok = r.got.length > 0 || last > this.now() - 20 * MIN;
         H.state = ok ? 'ok' : 'error';
-        H.error = ok ? null : err;
+        H.error = ok ? null : r.err;
         H.at = this.now();
         this.emit('changed', { what: 'history' });
-        await pause(300);
-      }
-      // 2 · the older history behind it, newest block first, each block ending where the file starts — a download
-      // cut short never leaves a hole, and the breeder's window grows towards the full sixty days as it arrives
-      for (const coin of coins) {
-        if (this.cfg.on === false) break;
-        const file = barsFile(this.barsDir, coin);
+      });
+      // 2 · the older history, one block per coin a round, every coin at once: the coins' spans grow together, so none
+      // drops out of the basket for being shorter; each block ends where the file starts (a cut-off one leaves no hole)
+      const want = this.now() - this.cfg.days * DAY;
+      const stopAt = this.now() + 15 * MIN;
+      const needs = (coin) => {
         const H = this.history.coins[coin];
-        const want = this.now() - this.cfg.days * DAY;
-        let start = firstRowTime(file);
-        if (!H || !(start > want + 2 * HOUR) || H.backDone || H.backAt > this.now() - HOUR) continue;
-        H.backAt = this.now();
-        H.state = 'loading';
-        this.emit('changed', { what: 'history' });
-        const stopAt = this.now() + 10 * MIN;
-        while (start > want + 2 * HOUR && this.now() < stopAt) {
+        return H && !H.backDone && !(H.backAt > this.now() - HOUR) && firstRowTime(barsFile(this.barsDir, coin)) > want + 2 * HOUR;
+      };
+      for (let todo = coins.filter(needs); todo.length && this.now() < stopAt && this.cfg.on !== false; todo = todo.filter(needs)) {
+        await pool(todo, async (coin) => {
+          const file = barsFile(this.barsDir, coin);
+          const H = this.history.coins[coin];
+          const start = firstRowTime(file);
           const from = Math.max(want, start - BACK_BLOCK);
+          H.state = 'loading';
           const r = await this.fromHistory(coin, H, from, Math.ceil((start - from) / MIN), stopAt);
           const block = r.got.filter((b) => b.time < start);
-          // keep only a block that reaches the file's start
           if (!block.length || r.got.partial || block[block.length - 1].time < start - 30 * MIN) {
-            // no exchange has older minutes of this coin (listed recently): stop asking
+            // no exchange has older minutes of this coin (listed recently): stop asking; otherwise try again in an hour
             if (!block.length && !r.err) H.backDone = true;
+            else H.backAt = this.now();
             H.backError = r.err;
-            break;
+          } else {
+            this.saveBars(coin, H, block);
+            if (!(firstRowTime(file) < start)) H.backAt = this.now();
+            H.backError = null;
           }
-          this.saveBars(coin, H, block);
-          const next = firstRowTime(file);
-          if (!(next < start)) break;
-          start = next;
-          H.backError = null;
+          if (!(firstRowTime(file) > want + 2 * HOUR)) H.backDone = true;
+          H.state = 'ok';
           this.emit('changed', { what: 'history' });
-        }
-        if (!(start > want + 2 * HOUR)) H.backDone = true;
-        H.state = 'ok';
-        this.emit('changed', { what: 'history' });
-        await pause();
+        });
+        await pause(200);
       }
     } finally {
       this.history.busy = false;
@@ -1395,7 +1398,7 @@ export class ForgeDesk {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) throw new Error('not on paper');
     const now = this.now();
-    const from = now - Math.max(15, Math.min(2880, minutes)) * MIN;
+    const from = now - Math.max(5, Math.min(2880, minutes)) * MIN;
     const r = this.run.get(id);
     // the coin with a position, else the newest trade's, else the first
     const open = r ? [...r.sims.entries()].find(([, s]) => s.state !== 'flat') : null;

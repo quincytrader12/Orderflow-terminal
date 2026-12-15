@@ -73,7 +73,7 @@ export function dailyText({ rows, live, stats, armed, riskUsd }) {
   const day = rows.reduce((a, r) => a + (r.day.sumR ?? 0), 0);
   const trades = rows.reduce((a, r) => a + (r.day.trades ?? 0), 0);
   const best = [...rows].filter((r) => r.day.trades).sort((a, b) => b.day.sumR - a.day.sumR);
-  const line = (r) => [esc(r.d.name).slice(0, 30), String(r.day.trades), signedR(r.day.sumR), signedR(r.life.sumR)];
+  const line = (r) => [esc(r.d.name.slice(0, 30)), String(r.day.trades), signedR(r.day.sumR), signedR(r.life.sumR)];
   const confirmed = rows.filter((r) => r.confirmed && r.d.mode !== 'live').map((r) => esc(r.d.name));
   return card([
     head('🤖', 'Bot Forge — the day', `${rows.length} bots on paper`),
@@ -91,7 +91,7 @@ export function statusText(v) {
   const risk = v.cfg?.gate?.riskUsd ?? 0;
   const sum = ds.reduce((a, d) => a + (d.life?.sumR ?? 0), 0);
   const trades = ds.reduce((a, d) => a + (d.life?.trades ?? 0), 0);
-  const line = (d) => [esc(d.name).slice(0, 28), d.mode === 'live' ? 'LIVE' : d.confirmed ? 'OK' : 'paper', String(d.life?.trades ?? 0), signedR(d.life?.sumR ?? 0)];
+  const line = (d) => [esc(d.name.slice(0, 28)), d.mode === 'live' ? 'LIVE' : d.confirmed ? 'OK' : 'paper', String(d.life?.trades ?? 0), signedR(d.life?.sumR ?? 0)];
   const waiting = ds.filter((d) => !d.confirmed && d.mode !== 'live' && d.gaps?.length).slice(0, 4);
   const b = v.breeder ?? {};
   return card([

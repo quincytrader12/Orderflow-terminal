@@ -688,7 +688,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
           ✕
         </button>
       </div>
-      <StrategyCharts id={d.id} note={note} source={source} windows={[60, 240, 720, 1440]} start={240} coins={d.coins} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
+      <StrategyCharts id={d.id} note={note} source={source} windows={[5, 15, 30, 60, 240, 720, 1440]} start={240} coins={d.coins} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
       <div className="hft-win-status">
         <span className={`hft-dot ${d.on ? (d.mode === "live" && s.armed ? "live" : "on") : ""}`} />
         <span className="hft-win-state">

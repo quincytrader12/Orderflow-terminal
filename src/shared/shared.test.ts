@@ -191,3 +191,18 @@ describe('Solana activity', () => {
     ]);
   });
 });
+
+describe('Telegram flood limit', () => {
+  it('waits out "Too Many Requests" and tries again', async () => {
+    const tg = await import('./telegram');
+    const waits: number[] = [];
+    tg.setTgSleep(async (ms) => void waits.push(ms));
+    let n = 0;
+    const fetchImpl = (async () => ({
+      json: async () => (++n === 1 ? { ok: false, error_code: 429, description: 'Too Many Requests: retry after 3', parameters: { retry_after: 3 } } : { ok: true, result: { message_id: 7 } }),
+    })) as never;
+    const r = await tg.tgApi('123456:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi', 'sendMessage', { chat_id: '1', text: 'x' }, fetchImpl);
+    expect(r).toEqual({ message_id: 7 });
+    expect(waits).toEqual([3250]);
+  });
+});

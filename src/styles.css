@@ -7057,6 +7057,7 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-tf { font: 600 10px var(--mono, monospace); padding: 1px 6px; border-radius: 2px; border: 1px solid transparent; background: transparent; color: var(--muted); cursor: pointer; }
 .hft-tf:hover { color: var(--text); background: var(--raised); }
 .hft-tf.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.hft-win-tool.many .hft-tf { padding: 1px 3px; }
 .hft-src-note { margin-left: 6px; font: 10px var(--mono, monospace); color: var(--warn); white-space: nowrap; }
 .hft-pos-pill { font: 700 9.5px var(--mono, monospace); letter-spacing: 0.05em; padding: 1px 6px; border-radius: 2px; border: 1px solid currentColor; white-space: nowrap; }
 .hft-pos-pill.flat { color: var(--faint); }
@@ -7427,6 +7428,7 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .mem-level { font: 700 10.5px var(--mono, monospace); letter-spacing: 0.06em; text-transform: uppercase; padding: 1px 6px; border-radius: 2px; border: 1px solid currentColor; }
 .mem-level.plenty { color: var(--accent); }
 .mem-level.tight { color: var(--warn); }
+.mem-level.snug { color: var(--accent); opacity: 0.85; }
 .mem-level.low { color: var(--sell); }
 .mem-level.critical { color: var(--on-accent, var(--bg)); background: var(--sell); border-color: var(--sell); }
 .mem-state { font-size: 10.5px; color: var(--muted); }
