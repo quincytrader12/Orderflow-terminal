@@ -2203,7 +2203,7 @@ app.whenReady().then(async () => {
           } catch (e) {
             log('warn', 'HFT desk failed to start', e);
           }
-        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 25_000);
+        }, Number(process.env.NOVUS_HFT_DELAY_MS) >= 0 && process.env.NOVUS_HFT_DELAY_MS ? Number(process.env.NOVUS_HFT_DELAY_MS) : 4000);
       // the Bot Forge: its candles, its breeder thread, the twelve strongest bots on paper on Hyperliquid;
       // real orders only for the bots you set live, while you have armed it
       if (process.env.NOVUS_NO_FORGE !== '1')
@@ -2244,7 +2244,7 @@ app.whenReady().then(async () => {
           } catch (e) {
             log('warn', 'Bot Forge failed to start', e);
           }
-        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 45_000);
+        }, Number(process.env.NOVUS_FORGE_DELAY_MS) >= 0 && process.env.NOVUS_FORGE_DELAY_MS ? Number(process.env.NOVUS_FORGE_DELAY_MS) : 6000);
       // the memory governor: the HFT desk and the Forge share the computer (memGov.mjs)
       const gov = setInterval(() => {
         try {

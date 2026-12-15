@@ -42,12 +42,12 @@ function basket(style) {
   const sig = coins.map((c, i) => `${c}:${sizes[i]}`).join('|');
   const had = baskets.get(style);
   // re-read at most every 30 minutes (the newest hour matters little to sixty days) — at once when a coin's history
-  // grew by a tenth or more (the older days arriving behind the first ones)
-  const grew = had && sizes.some((z, i) => z > (had.sizes?.[i] ?? 0) * 1.1 + 48 * 1440);
+  // grew by a tenth or more (the older days arriving behind the first ones) or a coin's first candles landed
+  const grew = had && sizes.some((z, i) => z > (had.sizes?.[i] ?? 0) * 1.1 + 48 * 360);
   if (had && !grew && (had.sig === sig || Date.now() - had.at < 30 * 60_000) && had.coins.join() === coins.join()) return had;
   // the scalpers and the intraday bots trade the same basket by default: one copy of the candles for both
   const twin = [...baskets.entries()].find(([k, x]) => k !== style && x.sig === sig && x.coins.join() === coins.join());
-  const datas = twin ? twin[1].datas : loadBasket(cfg.dir, coins, cfg.days ?? 60, cfg.minDays ?? 3);
+  const datas = twin ? twin[1].datas : loadBasket(cfg.dir, coins, cfg.days ?? 60, cfg.minDays ?? 1);
   const b = { sig, sizes, at: Date.now(), coins, datas, breeder: null };
   // the breeder keeps its parents across a re-read
   if (had?.breeder) {
@@ -158,7 +158,7 @@ async function loop() {
       }
       if (b.datas.size < Math.min(2, b.coins.length)) {
         post({ type: 'note', note: `loading candles (${b.datas.size}/${b.coins.length} coins ready)`, heap: heap() });
-        await sleep(30_000);
+        await sleep(2000);
         continue;
       }
       let res = null;

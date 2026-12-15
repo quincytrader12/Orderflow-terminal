@@ -119,7 +119,7 @@ export function toData(rows, pairRows = null, days = 60) {
 export const pairOf = (coin) => (coin === 'BTC' ? 'ETH' : 'BTC');
 
 /** the basket as data, read from disk */
-export function loadBasket(dir, coins, days = 60, minDays = 3) {
+export function loadBasket(dir, coins, days = 60, minDays = 1) {
   const out = new Map();
   const cache = new Map();
   const rowsOf = (c) => {

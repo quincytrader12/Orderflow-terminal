@@ -301,8 +301,9 @@ export class ForgeDesk {
       every(15 * MIN, () => this.refreshNews());
       setTimeout(() => void this.refreshNews(), 5000).unref?.();
     }
-    setTimeout(() => void this.topUp().catch((err) => this.log('warn', 'Forge history failed', err)), 3000).unref?.();
-    if (this.cfg.breed) setTimeout(() => this.startBreeder(), 20_000).unref?.();
+    setTimeout(() => void this.topUp().catch((err) => this.log('warn', 'Forge history failed', err)), 200).unref?.();
+    // the breeder at once: it breeds on what is on disk, and picks up each coin as its candles land
+    if (this.cfg.breed) this.startBreeder();
   }
 
   stop() {
@@ -819,7 +820,7 @@ export class ForgeDesk {
   async topUp() {
     if (this.history.busy || this.cfg.on === false) return;
     this.history.busy = true;
-    const pause = () => new Promise((r) => setTimeout(r, this.history.pauseMs ?? 1500));
+    const pause = (ms = 1500) => new Promise((r) => setTimeout(r, this.history.pauseMs ?? ms));
     try {
       const coins = this.basketCoins();
       // 1 · the newest minutes of every coin first (Hyperliquid's ~3.5 days arrive in one request each), so the
@@ -862,7 +863,7 @@ export class ForgeDesk {
         H.error = ok ? null : err;
         H.at = this.now();
         this.emit('changed', { what: 'history' });
-        await pause();
+        await pause(300);
       }
       // 2 · the older history behind it, newest block first, each block ending where the file starts — a download
       // cut short never leaves a hole, and the breeder's window grows towards the full sixty days as it arrives

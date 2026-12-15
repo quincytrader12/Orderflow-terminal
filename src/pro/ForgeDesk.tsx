@@ -141,7 +141,7 @@ export function ForgeDesk() {
       <h4 className="hft-h">Bots found · {s.cands.length}</h4>
       {!s.cands.length ? (
         <div className="muted hft-empty">
-          {Object.values(s.history.coins).filter((h) => h.rows >= 3 * 1440).length >= 2
+          {Object.values(s.history.coins).filter((h) => h.rows >= 1440).length >= 2
             ? "None yet."
             : "Loading candles…"}
         </div>
