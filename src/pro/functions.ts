@@ -62,8 +62,7 @@ export const FUNCTIONS: Fn[] = [
   { code: 'BT', name: 'Backtest builder', panel: 'labbuilder', ws: 'lab', desc: 'Build a strategy by hand and test it' },
   { code: 'DEPL', name: 'Deployed', panel: 'labdeployed', ws: 'lab', desc: 'Strategies trading in the swarms' },
   // crypto swarm
-  { code: 'SWRM', name: 'Crypto swarm', panel: 'command', ws: 'swarm', desc: 'Switch to the crypto swarm view: the core, gauges, deploy gate, tape' },
-  { code: 'SWCF', name: 'Swarm rules', panel: 'cswarm', ws: 'swarm', desc: 'Agents, council, trades, rules, paper or live account' },
+  { code: 'SWRM', name: 'Live desk', panel: 'command', ws: 'swarm', desc: 'The bots trading live from the Forge and the HFT desk, the account, the connectors' },
   { code: 'AMT', name: 'AMT bots', panel: 'amt', ws: 'swarm', desc: 'Auction-market-theory bots' },
   { code: 'TKT', name: 'Order ticket', panel: 'ticket', ws: 'swarm', desc: 'Place orders on any exchange' },
   { code: 'PORT', name: 'Portfolio', panel: 'accounts', ws: 'swarm', desc: 'Balances, positions, orders, fills' },

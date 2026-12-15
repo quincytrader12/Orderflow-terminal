@@ -21,7 +21,7 @@
 // The bracket evaluator below fills orders exactly as the bar simulator (sim.mjs) does — the tests check
 // the two agree trade for trade — so the statistics are of trades the bot can really make.
 import { Engine } from './concepts.mjs';
-import { Bot, MODELS, geneSpace, engineKey } from './models.mjs';
+import { Bot, MODELS, geneSpace, engineKey, blockedBy } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
 import { FORGE_COSTS, statsOf, warmFrom } from './sim.mjs';
@@ -429,9 +429,9 @@ export function gateOf(g, model) {
   const kzK = MODELS[model]?.ownTime || !g.kz || g.kz === 'any' ? -1 : KZ_IDS.indexOf(g.kz);
   const bK = !g.bias || g.bias === 'none' ? -1 : BIAS_KINDS.indexOf(g.bias);
   const nK = !g.news || g.news === 'off' ? -1 : NEWS_OPTS.findIndex(([lv, w]) => lv === g.news && w === (g.nwin ?? 30));
-  return { kzK, bK, nK, wk: !!g.wknd };
+  return { kzK, bK, nK, wk: !!g.wknd, no: g.no ?? null };
 }
-const passes = (oc, G) => (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
+const passes = (oc, G) => (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
 
 /**
  * The pattern's independent instances in [t0, t1): occurrences that pass the gates, one per run — a

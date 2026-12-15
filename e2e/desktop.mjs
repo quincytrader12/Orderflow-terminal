@@ -90,7 +90,7 @@ try {
   await page.waitForSelector('.pro-cmdbar', { timeout: 15_000 });
   expect((await page.locator('.pro-ws-tab').count()) === 3, 'three terminal workspaces: markets, strategy lab, quant desk');
   expect((await page.locator('.pro-ws-tab:has-text("SWARM")').count()) === 0, 'no crypto swarm inside the terminal');
-  expect((await page.locator('.view-switch .view-tab').count()) === 2, 'two views on the top bar: Terminal and Crypto swarm');
+  expect((await page.locator('.view-switch .view-tab').count()) === 2, 'two views on the top bar: Terminal and Live desk');
   expect((await page.locator('.pro-ws-tab:has-text("MEME")').count()) === 0, 'the meme desk is gone');
   expect((await page.locator('.pro-key').count()) >= 8, 'function keys for the workspace');
   await page.waitForSelector('.flexlayout__tab_button:has-text("MON · Monitor")', { timeout: 15_000 });
@@ -299,55 +299,39 @@ try {
   await page.selectOption('.pro-theme-select', 'pro-eikon');
   expect((await page.evaluate(() => document.documentElement.dataset.theme)) === 'pro-eikon', 'professional themes switch');
   await page.selectOption('.pro-theme-select', 'pro-amber');
-  // the crypto swarm is its own view: one click on the top bar
+  // the Live desk is its own view: one click on the top bar
   await page.click('.vs-swarm');
 
-  step('the crypto swarm is its own view, apart from the terminal');
-  // the crypto terminal opens on the swarm's Command Center: the core, the gauges, the deploy gate
-  await page.waitForSelector('.cc > .cc-top', { timeout: 15_000 });
-  const ccText = await page.locator('.cc').innerText();
-  expect(/SWARM COMMAND/.test(ccText) && /PAPER/.test(ccText) && /\$30\.00/.test(ccText), 'the Command Center shows the swarm, its paper account and $30');
-  expect((await page.locator('.cc-gauge').count()) === 11, 'eleven swarm gauges: the agents, the deploy gate, the council, Micro, the forest, the optimizer and the limits');
+  step('the Live desk: only the bots trading live, the account, the connectors');
+  await page.waitForSelector('[data-live-desk]', { timeout: 15_000 });
+  const ldText = await page.locator('[data-live-desk]').innerText();
+  expect(/LIVE DESK/.test(ldText) && /Nothing live/i.test(ldText) && /KILL SWITCH/.test(ldText), 'the Live desk shows its header, nothing live yet, and the kill switch');
+  expect((await page.locator('[data-live-stats] .live-stat').count()) === 8, 'the numbers: equity, open P&L, today, net, R, win rate, bots live, positions');
+  expect((await page.locator('.cc-gauge').count()) === 0 && (await page.locator('.cc-drawer').count()) === 0, 'no swarm core or gauges on the Live desk');
   {
-    const g = await page.locator('.cc-gauges').innerText();
-    // before any entry: its live reading of the coin in focus (book and flow), or what it is waiting for — never blank
-    expect(/Micro/i.test(g) && /(BUY|SELL) \d+|book [+−]\d+%|waiting for|maker fills|when the swarm runs|starting its coins/i.test(g), `Micro has its own gauge: its live reading (or what it waits for), then how the entries were made (${g.replace(/\s+/g, ' ').slice(0, 400)})`);
+    const th = await page.evaluate(() => document.documentElement.dataset.theme);
+    expect(/^pro-/.test(th ?? ''), `(${th}) the Live desk wears the terminal's theme`);
   }
-  // only what is at work has a gauge: both agents off and nothing deployed → no agent gauges, no council gauge
-  await page.evaluate(() => window.novus.cswarm.config({ agents: { auction: false, trend: false } }));
-  await page.waitForFunction(() => document.querySelectorAll('.cc-gauge').length === 8, null, { timeout: 10_000 }).catch(() => undefined);
-  const g8 = await page.locator('.cc-gauges').innerText();
-  expect((await page.locator('.cc-gauge').count()) === 8 && !/Auctioneer|Council/i.test(g8) && /Micro/i.test(g8) && /Guardian/i.test(g8), `switched-off agents and a council with nothing to decide have no gauge; Micro, Guardian and the limits stay (${(await page.locator('.cc-gauge').count())} shown)`);
-  await page.evaluate(() => window.novus.cswarm.config({ agents: { auction: true, trend: true } }));
-  await page.waitForFunction(() => document.querySelectorAll('.cc-gauge').length === 11, null, { timeout: 10_000 }).catch(() => undefined);
-  await page.locator('.cc-gauge.clickable').first().click();
-  await page.waitForSelector('.cc-drawer .cc-deploy', { timeout: 10_000 });
-  expect((await page.locator('.cc-drawer .cc-gate-step').count()) === 5, 'the deploy gate shows the chain: rules → council → forest → risk → execute');
-  await page.screenshot({ path: `${OUT}desktop-deploy-gate.png` });
-  await page.keyboard.press('Escape');
-  await page.click('.cc-power');
-  await page.waitForSelector('.cc-power.on', { timeout: 20_000 });
-  expect(await page.evaluate(() => window.novus.cswarm.state().then((s) => s.running)), 'Start swarm starts the crypto swarm on paper');
-  await page.screenshot({ path: `${OUT}desktop-command.png` });
-  await page.click('.cc-power');
-  await page.waitForSelector('.cc-power:not(.on)', { timeout: 20_000 });
-  expect((await page.locator('.pro-cmdbar').count()) === 0 && (await page.locator('.pro-ws-tab').count()) === 0, 'no terminal on the swarm view: no command line, no workspaces');
-  // Ctrl+1 the terminal, Ctrl+2 the swarm; a swarm code typed in the terminal opens it in the swarm view
+  await page.click('[data-live-tools] [data-tool="telegram"]');
+  await page.waitForSelector('[data-live-tools] .live-tool-body', { timeout: 10_000 });
+  expect((await page.locator('[data-live-tools] .live-tool-body').innerText()).length > 20, 'the connectors stay: Telegram opens under the desk');
+  await page.screenshot({ path: `${OUT}desktop-live-desk.png` });
+  expect((await page.locator('.pro-cmdbar').count()) === 0 && (await page.locator('.pro-ws-tab').count()) === 0, 'no terminal on the Live desk: no command line, no workspaces');
+  // Ctrl+1 the terminal, Ctrl+2 the Live desk; a tool's code typed in the terminal opens it on the Live desk
   await page.keyboard.press('Control+1');
   await page.waitForSelector('.pro-cmdbar', { timeout: 10_000 });
-  expect((await page.locator('.cc > .cc-top').count()) === 0, 'Ctrl+1 is the terminal, without the swarm');
+  expect((await page.locator('[data-live-desk]').count()) === 0, 'Ctrl+1 is the terminal, without the Live desk');
   await page.click('.pro-cmd-input');
   await page.keyboard.type('TKT');
   await page.keyboard.press('Enter');
-  await page.waitForSelector('.cc-drawer .chip.active:has-text("Order ticket")', { timeout: 10_000 });
-  expect(true, 'TKT on the terminal command line opens the order ticket in the swarm view');
-  await page.keyboard.press('Escape');
+  await page.waitForSelector('[data-live-tools] [data-tool="ticket"].on', { timeout: 10_000 });
+  expect(true, 'TKT on the terminal command line opens the order ticket on the Live desk');
   await page.keyboard.press('Control+1');
   await page.waitForSelector('.pro-cmdbar', { timeout: 10_000 });
   await page.keyboard.press('Control+2');
-  await page.waitForSelector('.cc > .cc-top', { timeout: 10_000 });
-  expect(true, 'Ctrl+2 back to the crypto swarm');
-  // the swarm on this screen, the quant desk's neural network on another: any tool opens in its own window from the swarm view
+  await page.waitForSelector('[data-live-desk]', { timeout: 10_000 });
+  expect(true, 'Ctrl+2 back to the Live desk');
+  // the Live desk on this screen, the quant desk's neural network on another
   await page.click('.scr > .chip');
   await page.fill('.scr-open-bar input', 'NNET');
   const nnWin = app.waitForEvent('window', { timeout: 30_000 });
@@ -355,8 +339,8 @@ try {
   const nnPop = await nnWin;
   await nnPop.waitForSelector('.popout-bar', { timeout: 30_000 });
   const nnBar = await nnPop.locator('.popout-bar').innerText();
-  const ccOn = await page.locator('.cc > .cc-top').count();
-  expect(/Neural network/i.test(nnBar) && ccOn === 1, `(${nnBar.slice(0, 40)} · swarm on screen: ${ccOn}) ` + 'from the crypto swarm view, the quant desk’s NNET opens in its own window while the swarm stays on screen');
+  const ldOn = await page.locator('[data-live-desk]').count();
+  expect(/Neural network/i.test(nnBar) && ldOn === 1, `(${nnBar.slice(0, 40)} · Live desk on screen: ${ldOn}) ` + 'from the Live desk, the quant desk’s NNET opens in its own window while the Live desk stays on screen');
   await page.keyboard.press('Escape');
   // ⇤ sends it back: the window closes and the panel opens on the quant desk
   await nnPop.click('.popout-bar .chip:has-text("Back to the terminal")');
@@ -368,26 +352,26 @@ try {
   expect((await page.locator('.move-tab-opt').count()) >= 3, '⇄ offers the other workspaces and its own window');
   await page.click('.modal .x');
   await page.keyboard.press('Control+2');
-  await page.waitForSelector('.cc > .cc-top', { timeout: 10_000 });
-  // ⧉ Own window: the swarm in a window of its own, the terminal back in this one — both on screen at once
+  await page.waitForSelector('[data-live-desk]', { timeout: 10_000 });
+  // ⧉ Own window: the Live desk in a window of its own, the terminal back in this one
   const swWin = app.waitForEvent('window', { timeout: 30_000 });
   await page.click('.cc-own-window');
   const sw = await swWin;
-  await sw.waitForSelector('.swarm-window .cc > .cc-top', { timeout: 30_000 });
+  await sw.waitForSelector('.swarm-window [data-live-desk]', { timeout: 30_000 });
   await page.waitForSelector('.pro-ws', { timeout: 10_000 });
-  const ccMain = await page.locator('.cc > .cc-top').count();
+  const ldMain = await page.locator('[data-live-desk]').count();
   const swButton = await sw.locator('.cc-own-window').count();
-  expect(ccMain === 0 && swButton === 0, `(swarm in main window: ${ccMain}) ⧉ Own window: the swarm opens in its own window and the terminal shows in the main one`);
+  expect(ldMain === 0 && swButton === 0, `(Live desk in main window: ${ldMain}) ⧉ Own window: the Live desk opens in its own window and the terminal shows in the main one`);
   const winsBefore = app.windows().length;
-  const swIds = await page.evaluate(() => Promise.all([window.novus.screens.popout('swarmview', 'Crypto Swarm', {}), window.novus.screens.popout('swarmview', 'Crypto Swarm', {})]));
+  const swIds = await page.evaluate(() => Promise.all([window.novus.screens.popout('swarmview', 'Live desk', {}), window.novus.screens.popout('swarmview', 'Live desk', {})]));
   await page.waitForTimeout(500);
-  expect(swIds[0] === swIds[1] && app.windows().length === winsBefore, `(${app.windows().length - winsBefore} more) asked again, the swarm window comes forward — never a second one`);
+  expect(swIds[0] === swIds[1] && app.windows().length === winsBefore, `(${app.windows().length - winsBefore} more) asked again, the Live desk window comes forward — never a second one`);
   const savedUi = await sw.evaluate(() => JSON.parse(localStorage.getItem('oft-settings') ?? '{}')?.state?.ui);
-  expect(savedUi === 'pro', `(saved: ${savedUi}) the swarm window does not change what the main window opens as`);
+  expect(savedUi === 'pro', `(saved: ${savedUi}) the Live desk window does not change what the main window opens as`);
   await sw.screenshot({ path: `${OUT}desktop-swarm-window.png` }).catch(() => undefined);
   await sw.click('.popout-bar .chip:has-text("Back to the main window")');
-  await page.waitForSelector('.cc > .cc-top', { timeout: 15_000 });
-  expect(true, '⇤ Back to the main window: the swarm window closes and the swarm view shows in the main window again');
+  await page.waitForSelector('[data-live-desk]', { timeout: 15_000 });
+  expect(true, '⇤ Back to the main window: the window closes and the Live desk shows in the main window again');
   // the classic order-flow look, from Settings, for the checks below
   await page.click('button[title="Settings"]');
   await page.click('.modal .chip:has-text("Classic order-flow terminal")');

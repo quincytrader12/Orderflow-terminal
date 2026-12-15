@@ -7,9 +7,9 @@ export function ProHelp() {
     <div className="pro-panel">
       <div className="pro-scroll">
         <div className="lab-line">
-          Type a code on the command line and press <b>Enter</b> (or click it here). A coin first makes it the market: <span className="mono">ETH GP</span>, <span className="mono">SOL BOOK</span>. <b>F1–F3</b> switch workspaces; <b>Ctrl+1</b> the terminal, <b>Ctrl+2</b> the crypto swarm; <b>Ctrl+K</b> or <b>`</b> jumps to the command line. Every panel can be popped out to its own window and sent to another screen with ⧉ on its tab bar.
+          Type a code on the command line and press <b>Enter</b> (or click it here). A coin first makes it the market: <span className="mono">ETH GP</span>, <span className="mono">SOL BOOK</span>. <b>F1–F3</b> switch workspaces; <b>Ctrl+1</b> the terminal, <b>Ctrl+2</b> the Live desk; <b>Ctrl+K</b> or <b>`</b> jumps to the command line. Every panel can be popped out to its own window and sent to another screen with ⧉ on its tab bar.
         </div>
-        {[...WORKSPACES.map((w) => ({ id: w.id as string, title: `${w.key} · ${w.name} — ${w.desc}` })), { id: 'swarm', title: 'CTRL+2 · CRYPTO SWARM — its own view: the Command Center, deployed strategies, accounts and orders (these codes switch to it)' }].map((w) => (
+        {[...WORKSPACES.map((w) => ({ id: w.id as string, title: `${w.key} · ${w.name} — ${w.desc}` })), { id: 'swarm', title: 'CTRL+2 · LIVE DESK — the bots trading live, the account and the connectors (these codes open there)' }].map((w) => (
           <div key={w.id}>
             <div className="pro-section">{w.title}</div>
             <table className="pro-table compact">

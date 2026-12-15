@@ -8,7 +8,7 @@ import { startLunoAlerts } from '../luno/lane';
 import { startBotAlerts } from '../desktop/botAlerts';
 import { startCareLink } from '../desktop/care';
 import { startCryptoSwarmLink } from '../cswarm/store';
-import { CommandCenter } from '../command/CommandCenter';
+import { LiveDesk } from '../pro/LiveDesk';
 import { startTelegramService } from '../desktop/telegram';
 import { startCollectors } from '../market/collectors';
 import { hub } from '../market/hub';
@@ -310,7 +310,7 @@ export function App() {
   const proFactories = useMemo(() => Object.fromEntries(WS.map((w) => [w, (node: TabNode) => <PanelHost node={node} model={proModels[w]} />])) as Record<Workspace, (n: TabNode) => ReactElement>, [proModels]);
 
   return (
-    <div className={`app${editing ? ' editing' : ''}${pro ? ' pro' : ''}`}>
+    <div className={`app${editing ? ' editing' : ''}${proLike ? ' pro' : ''}${swarm ? ' live-view' : ''}`}>
       <div className="app-bg" aria-hidden>
         <i className="blob b1" />
         <i className="blob b2" />
@@ -338,7 +338,11 @@ export function App() {
           </button>
         </div>
       )}
-      {swarm && <CommandCenter />}
+      {swarm && (
+        <div className="live-host">
+          <LiveDesk />
+        </div>
+      )}
       {ui === 'classic' && (
         <div className="layout-host">
           <div className="layout-inner">
@@ -372,7 +376,7 @@ export function App() {
             {canPopOut(moving.comp) && (
               <button className="move-tab-opt" onClick={() => moveTo('window')}>
                 <b>⧉ Its own window</b>
-                <span>Pop it out, then send it to any screen (Screens). It stays open whichever view the terminal is on — the crypto swarm included.</span>
+                <span>Pop it out, then send it to any screen (Screens). It stays open whichever view the terminal is on — the Live desk included.</span>
               </button>
             )}
           </div>

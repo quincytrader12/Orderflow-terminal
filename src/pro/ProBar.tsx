@@ -14,10 +14,10 @@ import { FN_MAP, KEYS, parseCommand, suggest, WORKSPACES, type FnHome, type Work
 
 /** Open a function's panel in its workspace (App listens). */
 export function openFunction(panel: string, ws: FnHome) {
-  // the crypto swarm's tools live in its own view, not in the terminal
+  // the connectors and trading tools live on the Live desk
   if (ws === 'swarm') {
     switchUi('swarm');
-    if (panel !== 'command') openDrawer(panel === 'cswarm' ? 'rules' : panel);
+    if (panel !== 'command') openDrawer(panel === 'cswarm' ? 'accounts' : panel);
     return;
   }
   window.dispatchEvent(new CustomEvent('novus:open-panel', { detail: { panel, ws } }));
@@ -27,8 +27,9 @@ export function openFunction(panel: string, ws: FnHome) {
 export function switchUi(ui: 'pro' | 'classic' | 'swarm') {
   const s = useSettings.getState();
   if (ui === s.ui) return;
-  // the swarm view and the classic look wear the swarm themes; the terminal its own
-  if (ui !== 'pro') s.set({ ui, theme: isProTheme(s.theme) ? s.classicTheme : s.theme });
+  // the Live desk wears the terminal's themes; the classic look its own
+  if (ui === 'swarm') s.set({ ui, ...(isProTheme(s.theme) ? {} : { classicTheme: s.theme, theme: 'pro-amber' as ThemeId }) });
+  else if (ui !== 'pro') s.set({ ui, theme: isProTheme(s.theme) ? s.classicTheme : s.theme });
   else s.set({ ui, classicTheme: isProTheme(s.theme) ? s.classicTheme : s.theme, theme: isProTheme(s.theme) ? s.theme : 'pro-amber' });
 }
 

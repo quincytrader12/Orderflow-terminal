@@ -965,6 +965,10 @@ export interface ForgeBot {
   gaps: string[];
   params: { at: number; why: string; from: string }[];
   lastRetune: { at: number; changed: boolean; passes?: boolean } | null;
+  /** the learning cycle: reviewing its losses, re-optimising, or on probation after either */
+  cycle?: { state: 'learning' | 'reopt' | 'probation'; why: string; how: string; since: number; need: number; avgR: number | null } | null;
+  /** what it learned from its losing trades */
+  lessons?: { at: number; words: string }[];
   /** pinned, yours or live, and no longer passing re-optimisation: kept, with this warning */
   failedOpt?: { at: number; why: string } | null;
   openOn: { coin: string; dir: number }[];
@@ -1297,6 +1301,8 @@ export interface NovusApi {
     chart(id: string, minutes?: number): Promise<HftChart>;
     onState(fn: (s: HftView) => void): () => void;
   };
+  /** the Live desk: the exchange key the Forge and the HFT desk trade live with */
+  live?: { key(): Promise<string | null>; setKey(id: string | null): Promise<string | null> };
   /** the Bot Forge: ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live when you say */
   forge?: {
     state(): Promise<ForgeView | null>;

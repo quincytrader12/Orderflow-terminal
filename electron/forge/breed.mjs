@@ -249,3 +249,28 @@ export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shoul
     after: best ? { rec: st.get('fit').rec.avgR, all: st.get('fit').all.avgR } : null,
   };
 }
+
+/**
+ * A lesson from a bot's losing paper trades, tested before it is taken: the bot as it is against the bot
+ * with the lesson (a direction or session it stops trading, `no`, or a coin it drops), on the whole history
+ * and on the held-out last 30%. Taken only when it still passes training, does better on the held-out
+ * data, and is in profit there — a lesson that only fits the losses already seen is refused.
+ */
+export function learn(datas, bot, lesson, { costs = FORGE_COSTS, shouldStop = null } = {}) {
+  const style = bot.style ?? 'scalp';
+  const w = windows(datas);
+  const no = lesson.no ? { ...(bot.g.no ?? {}), ...lesson.no, sess: [...new Set([...(bot.g.no?.sess ?? []), ...(lesson.no.sess ?? [])])] } : bot.g.no;
+  if (no && !no.sess?.length) delete no.sess;
+  const g = no ? { ...bot.g, no } : { ...bot.g };
+  const res = runMany(datas, [{ id: 'me', model: bot.model, g: bot.g }, { id: 'new', model: bot.model, g }], { costs, shouldStop });
+  if (!res) return null;
+  const mine = res.get('me');
+  const next = lesson.dropCoin ? res.get('new').filter((x) => x.coin !== lesson.dropCoin) : res.get('new');
+  const of = (tr) => ({ all: statsOf(slice(tr, w.tFrom, w.tTo)), ho: statsOf(slice(tr, w.tSplit, w.tTo)) });
+  const before = of(mine);
+  const after = of(next);
+  const num = (x) => (Number.isFinite(x) ? x : -Infinity);
+  const ok = passesTrained(after.all, style) && after.ho.trades >= 5 && num(after.ho.avgR) > 0 && num(after.ho.avgR) > num(before.ho.avgR) && num(after.all.t) >= num(before.all.t);
+  const pick = (s) => ({ trades: s.trades, avgR: s.avgR, pf: s.pf, t: s.t });
+  return { ok, g, dropCoin: lesson.dropCoin ?? null, before: { all: pick(before.all), ho: pick(before.ho) }, after: { all: pick(after.all), ho: pick(after.ho) } };
+}

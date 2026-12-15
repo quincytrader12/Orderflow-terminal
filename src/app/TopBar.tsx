@@ -24,15 +24,14 @@ import { ScreensMenu } from '../pro/Screens';
  */
 export function ViewSwitch() {
   const ui = useSettings((s) => s.ui);
-  const cs = useCSwarm((s) => s.state);
   return (
     <div className="view-tabs view-switch" role="tablist" aria-label="Views">
       <button role="tab" aria-selected={ui === 'pro'} className={`view-tab vs-terminal${ui === 'pro' ? ' active' : ''}`} onClick={() => switchUi('pro')} title="The terminal: markets, the Strategy Lab and the quant desk (Ctrl+1)">
         ▤ Terminal
       </button>
-      <button role="tab" aria-selected={ui === 'swarm'} className={`view-tab vs-swarm${ui === 'swarm' ? ' active' : ''}`} onClick={() => switchUi('swarm')} title="The crypto swarm: its Command Center, deployed strategies, accounts and orders (Ctrl+2)">
-        <span className={`vt-dot${cs?.running ? (cs.mode === 'live' ? ' live' : ' on') : ''}`} />
-        Crypto swarm
+      <button role="tab" aria-selected={ui === 'swarm'} className={`view-tab vs-swarm${ui === 'swarm' ? ' active' : ''}`} onClick={() => switchUi('swarm')} title="The Live desk: the bots trading live, their charts, the account, the connectors (Ctrl+2)">
+        <span className="vt-dot" />
+        Live desk
       </button>
     </div>
   );
@@ -46,9 +45,9 @@ export function ViewTabs() {
   const go = (v: 'command' | 'terminal') => switchView(v, set);
   return (
     <div className="view-tabs" role="tablist" aria-label="Terminals">
-      <button role="tab" aria-selected={view === 'terminal'} className={`view-tab cc-orderflow-btn${view === 'terminal' ? ' active' : ''}`} onClick={() => go('terminal')} title="Crypto swarm — order flow on Hyperliquid: footprint, heatmap, DOM, its own account">
+      <button role="tab" aria-selected={view === 'terminal'} className={`view-tab cc-orderflow-btn${view === 'terminal' ? ' active' : ''}`} onClick={() => go('terminal')} title="Order flow on Hyperliquid: footprint, heatmap, DOM">
         <span className={`vt-dot${cs?.running ? (cs.mode === 'live' ? ' live' : ' on') : ''}`} />
-        Crypto swarm
+        Order flow
       </button>
     </div>
   );

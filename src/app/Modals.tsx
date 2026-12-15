@@ -502,13 +502,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             Terminal
           </button>
           <button className={`chip${s.ui === 'swarm' ? ' active' : ''}`} onClick={() => (switchUi('swarm'), onClose())}>
-            Crypto swarm
+            Live desk
           </button>
           <button className={`chip${s.ui === 'classic' ? ' active' : ''}`} onClick={() => (switchUi('classic'), s.set({ view: 'terminal', cryptoView: 'panels' }), onClose())}>
             Classic order-flow terminal
           </button>
           <span className="muted" style={{ fontSize: 11 }}>
-            The terminal (Ctrl+1) has Markets, the Strategy Lab and the Quant desk (F1–F3); the crypto swarm (Ctrl+2) is its own view, where strategies are deployed and your accounts trade; the classic look keeps the old order-flow layout.
+            The terminal (Ctrl+1) has Markets, the Strategy Lab and the Quant desk (F1–F3); the Live desk (Ctrl+2) holds the bots trading live, your account and the connectors; the classic look keeps the old order-flow layout.
           </span>
         </div>
       </div>

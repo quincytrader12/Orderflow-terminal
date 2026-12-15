@@ -6,7 +6,7 @@ import { freemem } from 'node:os';
 import { getHeapStatistics } from 'node:v8';
 import { parentPort } from 'node:worker_threads';
 import { loadBasket, fileSize } from './bars.mjs';
-import { Breeder, retune } from './breed.mjs';
+import { Breeder, learn, retune } from './breed.mjs';
 import { judge, windows } from './gauntlet.mjs';
 import { scanMany, cardOf } from './patterns.mjs';
 import { runMany } from './backtest.mjs';
@@ -103,6 +103,9 @@ async function serveQueue() {
       if (q.type === 'retune') {
         const r = retune(datas, q.bot, { costs: cfg.costs, shouldStop: () => stop });
         post({ type: 'retuned', reqId: q.reqId, id: q.bot.id, result: r });
+      } else if (q.type === 'learn') {
+        const r = learn(datas, q.bot, q.lesson, { costs: cfg.costs, shouldStop: () => stop });
+        post({ type: 'learned', reqId: q.reqId, id: q.bot.id, lesson: q.lesson, result: r });
       } else if (q.type === 'retest') {
         const one = [{ id: 'x', model: q.bot.model, g: q.bot.g }];
         const res = runMany(datas, one, { costs: cfg.costs, shouldStop: () => stop });
@@ -190,7 +193,7 @@ parentPort.on('message', (m) => {
   } else if (m.type === 'config') {
     cfg = { ...cfg, ...m.cfg };
     wake?.();
-  } else if (m.type === 'retune' || m.type === 'retest') {
+  } else if (m.type === 'retune' || m.type === 'retest' || m.type === 'learn') {
     queue.push(m);
     wake?.();
   } else if (m.type === 'heap?') {

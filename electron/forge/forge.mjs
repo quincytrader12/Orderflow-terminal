@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendF
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Engine } from './concepts.mjs';
-import { Bot, botName, describe, engineKey, MODELS, MODEL_IDS, SOURCES } from './models.mjs';
+import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES } from './models.mjs';
 import { BotSim, lifeOf, statsOf, FORGE_COSTS } from './sim.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
 import { mergeBars, readRows, barsFile, pairOf } from './bars.mjs';
@@ -92,6 +92,13 @@ export const CONFIRM = {
 export const PAPER_FROM = 'trained';
 /** a paper record this poor asks for a re-optimisation now rather than at the next 6-hour round */
 export const LOSING = { trades: 25, avgR: -0.1, t: -1.5 };
+/**
+ * The cycle a losing bot goes through: its losing trades are reviewed for where they cluster (a direction,
+ * a session, a coin); the lesson is tested on history and held-out data and taken only if it holds there;
+ * with no lesson that holds, it is re-optimised. Then it is on probation: `trades` more paper trades (or
+ * `days`), and if it is still losing it is dropped and the strongest bot waiting takes its place.
+ */
+export const CYCLE = { trades: 15, days: 5, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
 /** a bot dropped for failing re-optimisation is not loaded again for this long (unless bred again later) */
 const DROP_MS = 24 * HOUR;
 /** live trial: half the risk, judged against its paper twin */
@@ -425,10 +432,11 @@ export class ForgeDesk {
       this.roster();
       this.save();
       this.emit('changed', { what: 'gen' });
-    } else if (m.type === 'retuned' || m.type === 'retested' || m.type === 'reqFailed') {
+    } else if (m.type === 'retuned' || m.type === 'retested' || m.type === 'learned' || m.type === 'reqFailed') {
       const w = this.waiting.get(m.reqId);
       this.waiting.delete(m.reqId);
       if (m.type === 'retuned') this.applyRetune(m.id, m.result);
+      else if (m.type === 'learned') this.applyLesson(m.id, m.lesson, m.result);
       else if (m.type === 'retested') this.applyRetest(m.id, m);
       else this.say(`a re-check of ${this.deployed.find((d) => d.id === m.id)?.name ?? m.id} failed (${m.why})`, 'warn');
       w?.();
@@ -437,11 +445,11 @@ export class ForgeDesk {
     }
   }
 
-  ask(type, d) {
+  ask(type, d, extra = {}) {
     if (!this.worker) return false;
     const reqId = this.reqSeq++;
     this.waiting.set(reqId, null);
-    this.worker.postMessage({ type, reqId, bot: { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins }, trials: this.stats.tested });
+    this.worker.postMessage({ type, reqId, bot: { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins }, trials: this.stats.tested, ...extra });
     return true;
   }
 
@@ -1041,12 +1049,9 @@ export class ForgeDesk {
     }
     for (const d of [...this.deployed]) {
       const life = this.lifeOf(d);
-      // a plainly losing paper record: re-optimise it now (it stays unless re-optimisation fails)
-      if (life.trades >= LOSING.trades && life.avgR < LOSING.avgR && life.t < LOSING.t && now - (d.retunedAt ?? 0) > HOUR) {
-        d.retunedAt = 0;
-        d.reoptWhy = `its paper record is losing (${life.trades} trades at ${life.avgR.toFixed(2)} R a trade)`;
-      }
-      if (d.mode === 'paper') this.checkConfirmed(d, life);
+      this.cycle(d, now);
+      if (!this.deployed.includes(d)) continue;
+      if (d.mode === 'paper') this.checkConfirmed(d, this.confirmLife(d, life));
       if (d.mode === 'live' && d.trial) this.checkTrial(d);
     }
     this.roster();
@@ -1063,8 +1068,8 @@ export class ForgeDesk {
     d.reoptWhy = null;
     if (res.passes === false) {
       const best = res.best ? ` (best after re-fitting the execution to its pattern's newest statistics: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
-      // yours, pinned or live: never dropped by the desk — you decide
-      if (d.by !== 'auto' || d.pinned || d.mode === 'live') {
+      // pinned or live: never dropped by the desk — you decide
+      if (d.pinned || d.mode === 'live') {
         d.failedOpt = { at: this.now(), why: `failed re-optimisation on the newest data${best}` };
         this.say(`${d.name} no longer passes re-fit${best} — kept (${d.mode === 'live' ? 'live' : d.pinned ? 'pinned' : 'yours'})`, 'warn');
         return;
@@ -1075,6 +1080,8 @@ export class ForgeDesk {
       return;
     }
     d.failedOpt = null;
+    // re-optimised because it was losing: now it must prove itself on paper
+    if (d.cycle?.state === 'reopt') this.probation(d, why ?? d.cycle.why, res.changed ? 're-optimised' : 're-optimisation kept its settings');
     if (!res.changed) return;
     const old = d.g;
     const was = engineKey(old);
@@ -1092,6 +1099,106 @@ export class ForgeDesk {
     this.say(`${d.name} re-tuned on the newest data (${changes(old, res.g)})${was !== engineKey(res.g) ? ' — new structure' : ''}`);
   }
 
+  /** the record confirmation judges: since its latest lesson (new rules, a new record), else all of it */
+  confirmLife(d, life = this.lifeOf(d)) {
+    if (!d.lessonAt) return life;
+    const tr = this.tradesSince(d, d.lessonAt);
+    const s = rStats(tr);
+    const up = tr.reduce((a, x) => a + Math.max(0, x.r), 0);
+    const dn = tr.reduce((a, x) => a - Math.min(0, x.r), 0);
+    return { ...life, trades: tr.length, wins: tr.filter((x) => x.r > 0).length, avgR: s.avgR, t: s.t, pf: dn > 0 ? up / dn : up > 0 ? Infinity : NaN, sumR: up - dn };
+  }
+
+  /** a bot's paper trades since `t` */
+  tradesSince(d, t = 0) {
+    return (this.records[d.id]?.trades ?? []).filter((x) => (x.t1 ?? x.t0) >= t && Number.isFinite(x.r));
+  }
+
+  /**
+   * The cycle (CYCLE above): a losing bot reviews its losses and learns, or is re-optimised; then it is on
+   * probation; still losing after that, it is dropped and the strongest bot waiting takes its slot.
+   * Pinned bots and live bots are left to you (a live bot's own trial pauses it).
+   */
+  cycle(d, now = this.now()) {
+    if (d.pinned || d.mode === 'live' || d.on === false) return;
+    const c = d.cycle;
+    if (c?.state === 'learning' || c?.state === 'reopt') {
+      // the answer never came (the worker restarted): ask again after an hour
+      if (now - c.at > HOUR) d.cycle = null;
+      return;
+    }
+    if (c?.state === 'probation') {
+      const tr = this.tradesSince(d, c.from);
+      const s = rStats(tr);
+      const days = (now - c.from) / DAY;
+      if (tr.length >= CYCLE.trades || (days >= CYCLE.days && tr.length >= 5)) {
+        if (s.avgR < 0) return this.cull(d, `still losing after it ${c.how} (${tr.length} trades at ${fmtR(s.avgR)} R a trade since)`);
+        d.cycle = { state: 'ok', from: now, passed: c.how };
+        this.say(`${d.name} passed its probation after it ${c.how}: ${fmtR(s.avgR)} R a trade over ${tr.length} trades`);
+      } else if (days >= CYCLE.days * 2) {
+        // heading nowhere: hardly trading and not making anything
+        if (!(s.avgR > 0)) return this.cull(d, `${tr.length} trades in ${Math.round(days)} days since it ${c.how}`);
+      }
+      return;
+    }
+    // losing since its last cycle (or since it went on paper)
+    const tr = this.tradesSince(d, c?.from ?? 0);
+    const s = rStats(tr);
+    if (!(tr.length >= LOSING.trades && s.avgR < LOSING.avgR && s.t < LOSING.t)) return;
+    const why = `its paper record is losing (${tr.length} trades at ${fmtR(s.avgR)} R a trade)`;
+    const lesson = lessonFrom(tr, d);
+    if (lesson && this.ask('learn', d, { lesson })) {
+      d.cycle = { state: 'learning', at: now, why, lesson };
+      this.say(`${d.name} is losing — reviewing its losses: ${lesson.words}`);
+      return;
+    }
+    d.cycle = { state: 'reopt', at: now, why };
+    d.retunedAt = 0;
+    d.reoptWhy = why;
+  }
+
+  /** on paper with a fresh record to prove itself */
+  probation(d, why, how) {
+    d.cycle = { state: 'probation', from: this.now(), why, how };
+    this.save();
+  }
+
+  /** dropped for good from this cycle: its slot goes to the strongest bot waiting */
+  cull(d, why) {
+    if ([...this.live.pos.values()].some((p) => p.id === d.id && p.state !== 'done')) return;
+    this.dropped[d.key] = this.now();
+    this.undeploy(d.id, `dropped — ${why}; the strongest bot waiting takes its place`);
+    this.roster();
+  }
+
+  /** the worker's verdict on a lesson: taken if it held on history and the held-out data */
+  applyLesson(id, lesson, res) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) return;
+    const why = d.cycle?.why ?? '';
+    if (!res?.ok) {
+      const ho = res ? ` (held-out ${fmtR(res.before.ho.avgR)} → ${fmtR(res.after.ho.avgR)} R a trade)` : '';
+      this.say(`${d.name}: the lesson "${lesson?.words}" did not hold on history${ho} — re-optimising instead`);
+      d.cycle = { state: 'reopt', at: this.now(), why };
+      d.retunedAt = 0;
+      d.reoptWhy = why;
+      return;
+    }
+    this.detach(d);
+    d.g = res.g;
+    d.lessonAt = this.now();
+    if (res.dropCoin && d.coins.length > 1) d.coins = d.coins.filter((c) => c !== res.dropCoin);
+    d.key = this.keyOf(d.model, d.g);
+    d.lessons = [...(d.lessons ?? []), { at: this.now(), words: lesson.words, before: res.before, after: res.after }].slice(-10);
+    d.params.push({ at: this.now(), g: d.g, why: `learned from its losses: ${lesson.words} — held-out ${fmtR(res.before.ho.avgR)} → ${fmtR(res.after.ho.avgR)} R a trade`, from: lessonWords(d.g.no) || lesson.words });
+    if (d.params.length > 20) d.params.splice(1, d.params.length - 20);
+    d.settledAt = this.now();
+    this.attachLater(d);
+    this.syncFeeds();
+    this.probation(d, why, `learned (${lesson.words})`);
+    this.say(`${d.name} learned from its losses: ${lesson.words} (held-out ${fmtR(res.before.ho.avgR)} → ${fmtR(res.after.ho.avgR)} R a trade)`);
+  }
+
   applyRetest(id, m) {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) return;
@@ -1101,7 +1208,7 @@ export class ForgeDesk {
   }
 
   /** the gaps between a bot's paper record and confirmation (empty: confirmed) */
-  gaps(d, life = this.lifeOf(d)) {
+  gaps(d, life = this.confirmLife(d)) {
     const out = [];
     const need = CONFIRM[d.style] ?? CONFIRM.scalp;
     const stage = Math.max(stageAt(d.stage), stageAt(d.stageNow ?? d.stage));
@@ -1461,7 +1568,7 @@ export class ForgeDesk {
         modelName: MODELS[d.model]?.title ?? d.model,
         style: d.style,
         coins: d.coins,
-        words: describe(d.model, d.g).words,
+        words: [describe(d.model, d.g).words, lessonWords(d.g.no)].filter(Boolean).join(' · '),
         source: SOURCES[d.model] ?? '',
         stage: d.stage,
         stageNow: d.stageNow ?? null,
@@ -1477,7 +1584,9 @@ export class ForgeDesk {
         live: lrec?.tot ? { ...lifeOf(lrec.tot, lrec.from, now), usd: lrec.tot.usd ?? 0 } : null,
         trial: d.trial ? { state: d.trial.state, n: d.trial.live.length, at: d.trial.at } : null,
         confirmed: !!d.confirmed,
-        gaps: this.gaps(d, life),
+        gaps: this.gaps(d, this.confirmLife(d, life)),
+        cycle: d.cycle && d.cycle.state !== 'ok' ? { state: d.cycle.state, why: d.cycle.why ?? '', how: d.cycle.how ?? '', since: d.cycle.state === 'probation' ? this.tradesSince(d, d.cycle.from).length : 0, need: CYCLE.trades, avgR: d.cycle.state === 'probation' ? rStats(this.tradesSince(d, d.cycle.from)).avgR : null } : null,
+        lessons: (d.lessons ?? []).map((x) => ({ at: x.at, words: x.words })),
         params: d.params.map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
         lastRetune: d.lastRetune ?? null,
         failedOpt: d.failedOpt ?? null,
@@ -1509,6 +1618,41 @@ export class ForgeDesk {
 }
 
 const fmt = (x) => (x === Infinity ? '∞' : Number.isFinite(x) ? x.toFixed(2) : '—');
+
+/** R per trade over a list of trades: { n, avgR, t } */
+export function rStats(tr) {
+  const n = tr.length;
+  if (!n) return { n: 0, avgR: NaN, t: NaN };
+  const avg = tr.reduce((a, x) => a + x.r, 0) / n;
+  const sd = Math.sqrt(tr.reduce((a, x) => a + (x.r - avg) ** 2, 0) / Math.max(1, n - 1));
+  return { n, avgR: avg, t: sd > 0 ? (avg / sd) * Math.sqrt(n) : avg > 0 ? Infinity : avg < 0 ? -Infinity : 0 };
+}
+
+const SESS_WORD = { asia: 'Asia', london: 'London', ny: 'New York', late: 'the late session' };
+/**
+ * Where a bot's losses cluster: the direction, session or coin whose trades lose clearly more than the
+ * rest — `{ no: { dir } | { sess: [k] } } | { dropCoin }` with its words — or null when they are spread out.
+ */
+export function lessonFrom(tr, d) {
+  const slices = [];
+  if (!d.g.no?.dir) for (const dir of [1, -1]) slices.push({ test: (x) => x.dir === dir, lesson: { no: { dir } }, words: dir > 0 ? 'stop taking longs' : 'stop taking shorts', what: dir > 0 ? 'its longs' : 'its shorts' });
+  if ((d.g.no?.sess?.length ?? 0) < 2) for (const k of Object.keys(SESSIONS)) if (!d.g.no?.sess?.includes(k)) slices.push({ test: (x) => sessionOf(x.t0) === k, lesson: { no: { sess: [k] } }, words: `stop trading ${SESS_WORD[k]}`, what: `its ${SESS_WORD[k]} trades` });
+  if ((d.coins?.length ?? 0) > 2) for (const c of d.coins) slices.push({ test: (x) => x.coin === c, lesson: { dropCoin: c }, words: `drop ${c}`, what: `its ${c} trades` });
+  let best = null;
+  for (const s of slices) {
+    const inS = tr.filter(s.test);
+    const rest = tr.filter((x) => !s.test(x));
+    if (inS.length < Math.max(CYCLE.minSlice, tr.length * 0.15) || rest.length < 5) continue;
+    const a = rStats(inS);
+    const b = rStats(rest);
+    if (!(a.avgR <= CYCLE.sliceR) || !(b.avgR - a.avgR >= CYCLE.gapR)) continue;
+    const lost = -a.avgR * a.n;
+    if (!best || lost > best.lost) best = { ...s.lesson, words: `${s.words} — ${s.what} lost ${fmtR(a.avgR)} R a trade over ${a.n}, the rest made ${fmtR(b.avgR)}`, lost };
+  }
+  if (!best) return null;
+  const { lost: _l, ...out } = best;
+  return out;
+}
 const fmtR = (x) => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFixed(2)}` : '—');
 
 /** what changed between two gene sets, in words */

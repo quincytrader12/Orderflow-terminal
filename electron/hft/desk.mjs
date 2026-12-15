@@ -1092,7 +1092,7 @@ export class HftDesk {
   arm(on, secretId = '') {
     if (on) {
       const id = secretId || this.secretOf();
-      if (!id) throw new Error('choose the exchange key first (the crypto swarm’s key is used when none is given)');
+      if (!id) throw new Error('choose the live account first (Live desk → Live account)');
       if (this.gate.killed) throw new Error(`the kill switch is on (${this.gate.killed.why}) — reset it first`);
       this.secretId = id;
       this.armed = true;

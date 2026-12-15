@@ -2,9 +2,9 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ForgeDesk, changes, slimReport } from './forge.mjs';
+import { ForgeDesk, changes, slimReport, lessonFrom, CYCLE } from './forge.mjs';
 import { ForgeLive } from './live.mjs';
-import { randomGenes } from './models.mjs';
+import { randomGenes, blockedBy, sessionOf, lessonWords } from './models.mjs';
 import { barsFile, readRows, loadBasket } from './bars.mjs';
 import { mergeBars } from './bars.mjs';
 
@@ -157,6 +157,55 @@ describe('Bot Forge desk', () => {
     expect(d.retunedAt).toBe(0);
     expect(d.reoptWhy).toMatch(/losing/);
     fd.stop();
+  });
+
+  it('a losing bot learns where its losses cluster, is put on probation, and is dropped for the next strongest if it still loses', () => {
+    const { fd, tick } = desk();
+    fd.cfg.paperN = 1;
+    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    const asked = [];
+    fd.worker = { postMessage: (m) => asked.push(m), terminate() {} };
+    tick(2 * HOUR);
+    const rec = fd.records[d.id];
+    // the shorts lose, the longs make money
+    for (let i = 0; i < 30; i++) rec.trades.push({ t0: fd.now() - (60 - i) * MIN, t1: fd.now() - (59 - i) * MIN, coin: 'BTC', dir: i % 3 === 0 ? 1 : -1, r: i % 3 === 0 ? (i % 2 ? 0.8 : 1.1) : -1, net: 0 });
+    fd.minuteChores();
+    const q = asked.find((m) => m.type === 'learn');
+    expect(q?.lesson?.no?.dir).toBe(-1);
+    expect(d.cycle.state).toBe('learning');
+    // the lesson held on history and held-out data: taken, and the bot is on probation
+    fd.applyLesson(d.id, q.lesson, { ok: true, g: { ...d.g, no: { dir: -1 } }, dropCoin: null, before: { all: {}, ho: { avgR: -0.2 } }, after: { all: {}, ho: { avgR: 0.15 } } });
+    expect(d.g.no).toEqual({ dir: -1 });
+    expect(d.cycle.state).toBe('probation');
+    expect(d.params.at(-1).why).toMatch(/learned from its losses: stop taking shorts/);
+    // a stronger bot waits; the probation's trades still lose: dropped, and the waiting bot takes the slot
+    fd.addCand(cand('ote', 3, 'proof'), ['BTC']);
+    tick(HOUR);
+    for (let i = 0; i < CYCLE.trades; i++) rec.trades.push({ t0: fd.now() + i * MIN, t1: fd.now() + (i + 1) * MIN, coin: 'BTC', dir: 1, r: i % 3 ? -1 : 0.5, net: 0 });
+    tick(CYCLE.trades * MIN + MIN);
+    fd.minuteChores();
+    expect(fd.deployed.some((x) => x.id === d.id)).toBe(false);
+    expect(fd.deployed.some((x) => x.model === 'ote')).toBe(true);
+    fd.worker = null;
+    fd.stop();
+  });
+
+  it('a lesson blocks its direction or session, in a trader\'s words', () => {
+    const t = Date.UTC(2026, 0, 5, 3); // 03:00 UTC: Asia
+    expect(sessionOf(t)).toBe('asia');
+    expect(blockedBy({ dir: -1 }, -1, t)).toBe(true);
+    expect(blockedBy({ dir: -1 }, 1, t)).toBe(false);
+    expect(blockedBy({ sess: ['asia'] }, 1, t)).toBe(true);
+    expect(blockedBy({ sess: ['ny'] }, 1, t)).toBe(false);
+    expect(lessonWords({ dir: 1, sess: ['london'] })).toBe('no longs, not in London');
+  });
+
+  it('a lesson is only proposed where the losses clearly cluster', () => {
+    const d = { g: {}, coins: ['BTC'] };
+    const spread = Array.from({ length: 30 }, (_, i) => ({ t0: i * HOUR, dir: i % 2 ? 1 : -1, coin: 'BTC', r: i % 3 ? -0.5 : 0.4 }));
+    expect(lessonFrom(spread, d)).toBeNull();
   });
 
   it('builds minutes from Hyperliquid trades, paper-trades them, and keeps everything across a restart', () => {

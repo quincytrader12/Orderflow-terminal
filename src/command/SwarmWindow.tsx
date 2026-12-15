@@ -10,7 +10,7 @@ import { hub } from '../market/hub';
 import { ScreensMenu, TileMenu, useScreens } from '../pro/Screens';
 import { useSettings } from '../store/settings';
 import { applyTheme, isProTheme } from '../ui/theme';
-import { CommandCenter } from './CommandCenter';
+import { LiveDesk } from '../pro/LiveDesk';
 
 /** the pop-out id of the swarm's own window */
 export const SWARM_WINDOW = 'swarmview';
@@ -28,12 +28,12 @@ function enterSwarmLook() {
   useSettings.persist.setOptions({
     partialize: (st) => ({ ...(Object.fromEntries(Object.entries(st).filter(([, v]) => typeof v !== 'function')) as typeof st), ...keep }),
   });
-  useSettings.setState({ ui: 'swarm', theme: isProTheme(s.theme) ? s.classicTheme : s.theme });
+  useSettings.setState({ ui: 'swarm', theme: isProTheme(s.theme) ? s.theme : 'pro-amber' });
 }
 
 /** open the swarm in its own window (or bring it forward), and the terminal back here */
 export async function openSwarmWindow(): Promise<boolean> {
-  const id = await (desktop?.screens.popout(SWARM_WINDOW, 'Crypto Swarm', {}) ?? Promise.resolve(null));
+  const id = await (desktop?.screens.popout(SWARM_WINDOW, 'Live desk', {}) ?? Promise.resolve(null));
   return id !== null && id !== undefined;
 }
 
@@ -51,7 +51,7 @@ export function SwarmWindow() {
     startCryptoSwarmLink({ tell: false });
     startLabLink();
     void desktop?.screens.self().then(setSelf);
-    document.title = 'Crypto Swarm — Novus Ordo';
+    document.title = 'Live desk — Novus Ordo';
   }, []);
   const me = useScreens()?.windows.find((w) => w.id === self) ?? null;
   const full = !!me?.fullScreen;
@@ -68,26 +68,26 @@ export function SwarmWindow() {
   }, [full]);
   const clean = full || !!tiled;
   return (
-    <div className={`app popout-root swarm-window${clean ? ' clean' : ''}`}>
+    <div className={`app pro popout-root swarm-window${clean ? ' clean' : ''}`}>
       {clean && <div className="popout-hot" aria-hidden />}
       <div className="popout-bar" onDoubleClick={(e) => (e.target as HTMLElement).closest('button, .scr, .tile-pop') === null && void desktop?.screens.tile?.('self', 'full')} title="Drag to move · double-click: full screen">
-        <b>Crypto Swarm</b>
+        <b>Live desk</b>
         <span className="muted swarm-window-note">its own window — the terminal stays open beside it</span>
         <span className="grow" />
         <TileMenu tiled={tiled} full={full} />
         <ScreensMenu only={self} />
-        <button className="chip" onClick={() => void desktop?.screens.dock(SWARM_WINDOW, 'Crypto Swarm', {})} title="Back into the main window: close this one and show the swarm view there (the swarm keeps running either way)">
+        <button className="chip" onClick={() => void desktop?.screens.dock(SWARM_WINDOW, 'Live desk', {})} title="Back into the main window: close this one and show the Live desk there (the bots keep running either way)">
           ⇤ Back to the main window
         </button>
         <button className="chip win-btn" onClick={() => void desktop?.screens.minimize?.()} title="Minimise">
           —
         </button>
-        <button className="chip win-btn" onClick={() => window.close()} title="Close this window (the swarm keeps running)">
+        <button className="chip win-btn" onClick={() => window.close()} title="Close this window (the bots keep running)">
           ×
         </button>
       </div>
       <div className="popout-body">
-        <CommandCenter inWindow />
+        <LiveDesk inWindow />
       </div>
     </div>
   );

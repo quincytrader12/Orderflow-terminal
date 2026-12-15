@@ -97,6 +97,29 @@ export function geneSpace(model, style) {
 }
 
 /** the structural genes decide which engine a bot runs on (bots that share them share one engine) */
+/**
+ * A lesson learned from losing trades: a direction or a session (UTC hours) the bot no longer trades.
+ * `g.no` = { dir?: 1 | -1, sess?: ['asia' | 'london' | 'ny' | 'late'] }.
+ */
+export const SESSIONS = { asia: [0, 7], london: [7, 12], ny: [12, 20], late: [20, 24] };
+export function sessionOf(t) {
+  const h = new Date(t).getUTCHours();
+  for (const [k, [a, b]] of Object.entries(SESSIONS)) if (h >= a && h < b) return k;
+  return 'late';
+}
+export function blockedBy(no, dir, t) {
+  if (!no) return false;
+  if (no.dir && no.dir === dir) return true;
+  return !!no.sess?.length && no.sess.includes(sessionOf(t));
+}
+export function lessonWords(no) {
+  if (!no) return '';
+  const out = [];
+  if (no.dir) out.push(no.dir > 0 ? 'no longs' : 'no shorts');
+  if (no.sess?.length) out.push(`not in ${no.sess.map((s) => ({ asia: 'Asia', london: 'London', ny: 'New York', late: 'the late session' })[s] ?? s).join(' or ')}`);
+  return out.join(', ');
+}
+
 export function engineKey(g) {
   return `${g.tf}|${g.htf}|${g.anchor}|${g.k}|${g.dispK}`;
 }
@@ -189,6 +212,8 @@ export class Bot {
     if (!g.wknd && e.q?.weekend) return null;
     const o = this.setup(e);
     if (!o) return null;
+    // what it learned from its losing trades
+    if (g.no && blockedBy(g.no, o.dir, ev.t)) return null;
     // models with their own clock (the Silver Bullet hours, the opening ranges, the CRT candles) skip the killzone gene
     if (g.kz !== 'any' && !MODELS[this.model]?.ownTime && !e.inKz(g.kz)) return null;
     if (g.bias !== 'none' && e.bias(g.bias) !== o.dir) return null;

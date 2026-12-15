@@ -341,6 +341,17 @@ let lab;
 let hft = null;
 /** the Bot Forge (electron/forge): ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live only when you say */
 let forge = null;
+/** the Live desk's exchange key (a Hyperliquid API wallet): what the Forge and the HFT desk trade live with — the
+ * crypto swarm's key until you choose one on the Live desk */
+const liveKey = () => {
+  try {
+    const id = db?.get('live:key');
+    if (id && vault.list().some((r) => r.id === id)) return id;
+  } catch {
+    /* fall back */
+  }
+  return cswarm?.secretId ?? '';
+};
 /** the economic calendar (electron/forge/news.mjs): the Calendar panel and the Forge's news filter read it */
 let calendar = null;
 let calBusy = null;
@@ -1095,6 +1106,17 @@ function registerIpc() {
     if (!forge) throw new Error('the Bot Forge starts about two minutes after the app');
     return forge;
   };
+  // the Live desk: its exchange key (live trades of the Forge and the HFT desk)
+  handle('live:key', () => liveKey() || null);
+  handle('live:setKey', (_e, id) => {
+    const rec = id ? vault.list().find((r) => r.id === String(id)) : null;
+    if (id && (!rec || rec.kind !== 'exchange')) throw new Error('choose an exchange key from Keys');
+    if (rec && rec.exchange !== 'hyperliquid') throw new Error('the Live desk trades on Hyperliquid — choose a Hyperliquid API wallet key');
+    if (forge?.armed || hft?.armed) throw new Error('disarm the Forge and the HFT desk before changing the live account');
+    db.set('live:key', rec ? rec.id : null);
+    log('info', `Live desk: live account ${rec ? `set (${rec.label ?? 'Hyperliquid'})` : 'cleared'}`);
+    return liveKey() || null;
+  });
   handle('forge:state', () => (forge ? forge.view() : null));
   handle('forge:config', (_e, patch) => fg().setCfg(patch ?? {}));
   handle('forge:deploy', (_e, id) => {
@@ -2211,7 +2233,7 @@ app.whenReady().then(async () => {
               // the Bot Forge comes first: while its breeder runs, the HFT breeder takes a smaller share of the processor
               forgeBreeding: () => !!forge?.worker && !forge.pausedBy && !/^loading candles/.test(forge.workerNote ?? ''),
               swarmHolds: (coin) => (cswarm?.mode === 'live' && !!cswarm.openOn(coin)) || !!forge?.live.holds(coin),
-              secretOf: () => cswarm?.secretId ?? '',
+              secretOf: liveKey,
               // live HFT trades go to the trade journal (paper ones would be thousands a day: they stay on the desk)
               // a strategy whose paper record proved it ready for live: a Telegram message (once per strategy)
               onReady: async (info) => {
@@ -2230,7 +2252,7 @@ app.whenReady().then(async () => {
               },
               onTrade: (tr) => {
                 if (!tr.live) return;
-                journal.record(fromSwarm({ id: `hft-${tr.id}-${tr.t1}`, labId: `hft:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, setup: 'HFT desk', why: tr.name }, { labName: `HFT · ${tr.name}`, venue: venueOf(cswarm?.secretId) }));
+                journal.record(fromSwarm({ id: `hft-${tr.id}-${tr.t1}`, labId: `hft:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, setup: 'HFT desk', why: tr.name }, { labName: `HFT · ${tr.name}`, venue: venueOf(liveKey()) }));
               },
             });
             hft.start();
@@ -2253,7 +2275,7 @@ app.whenReady().then(async () => {
               makeWorker: () => new Worker(forgeWorkerPath, { resourceLimits: { maxOldGenerationSizeMb: 448 } }),
               // Hyperliquid keeps one position a coin: the Forge keeps off what the HFT desk or the swarm holds live
               othersHold: (coin) => !!hft?.holdsLive?.(coin) || (cswarm?.mode === 'live' && !!cswarm.openOn(coin)),
-              secretOf: () => cswarm?.secretId ?? '',
+              secretOf: liveKey,
               // the app's economic calendar behind the news filter (read by refreshCal)
               calendar: calendarOf(),
               fetchText: calFetchText,
@@ -2271,7 +2293,7 @@ app.whenReady().then(async () => {
               },
               onTrade: (tr) => {
                 if (!tr.live) return;
-                journal.record(fromSwarm({ id: `forge-${tr.id}-${tr.t1}`, labId: `forge:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, setup: 'Bot Forge', why: tr.name }, { labName: `Forge · ${tr.name}`, venue: venueOf(cswarm?.secretId) }));
+                journal.record(fromSwarm({ id: `forge-${tr.id}-${tr.t1}`, labId: `forge:${tr.id}`, mode: 'live', coin: tr.coin, side: tr.dir > 0 ? 'buy' : 'sell', entry: tr.entry, exit: tr.exit, pnl: tr.usd, openedAt: tr.t0, closedAt: tr.t1, reason: tr.why, r: tr.r, setup: 'Bot Forge', why: tr.name }, { labName: `Forge · ${tr.name}`, venue: venueOf(liveKey()) }));
               },
             });
             forge.start();

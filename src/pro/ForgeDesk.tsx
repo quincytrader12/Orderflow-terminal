@@ -659,7 +659,12 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
         </div>
       )}
       {d.confirmed && d.mode !== "live" && <div className="hft-gaps ok">Confirmed — it stays on paper until you set it live.</div>}
-      {d.failedOpt && <div className="hft-gaps warn">{d.failedOpt.why} — kept because {d.mode === "live" ? "it is set live" : d.pinned ? "it is pinned" : "you put it on paper"}.</div>}
+      {d.failedOpt && <div className="hft-gaps warn">{d.failedOpt.why} — kept because {d.mode === "live" ? "it is set live" : "it is pinned"}.</div>}
+      {d.cycle && (
+        <div className={`hft-gaps ${d.cycle.state === "probation" ? "" : "warn"}`} title={d.cycle.why} data-forge-cycle>
+          {d.cycle.state === "learning" ? "Losing — reviewing its losses" : d.cycle.state === "reopt" ? "Losing — re-optimising" : `Probation after it ${d.cycle.how}: ${d.cycle.since}/${d.cycle.need} trades${d.cycle.avgR !== null && Number.isFinite(d.cycle.avgR) ? `, ${sR(d.cycle.avgR)} R a trade` : ""} — dropped if still losing`}
+        </div>
+      )}
     </>
   );
   const setMode = (m: "paper" | "live") => {

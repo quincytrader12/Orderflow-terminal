@@ -103,6 +103,10 @@ contextBridge.exposeInMainWorld('novus', {
       return () => calendarListeners.delete(fn);
     },
   },
+  live: {
+    key: () => call('live:key'),
+    setKey: (id) => call('live:setKey', id),
+  },
   forge: {
     state: () => call('forge:state'),
     config: (patch) => call('forge:config', patch),

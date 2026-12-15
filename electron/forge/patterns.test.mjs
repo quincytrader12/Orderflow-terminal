@@ -204,3 +204,32 @@ describe('forge pattern lab', () => {
     expect(Array.isArray(res.found)).toBe(true);
   });
 });
+
+describe('lessons from losing trades', () => {
+  it('a lesson filters the backtest and the replay alike, and is tested against the bot as it was', async () => {
+    const { learn } = await import('./breed.mjs');
+    const r = rng(21);
+    const datas = new Map([
+      ['A', walk(12, r)],
+      ['B', walk(12, r)],
+    ]);
+    let checked = 0;
+    for (const m of ['ict2022', 'turtle', 'smcOb', 'ifvg']) {
+      const g = randomGenes(m, 'scalp', r);
+      Object.assign(g, { tf: 5, htf: 60, anchor: 'ny17', k: 2, dispK: 1.2 });
+      const base = runMany(datas, [{ id: 'x', model: m, g }]).get('x');
+      if (!base.some((t) => t.dir === -1)) continue;
+      const gl = { ...g, no: { dir: -1 } };
+      const got = runMany(datas, [{ id: 'x', model: m, g: gl }]).get('x');
+      expect(got.every((t) => t.dir === 1)).toBe(true);
+      const occ = scanMany(datas, [{ id: 'x', model: m, g: gl }]).get('x');
+      expect(replay(datas, occ, gl, m).length).toBe(got.length);
+      const res = learn(datas, { id: 'x', model: m, style: 'scalp', g }, { no: { dir: -1 } });
+      expect(res.g.no).toEqual({ dir: -1 });
+      expect(typeof res.ok).toBe('boolean');
+      expect(res.after.all.trades).toBe(got.length);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
+});

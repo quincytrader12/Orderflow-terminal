@@ -63,7 +63,7 @@ export function RunningBar() {
       )}
       <div className="rb-line">
         <span className={swarmOn ? 'rb-ok' : 'rb-idle'}>{swarmOn ? '● ' : '○ '}</span>
-        {swarmOn ? `Crypto swarm ${cs!.mode === 'live' ? 'LIVE' : 'on · paper'}` : 'Crypto swarm off'}
+        {swarmOn ? `Old crypto swarm ${cs!.mode === 'live' ? 'LIVE' : 'on · paper'}` : 'Old crypto swarm off'}
       </div>
     </div>
   );
