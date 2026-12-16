@@ -25,6 +25,40 @@ export function warmFrom(t, warmDays = 3) {
   return from;
 }
 
+/**
+ * Position management, one closed minute at a time (the same rule in the paper simulator, the pattern
+ * lab's walk and the live desk): the most the trade has run its way (`peak`, in R); a momentum exit when it
+ * has run at least 1 R and the minute closes back through its `mo`-minute average against it; the
+ * breakeven at `be` R; and the profit lock: once it has run `lkAt` R the stop follows the run up, giving
+ * back at most the share `lk` of it. State lives on P (peak, ema, beDone, locked, stop).
+ * @returns { exit, stop } — exit at this close, or the stop from the next minute
+ */
+/** exits that are stop orders: a gap through them fills at the open */
+export const STOPS = new Set(['stop', 'breakeven', 'profit lock']);
+
+export function manageStep(P, entry, risk, h, l, c) {
+  const dir = P.dir;
+  const fav = risk > 0 ? ((dir > 0 ? h - entry : entry - l) / risk) : 0;
+  if (fav > (P.peak ?? 0)) P.peak = fav;
+  if (P.mo > 0) {
+    P.ema = Number.isFinite(P.ema) ? P.ema + (2 / (P.mo + 1)) * (c - P.ema) : c;
+    if (P.peak >= 1 && (c - P.ema) * dir < 0 && (c - entry) * dir > 0) return { exit: true, stop: P.stop };
+  }
+  let stop = P.stop;
+  if (P.be && !P.beDone && P.peak >= P.be) {
+    P.beDone = true;
+    if ((entry - stop) * dir > 0) stop = entry;
+  }
+  if (P.lk > 0 && P.peak >= (P.lkAt ?? 2)) {
+    const lvl = entry + dir * risk * P.peak * (1 - P.lk);
+    if ((lvl - stop) * dir > 0) {
+      stop = lvl;
+      P.locked = true;
+    }
+  }
+  return { exit: false, stop };
+}
+
 export class BotSim {
   /**
    * @param o.costs  FORGE_COSTS-shaped
@@ -89,7 +123,7 @@ export class BotSim {
         return null;
       }
       this.tot.filled++;
-      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + q.hold * MIN, maker, be: q.be ?? 0, beDone: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
+      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + q.hold * MIN, maker, be: q.be ?? 0, beDone: false, lk: q.lk ?? 0, lkAt: q.lkAt ?? 2, mo: q.mo ?? 0, ema: fill, peak: 0, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
       this.order = null;
       this.state = 'in';
       // the fill's own minute: only the stop (a market fill at the open sees the whole minute after it)
@@ -103,14 +137,13 @@ export class BotSim {
     const thr = C.thrBps / 1e4;
     const stopHit = P.dir > 0 ? l <= P.stop : h >= P.stop;
     const tgtHit = P.dir > 0 ? h >= P.target * (1 + thr) : l <= P.target * (1 - thr);
-    if (stopHit) return this.exit(P.stop, t, P.beDone && P.stop === P.entry ? 'breakeven' : 'stop', false, o);
+    if (stopHit) return this.exit(P.stop, t, P.locked ? 'profit lock' : P.beDone && P.stop === P.entry ? 'breakeven' : 'stop', false, o);
     if (tgtHit) return this.exit(P.target, t, 'target', true);
     if (t + MIN >= P.until) return this.exit(c, t, 'time', false);
-    // breakeven: once price has run one R, the stop moves to the entry (from the next minute)
-    if (P.be && !P.beDone && (P.dir > 0 ? h >= P.entry + P.risk * P.be : l <= P.entry - P.risk * P.be)) {
-      P.beDone = true;
-      P.stop = P.entry;
-    }
+    // position management (manageStep): the momentum exit at this close, the breakeven and the profit lock from the next minute
+    const m = manageStep(P, P.entry, P.risk, h, l, c);
+    if (m.exit) return this.exit(c, t, 'momentum', false);
+    P.stop = m.stop;
     return null;
   }
 
@@ -120,14 +153,14 @@ export class BotSim {
     const P = this.pos;
     let fill = px;
     // a stop gapped through: filled at the open
-    if (why === 'stop' && Number.isFinite(open) && (P.dir > 0 ? open < px : open > px)) fill = open;
+    if (STOPS.has(why) && Number.isFinite(open) && (P.dir > 0 ? open < px : open > px)) fill = open;
     if (!maker) fill *= 1 - (P.dir * C.slipBps) / 1e4;
     const gross = ((fill - P.entry) / P.entry) * P.dir * 1e4;
     const fees = (P.maker ? C.makerBps : C.takerBps) + (maker ? C.makerBps : C.takerBps);
     const net = gross - fees;
     const riskBps = (Math.abs(P.entry - P.stop0) / P.entry) * 1e4;
     const r = riskBps > 0 ? net / riskBps : 0;
-    const tr = { t0: P.at, t1: t + MIN, dir: P.dir, entry: P.entry, exit: fill, stop: P.stop0, target: P.target, gross, net, r, riskBps, why, makerIn: P.maker, tag: P.why };
+    const tr = { t0: P.at, t1: t + MIN, dir: P.dir, entry: P.entry, exit: fill, stop: P.stop0, target: P.target, gross, net, r, riskBps, why, makerIn: P.maker, tag: P.why, peak: +(why === 'target' && P.risk > 0 ? Math.max(P.peak ?? 0, Math.abs(P.target - P.entry) / P.risk) : (P.peak ?? 0)).toFixed(2) };
     this.trades.push(tr);
     if (this.trades.length > this.keep) this.trades.splice(0, this.trades.length - this.keep);
     const T = this.tot;

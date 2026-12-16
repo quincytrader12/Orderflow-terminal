@@ -24,14 +24,14 @@ import { Engine } from './concepts.mjs';
 import { Bot, MODELS, geneSpace, engineKey, blockedBy } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, statsOf, warmFrom } from './sim.mjs';
+import { FORGE_COSTS, manageStep, statsOf, warmFrom, STOPS } from './sim.mjs';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
 
 /** the genes the lab fits from the pattern's statistics; the breeder breeds only the others (the pattern) */
-export const FIT_KEYS = new Set(['pad', 'minStop', 'tgt', 'rr', 'minRR', 'be', 'ttl', 'hold', 'tfix', 'kz', 'bias', 'news', 'nwin', 'wknd']);
+export const FIT_KEYS = new Set(['pad', 'minStop', 'tgt', 'rr', 'minRR', 'be', 'lk', 'lkAt', 'mo', 'ttl', 'hold', 'tfix', 'kz', 'bias', 'news', 'nwin', 'wknd']);
 export const BIAS_KINDS = ['htf', 'day', 'open', 'trend', 'moDisc', 'toTrend', 'toDisc'];
 const NEWS_WINS = [15, 30, 60];
 const NEWS_OPTS = NEWS_LEVELS.filter((x) => x !== 'off').flatMap((lv) => NEWS_WINS.map((w) => [lv, w]));
@@ -173,7 +173,7 @@ const OUT = { kind: 0, end: 0, r: 0, net: 0, gross: 0, fill: 0, exit: 0, stop: 0
 
 function close(data, z, px, why, makerOut, open, dir, C) {
   let fill = px;
-  if (why === 'stop' && Number.isFinite(open) && (dir > 0 ? open < px : open > px)) fill = open;
+  if (STOPS.has(why) && Number.isFinite(open) && (dir > 0 ? open < px : open > px)) fill = open;
   if (!makerOut) fill *= 1 - (dir * C.slipBps) / 1e4;
   const gross = ((fill - OUT.fill) / OUT.fill) * dir * 1e4;
   const fees = (OUT.maker ? C.makerBps : C.takerBps) + (makerOut ? C.makerBps : C.takerBps);
@@ -269,20 +269,32 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   OUT.stop = stop;
   OUT.target = target;
   OUT.maker = maker;
+  OUT.peak = 0;
   const until = t[y] + b.hold * MIN;
   const riskF = Math.abs(fill - stop);
   if (dir > 0 ? l[y] <= stop : h[y] >= stop) return close(data, y, stop, 'stop', false, o[y], dir, C);
   if (oc.type === 'market' && (dir > 0 ? h[y] >= target * (1 + thr) : l[y] <= target * (1 - thr))) return close(data, y, target, 'target', true, NaN, dir, C);
-  let st = stop;
-  let beDone = false;
+  // position management: the same rule as the paper simulator (manageStep)
+  const P = { dir, stop, be: p.be ?? 0, beDone: false, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ema: fill, peak: 0, locked: false };
   for (let z = y + 1; z < n; z++) {
-    if (dir > 0 ? l[z] <= st : h[z] >= st) return close(data, z, st, beDone && st === fill ? 'breakeven' : 'stop', false, o[z], dir, C);
-    if (dir > 0 ? h[z] >= target * (1 + thr) : l[z] <= target * (1 - thr)) return close(data, z, target, 'target', true, NaN, dir, C);
-    if (t[z] + MIN >= until) return close(data, z, c[z], 'time', false, NaN, dir, C);
-    if (p.be && !beDone && (dir > 0 ? h[z] >= fill + riskF * p.be : l[z] <= fill - riskF * p.be)) {
-      beDone = true;
-      st = fill;
+    if (dir > 0 ? l[z] <= P.stop : h[z] >= P.stop) {
+      OUT.peak = P.peak;
+      return close(data, z, P.stop, P.locked ? 'profit lock' : P.beDone && P.stop === fill ? 'breakeven' : 'stop', false, o[z], dir, C);
     }
+    if (dir > 0 ? h[z] >= target * (1 + thr) : l[z] <= target * (1 - thr)) {
+      OUT.peak = Math.max(P.peak, Math.abs(target - fill) / riskF);
+      return close(data, z, target, 'target', true, NaN, dir, C);
+    }
+    if (t[z] + MIN >= until) {
+      OUT.peak = P.peak;
+      return close(data, z, c[z], 'time', false, NaN, dir, C);
+    }
+    const m = manageStep(P, fill, riskF, h[z], l[z], c[z]);
+    if (m.exit) {
+      OUT.peak = P.peak;
+      return close(data, z, c[z], 'momentum', false, NaN, dir, C);
+    }
+    P.stop = m.stop;
   }
   OUT.kind = 3;
   return OUT;
@@ -291,7 +303,7 @@ export function play(data, oc, p, C = FORGE_COSTS) {
 /** the result in R of an exit (as BotSim.exit) */
 function rOf(px, why, makerOut, open, fill, makerIn, stop, dir, C) {
   let x = px;
-  if (why === 'stop' && Number.isFinite(open) && (dir > 0 ? open < px : open > px)) x = open;
+  if (STOPS.has(why) && Number.isFinite(open) && (dir > 0 ? open < px : open > px)) x = open;
   if (!makerOut) x *= 1 - (dir * C.slipBps) / 1e4;
   const net = ((x - fill) / fill) * dir * 1e4 - (makerIn ? C.makerBps : C.takerBps) - (makerOut ? C.makerBps : C.takerBps);
   const riskBps = (Math.abs(fill - stop) / fill) * 1e4;
@@ -420,9 +432,9 @@ function pathOf(data, oc, p, C) {
 
 /** a bot's execution genes as a bracket */
 export function paramsOf(g) {
-  return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4 };
+  return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4, lk: g.lk ?? 0, lkAt: g.lkAt ?? 2, mo: g.mo ?? 0 };
 }
-const pkey = (p) => `${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}`;
+const pkey = (p) => `${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}`;
 
 /** a bot's gates as bit positions in an occurrence's masks */
 export function gateOf(g, model) {
@@ -479,7 +491,7 @@ export function replay(datas, occ, g, model, { costs = FORGE_COSTS, t0 = -Infini
         continue;
       }
       busy = R.end;
-      if (R.kind === 2) out.push({ t0: R.at, t1: R.t1, dir: oc.dir, entry: R.fill, exit: R.exit, stop: R.stop, target: R.target, gross: R.gross, net: R.net, r: R.r, riskBps: R.riskBps, why: R.why, makerIn: R.maker, tag: '', coin });
+      if (R.kind === 2) out.push({ t0: R.at, t1: R.t1, dir: oc.dir, entry: R.fill, exit: R.exit, stop: R.stop, target: R.target, gross: R.gross, net: R.net, r: R.r, riskBps: R.riskBps, why: R.why, makerIn: R.maker, tag: '', coin, peak: +(R.peak ?? 0).toFixed(2) });
     }
   }
   out.sort((a, b) => a.t0 - b.t0);
@@ -525,7 +537,7 @@ class Lab {
   prefill(ins, ps) {
     const groups = new Map();
     for (const p of ps) {
-      if (p.be) continue;
+      if (p.be || p.lk || p.mo) continue;
       const k = `${p.pad}|${p.minStop}|${p.hold}|${p.ttl}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(p);
@@ -652,7 +664,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   const hasOwn = ins.filter((it) => it.oc.far || (it.oc.tgt > 0 && (it.oc.tgt - it.oc.entry) * it.oc.dir > 0)).length >= 0.3 * ins.length;
   const T = targets(sp, hasOwn);
   const anyLimit = ins.some((it) => it.oc.type === 'limit');
-  let ex = { be: 0, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0] };
+  let ex = { be: 0, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: 0, lkAt: 2, mo: 0 };
   const stopTarget = () =>
     plateauPick(
       lab,
@@ -715,12 +727,27 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
     ],
     minN,
   ).best;
-  if (b) ex = { be: b.p.be, hold: b.p.hold, ttl: b.p.ttl };
+  if (b) ex = { ...ex, be: b.p.be, hold: b.p.hold, ttl: b.p.ttl };
+  // M: managing the position, fitted on this pattern's own instances — how far its trades run and where
+  // they turn: the profit lock (how much of a run it may give back, from how far) and the momentum exit.
+  // "None" is one of the choices: management is kept only where it makes this pattern more.
+  const LOCKS = [{ lk: 0, lkAt: 2 }, ...(sp.lk ?? []).filter((v) => v > 0).flatMap((lk) => (sp.lkAt ?? [2]).map((lkAt) => ({ lk, lkAt })))];
+  const mg = plateauPick(
+    lab,
+    ins,
+    { ...tStop, ...ex },
+    [
+      ['lock', LOCKS],
+      ['mo', sp.mo ?? [0]],
+    ],
+    minN,
+  ).best;
+  if (mg) ex = { ...ex, lk: mg.p.lk ?? 0, lkAt: mg.p.lkAt ?? 2, mo: mg.p.mo ?? 0 };
   // C: the stop and the target again, with that hold, on the instances the conditions keep
   cell = stopTarget();
   if (!cell) return null;
   p = cell.p;
-  const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, ...gates };
+  const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ...gates };
   return { g, card: cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) };
 }
 

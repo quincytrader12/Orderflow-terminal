@@ -99,6 +99,8 @@ export const LOSING = { trades: 25, avgR: -0.1, t: -1.5 };
  * `days`), and if it is still losing it is dropped and the strongest bot waiting takes its place.
  */
 export const CYCLE = { trades: 15, days: 5, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
+/** training while running: a closed trade that had run `peak` R and kept under `keep` of it re-fits the exits (at most once per `gapMs`) */
+export const GIVEBACK = { peak: 2.5, keep: 0.4, gapMs: 60 * 60_000 };
 /** a bot dropped for failing re-optimisation is not loaded again for this long (unless bred again later) */
 const DROP_MS = 24 * HOUR;
 /** live trial: half the risk, judged against its paper twin */
@@ -712,6 +714,8 @@ export class ForgeDesk {
 
   /** a closed minute of a coin: every bot's paper fills, then the engines, then the bots' decisions */
   onMinute(coin, b) {
+    // a live position's momentum exit reads closed minutes
+    this.live.minute?.(coin, b.c);
     for (const d of this.deployed) {
       if (d.on === false) continue;
       const r = this.run.get(d.id);
@@ -763,7 +767,21 @@ export class ForgeDesk {
     }
     this.onTrade({ ...t, id: d.id, name: d.name, live: false });
     this.emit('trade', { id: d.id, coin, r: tr.r, why: tr.why });
+    this.gaveBack(d, tr);
     this.persistSoon();
+  }
+
+  /** training while it runs: a trade that gave back most of a big run re-fits its management on the newest data now */
+  gaveBack(d, tr) {
+    const peak = tr.peak ?? 0;
+    if (!d || !(peak >= GIVEBACK.peak) || !(tr.r < peak * GIVEBACK.keep)) return;
+    const now = this.now();
+    d.givebacks = (d.givebacks ?? 0) + 1;
+    if (now - (d.gaveBackAt ?? 0) < GIVEBACK.gapMs || ['reopt', 'learning'].includes(d.cycle?.state)) return;
+    d.gaveBackAt = now;
+    d.retunedAt = 0;
+    d.reoptWhy = `gave back a ${peak.toFixed(1)}R run (closed ${fmtR(tr.r)}R)`;
+    this.say(`${d.name}: gave back ${peak.toFixed(1)}R → ${fmtR(tr.r)}R — re-fitting its exits`);
   }
 
   lifeOf(d) {
@@ -1091,7 +1109,7 @@ export class ForgeDesk {
     d.g = res.g;
     d.key = this.keyOf(d.model, d.g);
     d.name = botName(d.model, d.g);
-    d.params.push({ at: this.now(), g: res.g, why: `execution re-fitted from the pattern's newest statistics: ${fmtR(res.before?.rec)} → ${fmtR(res.after?.rec)} R a trade on the last 3 weeks`, from: changes(old, res.g) });
+    d.params.push({ at: this.now(), g: res.g, why: `${why ? `${why}: ` : ''}execution re-fitted from the pattern's newest statistics: ${fmtR(res.before?.rec)} → ${fmtR(res.after?.rec)} R a trade on the last 3 weeks`, from: changes(old, res.g) });
     if (d.params.length > 20) d.params.splice(1, d.params.length - 20);
     d.settledAt = this.now();
     this.attachLater(d);
@@ -1377,6 +1395,7 @@ export class ForgeDesk {
     if (tr.r > 0) T.up += tr.r;
     else T.dn -= tr.r;
     if (d?.trial) d.trial.live.push(tr.r);
+    this.gaveBack(d, tr);
     this.onTrade(tr);
     this.say(`${tr.name}: live ${tr.coin} closed (${tr.why}) ${tr.usd >= 0 ? '+' : '−'}$${Math.abs(tr.usd).toFixed(2)}`);
     this.save();

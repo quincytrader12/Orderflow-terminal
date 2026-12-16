@@ -80,6 +80,13 @@ export class ForgeLive {
       target: ord.target,
       be: ord.be ?? 0,
       beDone: false,
+      lk: ord.lk ?? 0,
+      lkAt: ord.lkAt ?? 2,
+      mo: ord.mo ?? 0,
+      peak: 0,
+      ema: NaN,
+      locked: false,
+      exitNow: false,
       riskUsd,
       size,
       filled: 0,
@@ -165,7 +172,7 @@ export class ForgeLive {
     const [s, t] = await Promise.all([p.stopId ? this.ccxt.orderStatus(secret, p.stopId, sym).catch(() => null) : null, p.tgtId ? this.ccxt.orderStatus(secret, p.tgtId, sym).catch(() => null) : null]);
     if (s && s.status === 'closed') {
       if (p.tgtId) await this.ccxt.cancelOrder(secret, p.tgtId, sym).catch(() => undefined);
-      return this.finish(p, s.average || p.stop, p.beDone && p.stop === p.entryPx ? 'breakeven' : 'stop', false);
+      return this.finish(p, s.average || p.stop, p.locked ? 'profit lock' : p.beDone && p.stop === p.entryPx ? 'breakeven' : 'stop', false);
     }
     if (t && t.status === 'closed') {
       if (p.stopId) await this.ccxt.cancelOrder(secret, p.stopId, sym).catch(() => undefined);
@@ -183,22 +190,54 @@ export class ForgeLive {
       await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short');
       return this.finish(p, this.priceOf(p.coin), 'time', false);
     }
-    // breakeven: the stop to the entry once price has run `be` R
     const px = this.priceOf(p.coin);
     const risk = Math.abs(p.entryPx - p.stop0);
-    if (p.be > 0 && !p.beDone && px > 0 && (px - p.entryPx) * p.dir >= risk * p.be) {
-      const old = p.stopId;
-      try {
-        const r = await this.ccxt.placeOrder(secret, { symbol: sym, side: p.dir > 0 ? 'sell' : 'buy', type: 'stop-market', triggerPrice: p.entryPx, size: p.filled, sizeMode: 'base', reduceOnly: true, refPx: px }, { hft: true });
-        p.stopId = r.id;
-        p.stop = p.entryPx;
-        p.beDone = true;
-        if (old) await this.ccxt.cancelOrder(secret, old, sym).catch(() => undefined);
-      } catch (err) {
-        // the old stop stays: the position is never left without one
-        p.beDone = true;
-        this.say(`${p.coin}: could not move the stop to breakeven (${err?.message ?? err}) — the original stop stays`, 'warn');
+    // the momentum exit (decided on a closed minute, see minute()): out at market
+    if (p.exitNow) {
+      await this.cancelBoth(p, secret);
+      await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short');
+      return this.finish(p, px || p.entryPx, 'momentum', false);
+    }
+    if (!(px > 0) || !(risk > 0)) return;
+    const fav = ((px - p.entryPx) * p.dir) / risk;
+    if (fav > (p.peak ?? 0)) p.peak = fav;
+    // breakeven: the stop to the entry once price has run `be` R
+    if (p.be > 0 && !p.beDone && p.peak >= p.be) {
+      p.beDone = true;
+      if ((p.entryPx - p.stop) * p.dir > 0) await this.moveStop(p, secret, p.entryPx, px, 'breakeven');
+    }
+    // the profit lock: once it has run `lkAt` R, the stop follows the run, giving back at most `lk` of it
+    // (moved in steps of a quarter R, not on every tick)
+    if (p.lk > 0 && p.peak >= p.lkAt) {
+      const lvl = p.entryPx + p.dir * risk * p.peak * (1 - p.lk);
+      if ((lvl - p.stop) * p.dir >= risk * 0.25 && (px - lvl) * p.dir > 0) {
+        if (await this.moveStop(p, secret, lvl, px, 'the profit lock')) p.locked = true;
       }
+    }
+  }
+
+  /** a closed minute on a coin: the momentum exit's average, and its verdict for the next pass */
+  minute(coin, close) {
+    const p = this.pos.get(coin);
+    if (!p || p.state !== 'open' || !(p.mo > 0) || !(close > 0) || !(p.entryPx > 0)) return;
+    p.ema = Number.isFinite(p.ema) ? p.ema + (2 / (p.mo + 1)) * (close - p.ema) : p.entryPx;
+    if (p.peak >= 1 && (close - p.ema) * p.dir < 0 && (close - p.entryPx) * p.dir > 0) p.exitNow = true;
+  }
+
+  /** the stop moved on the exchange: the new one placed before the old one goes, never none */
+  async moveStop(p, secret, level, px, what) {
+    const sym = hlSymbol(p.coin);
+    const old = p.stopId;
+    try {
+      const r = await this.ccxt.placeOrder(secret, { symbol: sym, side: p.dir > 0 ? 'sell' : 'buy', type: 'stop-market', triggerPrice: level, size: p.filled, sizeMode: 'base', reduceOnly: true, refPx: px }, { hft: true });
+      p.stopId = r.id;
+      p.stop = level;
+      if (old) await this.ccxt.cancelOrder(secret, old, sym).catch(() => undefined);
+      return true;
+    } catch (err) {
+      // the old stop stays: the position is never left without one
+      this.say(`${p.coin}: could not move the stop for ${what} (${err?.message ?? err}) — the previous stop stays`, 'warn');
+      return false;
     }
   }
 
@@ -246,7 +285,7 @@ export class ForgeLive {
     const fee = (p.maker ? this.fees.makerBps : this.fees.takerBps) + (makerOut ? this.fees.makerBps : this.fees.takerBps);
     const net = gross - fee;
     const usd = (net / 1e4) * p.entryPx * p.filled;
-    const tr = { id: p.id, name: p.name, coin: p.coin, dir: p.dir, t0: p.at, t1: this.now(), entry: p.entryPx, exit, size: p.filled, gross, net, usd, r: p.riskUsd > 0 ? usd / p.riskUsd : 0, why, live: true };
+    const tr = { id: p.id, name: p.name, coin: p.coin, dir: p.dir, t0: p.at, t1: this.now(), entry: p.entryPx, exit, size: p.filled, gross, net, usd, r: p.riskUsd > 0 ? usd / p.riskUsd : 0, why, live: true, peak: +(p.peak ?? 0).toFixed(2) };
     this.onClosed(tr);
     return tr;
   }

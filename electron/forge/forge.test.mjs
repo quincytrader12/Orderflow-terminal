@@ -159,6 +159,26 @@ describe('Bot Forge desk', () => {
     fd.stop();
   });
 
+  it('training while it runs: a trade that gives back a big run re-fits its exits now, at most once an hour', () => {
+    const { fd, tick } = desk();
+    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    d.retunedAt = fd.now();
+    const t1 = fd.now();
+    fd.paperTrade(d, 'BTC', { t0: t1 - 30 * MIN, t1, dir: 1, r: 2.9, net: 1, peak: 3.4, why: 'momentum' });
+    expect(d.retunedAt).toBe(t1);
+    fd.paperTrade(d, 'BTC', { t0: t1 - 30 * MIN, t1, dir: 1, r: -1, net: -1, peak: 8, why: 'stop' });
+    expect(d.retunedAt).toBe(0);
+    expect(d.reoptWhy).toMatch(/gave back a 8\.0R run/);
+    d.retunedAt = fd.now();
+    tick(10 * MIN);
+    fd.paperTrade(d, 'BTC', { t0: t1, t1: fd.now(), dir: 1, r: 0.2, net: 0, peak: 4, why: 'stop' });
+    expect(d.retunedAt).not.toBe(0);
+    expect(d.givebacks).toBe(2);
+    fd.stop();
+  });
+
   it('a losing bot learns where its losses cluster, is put on probation, and is dropped for the next strongest if it still loses', () => {
     const { fd, tick } = desk();
     fd.cfg.paperN = 1;
@@ -568,6 +588,35 @@ describe('Bot Forge live orders', () => {
     await live.tick();
     expect(ccxt.closed).toEqual([{ sym: 'ETH/USDC:USDC', side: 'short' }]);
     expect(closed[0].why).toBe('no stop: closed');
+  });
+
+  it('manages a live run: the stop follows the run once it has gone far enough, and momentum turning takes the profit', async () => {
+    const { ccxt, live, closed, setPx } = setup();
+    await live.enter(bot, 'BTC', { dir: 1, type: 'market', stop: 99, target: 120, hold: 600, lk: 0.5, lkAt: 3, mo: 10 }, { riskUsd: 5, maxUsd: 10_000 });
+    ccxt.status.set(ccxt.orders[0].id, { status: 'closed', filled: 5, average: 100 });
+    await live.tick();
+    const first = ccxt.orders.find((o) => o.type === 'stop-market');
+    expect(first.triggerPrice).toBe(99);
+    for (const px of [101, 102.5, 104, 106, 108, 108, 108]) {
+      setPx(px);
+      live.minute('BTC', px);
+      await live.tick();
+    }
+    const stops = ccxt.orders.filter((o) => o.type === 'stop-market');
+    expect(stops.length).toBeGreaterThan(2);
+    const last = stops[stops.length - 1];
+    expect(last.triggerPrice).toBeCloseTo(104, 5);
+    expect(ccxt.cancelled).toContain(first.id);
+    expect(live.pos.get('BTC').peak).toBeCloseTo(8);
+    // the run fades: closes back under the average while still in profit → out at market next pass
+    expect(ccxt.closed.length).toBe(0);
+    for (const c of [107, 106, 105]) live.minute('BTC', c);
+    setPx(105);
+    await live.tick();
+    expect(ccxt.closed).toEqual([{ sym: 'BTC/USDC:USDC', side: 'long' }]);
+    expect(closed[0].why).toBe('momentum');
+    expect(closed[0].r).toBeGreaterThan(4.5);
+    expect(closed[0].peak).toBeCloseTo(8);
   });
 
   it('an unfilled entry is cancelled when its time is up; the kill switch closes what is held', async () => {

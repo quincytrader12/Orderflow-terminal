@@ -57,6 +57,11 @@ const COMMON = {
   minRR: [1, 1.5, 2, 3],
   pad: [0, 0.1, 0.25, 0.5],
   be: [0, 1, 1.5],
+  // position management (sim.mjs manageStep): the profit lock — give back at most this share of the run once
+  // it has run lkAt R — and the momentum exit: out at the close once it is back through its mo-minute average
+  lk: [0, 0.3, 0.5],
+  lkAt: [1, 2, 3],
+  mo: [0, 10, 30],
   ttl: [2, 4, 8, 12],
   minStop: [6, 10, 15, 25],
   wknd: [true, false],
@@ -261,6 +266,9 @@ function finish(e, g, o) {
     hold: Number.isFinite(o.hold) ? Math.max(5, Math.min(1440, o.hold)) : g.hold,
     ttl: e.ev.t + g.ttl * e.tfMs,
     be: g.be,
+    lk: g.lk ?? 0,
+    lkAt: g.lkAt ?? 2,
+    mo: g.mo ?? 0,
     why: o.why ?? '',
   };
 }
@@ -599,6 +607,8 @@ export function describe(model, g) {
   if (g.pad) out.push(`stop ${g.pad} ATR past the pattern`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);
+  if (g.lk) out.push(`lock ${Math.round((1 - g.lk) * 100)}% of the run from ${g.lkAt ?? 2}R`);
+  if (g.mo) out.push(`out when momentum turns (${g.mo}m)`);
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };
 }
 
