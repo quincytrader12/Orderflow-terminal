@@ -7867,8 +7867,15 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .opt-card-foot { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px 8px; border-top: 1px solid var(--border2, var(--border)); }
 .opt-card-line { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .opt-card-btns { display: flex; gap: 6px; flex-wrap: wrap; }
-.opt-card-btns .btn.opt-live { background: color-mix(in srgb, var(--buy) 16%, transparent); border-color: var(--buy); color: var(--buy); font-weight: 700; }
-.opt-card-btns .btn.opt-live:hover:not(:disabled) { background: color-mix(in srgb, var(--buy) 28%, transparent); }
+/* theme-driven, like the other pro panels: the theme's headline colour leads, no fixed reds or greens */
+.opt-card-btns .btn { font-size: 11.5px; padding: 3px 12px; border-radius: 2px; }
+.opt-card-btns .btn.opt-live { background: var(--pro-head, var(--accent)); border-color: var(--pro-head, var(--accent)); color: var(--on-accent, var(--bg)); font-weight: 700; letter-spacing: 0.02em; }
+.opt-card-btns .btn.opt-live:hover:not(:disabled) { filter: brightness(1.12); }
+.opt-card-btns .btn.opt-reject { color: var(--sell); border-color: color-mix(in srgb, var(--sell) 55%, var(--border)); background: transparent; }
+.opt-card-btns .btn.opt-reject:hover:not(:disabled) { background: color-mix(in srgb, var(--sell) 10%, transparent); }
+.opt-desk .hft-h { color: var(--pro-head, var(--muted)); }
+.opt-desk .opt-step-bar > span { background: var(--pro-head, var(--accent)); }
+.opt-desk .hft-win.ready { border-color: color-mix(in srgb, var(--pro-head, var(--accent)) 45%, var(--border)); }
 .opt-desk .pro-table th, .opt-desk .pro-table td { text-align: left; }
 /* a number column in a table stays a table cell (the global .num is an inline-flex chip) */
 .pro-table th.num, .pro-table td.num { display: table-cell; text-align: right; }

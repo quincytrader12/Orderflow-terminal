@@ -267,7 +267,7 @@ function ReadyCard({ b, riskUsd, now, busy, onLive, onReject, onReopt }: { b: Fo
           <button className="btn opt-live" disabled={busy} onClick={onLive} data-opt-live>
             Go live
           </button>
-          <button className="btn danger" disabled={busy} onClick={onReject} data-opt-reject>
+          <button className="btn ghost opt-reject" disabled={busy} onClick={onReject} data-opt-reject>
             Reject
           </button>
           <button className="btn ghost" disabled={busy} onClick={onReopt} title="Re-fit it next, on the newest data">
