@@ -24,6 +24,8 @@ export function readyText({ d, life, gate, model, source, words, trialRisk }) {
           ['Profit factor', pf(life.pf), pf(all.pf)],
           ['t', num(life.t, 1), num(all.t, 1)],
           ['Held-out R', '', r2(oos.avgR)],
+          ['Net R', signedR(life.sumR ?? 0), ''],
+          ['Net $', signedUsd(usd), ''],
         ],
         { header: ['', 'Paper', 'Test'] },
       ),
@@ -57,12 +59,13 @@ export function readyText({ d, life, gate, model, source, words, trialRisk }) {
 }
 
 export function trialText({ kind, d, why, live, paper, n, riskUsd }) {
+  const lr = Number.isFinite(live) ? live * n : NaN;
   const tbl = table(
     [
-      ['Live', String(n), r2(live)],
-      ['Paper twin', '', r2(paper)],
+      ['Live', String(n), r2(live), Number.isFinite(lr) ? signedR(lr) : '—', Number.isFinite(lr) && riskUsd ? signedUsd(lr * riskUsd) : '—'],
+      ['Paper twin', '', r2(paper), '', ''],
     ],
-    { header: ['', 'Trades', 'R a trade'] },
+    { header: ['', 'Trades', 'R/trade', 'R', '$'] },
   );
   if (kind === 'graduated')
     return card([head('🎓', 'Forge live trial passed', esc(d.name)), section('Since it went live', [tbl]), note(`It held up against its paper twin, so it now trades at full risk: $${riskUsd} a trade, within the same gate.`)]);
@@ -72,13 +75,16 @@ export function trialText({ kind, d, why, live, paper, n, riskUsd }) {
 export function dailyText({ rows, live, stats, armed, riskUsd }) {
   const day = rows.reduce((a, r) => a + (r.day.sumR ?? 0), 0);
   const trades = rows.reduce((a, r) => a + (r.day.trades ?? 0), 0);
-  const best = [...rows].filter((r) => r.day.trades).sort((a, b) => b.day.sumR - a.day.sumR);
-  const line = (r) => [esc(r.d.name.slice(0, 30)), String(r.day.trades), signedR(r.day.sumR), signedR(r.life.sumR)];
+  // every bot: its R and what that is in dollars, the day and since it went on paper
+  const byDay = [...rows].sort((a, b) => (b.day.trades ? 1 : 0) - (a.day.trades ? 1 : 0) || (b.day.sumR ?? 0) - (a.day.sumR ?? 0));
+  const line = (r) => [esc(r.d.name.slice(0, 22)), String(r.day.trades ?? 0), signedR(r.day.sumR ?? 0), signedUsd((r.day.sumR ?? 0) * riskUsd), signedR(r.life.sumR ?? 0), signedUsd((r.life.sumR ?? 0) * riskUsd)];
+  const liveRows = rows.filter((r) => r.live);
+  const liveLine = (r) => [esc(r.d.name.slice(0, 22)), String(r.live.dayN), signedR(r.live.dayR), signedUsd(r.live.dayUsd), signedR(r.live.r), signedUsd(r.live.usd)];
   const confirmed = rows.filter((r) => r.confirmed && r.d.mode !== 'live').map((r) => esc(r.d.name));
   return card([
     head('🤖', 'Bot Forge — the day', `${rows.length} bots on paper`),
-    section('Paper, the last 24 h', [`${trades} trades, ${signedR(day)} in all — ${signedUsd(day * riskUsd)} at $${riskUsd} risk a trade.`, best.length ? table([...best.slice(0, 3), ...best.slice(-2).filter((r) => !best.slice(0, 3).includes(r))].map(line), { header: ['', 'Trades', 'Day', 'Since on'] }) : null]),
-    section('Live', [live?.trades ? `${live.trades} trades today, ${signedUsd(live.usd)}.` : 'No live trades today.', armed ? 'The Forge is armed.' : 'The Forge is not armed: no real orders.']),
+    section('Paper, the last 24 h', [`${trades} trades, ${signedR(day)} in all — ${signedUsd(day * riskUsd)} at $${riskUsd} risk a trade.`, byDay.length ? table(byDay.slice(0, 16).map(line), { header: ['', 'Tr', 'Day R', 'Day $', 'All R', 'All $'] }) : null]),
+    section('Live', [live?.trades ? `${live.trades} trades today, ${signedUsd(live.usd)}.` : 'No live trades today.', liveRows.length ? table(liveRows.map(liveLine), { header: ['', 'Tr', 'Day R', 'Day $', 'All R', 'All $'] }) : null, armed ? 'The Forge is armed.' : 'The Forge is not armed: no real orders.']),
     confirmed.length ? section('Confirmed, waiting on you', [confirmed.join(', ')]) : null,
     fine(esc(`The breeder has tested ${stats?.tested ?? 0} bots in ${stats?.gens ?? 0} generations; ${stats?.found ?? 0} passed parameter optimisation (signs of life).`)),
   ]);
@@ -91,12 +97,12 @@ export function statusText(v) {
   const risk = v.cfg?.gate?.riskUsd ?? 0;
   const sum = ds.reduce((a, d) => a + (d.life?.sumR ?? 0), 0);
   const trades = ds.reduce((a, d) => a + (d.life?.trades ?? 0), 0);
-  const line = (d) => [esc(d.name.slice(0, 28)), d.mode === 'live' ? 'LIVE' : d.confirmed ? 'OK' : 'paper', String(d.life?.trades ?? 0), signedR(d.life?.sumR ?? 0)];
+  const line = (d) => [esc(d.name.slice(0, 22)), d.mode === 'live' ? 'LIVE' : d.confirmed ? 'OK' : 'paper', String(d.life?.trades ?? 0), signedR(d.life?.sumR ?? 0), signedUsd((d.life?.sumR ?? 0) * risk)];
   const waiting = ds.filter((d) => !d.confirmed && d.mode !== 'live' && d.gaps?.length).slice(0, 4);
   const b = v.breeder ?? {};
   return card([
     head('🤖', 'Bot Forge', `${ds.length} bot${ds.length === 1 ? '' : 's'} on paper · ${v.armed ? 'ARMED' : 'not armed'}`),
-    ds.length ? section('On paper', [table(ds.slice(0, 12).map(line), { header: ['', '', 'Trades', 'R'] }), `${trades} trades, ${signedR(sum)} in all — ${signedUsd(sum * risk)} at $${risk} risk a trade.`]) : section('On paper', ['Nothing yet: a bot goes on paper as soon as it passes parameter optimisation.']),
+    ds.length ? section('On paper', [table(ds.slice(0, 16).map(line), { header: ['', '', 'Tr', 'R', '$'] }), `${trades} trades, ${signedR(sum)} in all — ${signedUsd(sum * risk)} at $${risk} risk a trade.`]) : section('On paper', ['Nothing yet: a bot goes on paper as soon as it passes parameter optimisation.']),
     waiting.length ? section('Before they are confirmed', waiting.map((d) => `• ${esc(d.name)}: <i>${esc(d.gaps.slice(0, 2).join('; '))}</i>`)) : null,
     v.live?.open?.length ? section('Live now', v.live.open.map((p) => `• ${esc(p.name)} ${p.dir > 0 ? 'long' : 'short'} ${esc(p.coin)} (${esc(p.state)})`)) : null,
     fine(esc(`The breeder: ${b.on ? (b.paused ? 'waiting for memory' : 'running') : 'off'} — ${b.stats?.tested ?? 0} bots tested in ${b.stats?.gens ?? 0} generations, ${b.stats?.found ?? 0} passed parameter optimisation (signs of life). A confirmed bot is sent here with buttons; nothing goes live by itself.`)),

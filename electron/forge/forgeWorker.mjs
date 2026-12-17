@@ -101,7 +101,7 @@ async function serveQueue() {
       const datas = q.bot.coins?.length ? new Map([...b.datas].filter(([c]) => q.bot.coins.includes(c))) : b.datas;
       if (!datas.size) throw new Error('no candles yet for its coins');
       if (q.type === 'retune') {
-        const r = retune(datas, q.bot, { costs: cfg.costs, shouldStop: () => stop });
+        const r = retune(datas, q.bot, { costs: cfg.costs, shouldStop: () => stop, onStep: (step) => post({ type: 'progress', reqId: q.reqId, id: q.bot.id, step }) });
         post({ type: 'retuned', reqId: q.reqId, id: q.bot.id, result: r });
       } else if (q.type === 'learn') {
         const r = learn(datas, q.bot, q.lesson, { costs: cfg.costs, shouldStop: () => stop });

@@ -1,14 +1,13 @@
-// The Live desk: only what trades with real money — the Bot Forge's and the HFT desk's bots set live —
+// The Live desk: only what trades with real money — the Bot Forge's bots set live —
 // with their numbers, their charts and the account they trade on; and the connectors and tools
 // (accounts, keys, Telegram, wallets, the order ticket, the journal) underneath.
 import { useCallback, useEffect, useMemo, useState, type ReactElement } from "react";
-import { desktop, type AccountSnapshot, type ForgeBot, type ForgeView, type HftChart, type HftDeployed, type HftView, type JournalRow, type SecretRecord } from "../desktop/bridge";
+import { desktop, type AccountSnapshot, type ForgeBot, type ForgeView, type HftChart, type JournalRow, type SecretRecord } from "../desktop/bridge";
 import { PANEL_MAP } from "../panels/registry";
 import type { PanelProps } from "../ui/controls";
 import { takePendingDrawer } from "../command/drawer";
 import { openSwarmWindow } from "../command/SwarmWindow";
 import { useForge } from "./ForgeDesk";
-import { useHft } from "./HftDesk";
 import { StrategyCharts, type ChartSource } from "./HftCharts";
 import { switchUi } from "./ProBar";
 import { canPopOut, popOut } from "./Screens";
@@ -36,9 +35,9 @@ const TOOLS: { id: string; label: string }[] = [
 ];
 const toolOf = (t: string | null) => (t && TOOLS.some((x) => x.id === t) ? t : t ? "accounts" : null);
 
-/** one live bot, from either desk */
+/** one live bot */
 interface LiveBot {
-  src: "forge" | "hft";
+  src: "forge";
   id: string;
   name: string;
   coins: string[];
@@ -48,7 +47,6 @@ interface LiveBot {
   winRate: number;
   pf: number;
   sumR: number | null;
-  netBps: number | null;
   usd: number | null;
   position: string;
 }
@@ -67,36 +65,12 @@ function forgeBots(s: ForgeView | null): LiveBot[] {
       winRate: d.live?.winRate ?? NaN,
       pf: d.live?.pf ?? NaN,
       sumR: d.live?.sumR ?? 0,
-      netBps: null,
       usd: d.live?.usd ?? 0,
       position: d.openOn.length ? d.openOn.map((o) => `${o.dir > 0 ? "long" : "short"} ${o.coin}`).join(", ") : d.resting.length ? `resting ${d.resting.join(", ")}` : "flat",
     }));
 }
 
-function hftBots(s: HftView | null, usdOf: Map<string, number>): LiveBot[] {
-  return (s?.deployed ?? [])
-    .filter((d) => d.mode === "live")
-    .map((d: HftDeployed) => {
-      const pos = s?.livePos?.[d.coin];
-      return {
-        src: "hft",
-        id: d.id,
-        name: d.name,
-        coins: [d.coin],
-        on: d.on,
-        trial: d.trial ? (d.trial.paused ? "paused" : d.trial.done ? "full size" : `trial ${d.trial.live.trades}`) : "—",
-        trades: d.trial?.live.trades ?? 0,
-        winRate: d.trial?.live.winRate ?? NaN,
-        pf: d.trial?.live.pf ?? NaN,
-        sumR: null,
-        netBps: d.trial?.live.sumNet ?? 0,
-        usd: usdOf.get(`hft:${d.id}`) ?? 0,
-        position: pos && pos.qty ? `${pos.qty > 0 ? "long" : "short"} ${d.coin} $${Math.abs(pos.usd).toFixed(0)}` : d.resting > 0 ? `${d.resting} resting` : "flat",
-      };
-    });
-}
-
-/** the live journal: the closed live trades of both desks */
+/** the live journal: the Forge's closed live trades */
 function useLiveTrades(): JournalRow[] {
   const [rows, setRows] = useState<JournalRow[]>([]);
   useEffect(() => {
@@ -106,7 +80,7 @@ function useLiveTrades(): JournalRow[] {
     const pull = () =>
       void api
         .list({ mode: "live", limit: 400 })
-        .then((r) => live && setRows(r.filter((x) => /^(forge|hft):/.test(x.strategy_id ?? ""))))
+        .then((r) => live && setRows(r.filter((x) => /^forge:/.test(x.strategy_id ?? ""))))
         .catch(() => undefined);
     pull();
     const t = setInterval(pull, 15_000);
@@ -118,7 +92,7 @@ function useLiveTrades(): JournalRow[] {
   return rows;
 }
 
-/** the live account: the key both desks trade with, and its balance and positions */
+/** the live account: the key the Forge trades with, and its balance and positions */
 function useLiveAccount() {
   const [key, setKey] = useState<string | null>(null);
   const [keys, setKeys] = useState<SecretRecord[]>([]);
@@ -161,7 +135,6 @@ function useLiveAccount() {
 
 export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
   const forge = useForge();
-  const hft = useHft();
   const trades = useLiveTrades();
   const acct = useLiveAccount();
   const [msg, setMsg] = useState("");
@@ -191,12 +164,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
     };
   }, []);
 
-  const usdOf = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const r of trades) if (r.strategy_id) m.set(r.strategy_id, (m.get(r.strategy_id) ?? 0) + (r.pnl ?? 0));
-    return m;
-  }, [trades]);
-  const bots = useMemo(() => [...forgeBots(forge), ...hftBots(hft, usdOf)], [forge, hft, usdOf]);
+  const bots = useMemo(() => forgeBots(forge), [forge]);
   const forgeSrc = useCallback<ChartSource>((id, m, coin) => desktop!.forge!.chart(id, m, coin) as Promise<HftChart>, []);
 
   const act = (p: Promise<unknown> | undefined, done?: string) => {
@@ -211,8 +179,6 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
   if (!desktop) return <div className="pro-empty">The Live desk runs in the desktop app.</div>;
   const dk = desktop;
 
-  const nForge = bots.filter((b) => b.src === "forge").length;
-  const nHft = bots.length - nForge;
   const today = new Date().toISOString().slice(0, 10);
   const dayRows = trades.filter((r) => new Date(r.closed).toISOString().slice(0, 10) === today);
   const dayUsd = dayRows.reduce((a, r) => a + (r.pnl ?? 0), 0);
@@ -224,36 +190,34 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
   const upnl = acct.acct?.positions.reduce((a, p) => a + (p.unrealizedPnl ?? 0), 0) ?? null;
   const openPos = acct.acct?.positions.filter((p) => p.contracts) ?? [];
   const armedF = !!forge?.armed;
-  const armedH = !!hft?.armed;
-  const killed = hft?.gate.killed;
 
-  const arm = (which: "forge" | "hft") => {
-    const names = bots.filter((b) => b.src === which).map((b) => b.name);
+  const arm = () => {
+    const names = bots.map((b) => b.name);
     if (!acct.key) return setMsg("Choose the live account first.");
-    if (!names.length) return setMsg(`No ${which === "forge" ? "Forge" : "HFT"} bot is set live.`);
-    if (!window.confirm(`Arm the ${which === "forge" ? "Bot Forge" : "HFT desk"}?\n\nReal orders on Hyperliquid for: ${names.join(", ")}.\n\nEach goes through its desk's risk gate; a bot new to live starts on a smaller trial and pauses itself if live does clearly worse.`)) return;
-    act(which === "forge" ? dk.forge?.arm(true) : dk.hft?.arm(true), "Armed.");
+    if (!names.length) return setMsg("No Forge bot is set live.");
+    if (!window.confirm(`Arm the Bot Forge?\n\nReal orders on Hyperliquid for: ${names.join(", ")}.\n\nEach goes through the risk gate; a bot new to live starts on a smaller trial and pauses itself if live does clearly worse.`)) return;
+    act(dk.forge?.arm(true), "Armed.");
   };
   const kill = () => {
-    if (!window.confirm("Kill switch: cancel every Forge and HFT order, close every position they hold at market, and disarm both desks?")) return;
-    act(Promise.all([dk.forge?.kill(), dk.hft?.kill()]), "Kill switch: all closed, both desks disarmed.");
+    if (!window.confirm("Kill switch: cancel every Forge order, close every position it holds at market, and disarm?")) return;
+    act(dk.forge?.kill(), "Kill switch: all closed, disarmed.");
   };
-  const toPaper = (b: LiveBot) => act(b.src === "forge" ? dk.forge?.mode(b.id, "paper") : dk.hft?.mode(b.id, "paper"), `${b.name} back on paper.`);
+  const toPaper = (b: LiveBot) => act(dk.forge?.mode(b.id, "paper"), `${b.name} back on paper.`);
 
   return (
     <div className={`hft live-desk${inWindow ? " in-window" : ""}`} data-live-desk>
       <div className="hft-bar">
-        <span className={`farm-dot ${armedF || armedH ? "on" : ""}`} />
+        <span className={`farm-dot ${armedF ? "on" : ""}`} />
         <div className="farm-title">
           <b className="desk-name">LIVE DESK</b>
           <span className="muted">
-            {bots.length ? `${bots.length} live · ${nForge} Forge · ${nHft} HFT` : "Nothing live"} · Forge {armedF ? "armed" : "disarmed"} · HFT {killed ? "killed" : armedH ? "armed" : "disarmed"}
+            {bots.length ? `${bots.length} live` : "Nothing live"} · {armedF ? "armed" : "disarmed"}
           </span>
         </div>
         <span className="grow" />
-        <label className="live-acct" title="The Hyperliquid API wallet both desks trade live with (never the main wallet key)">
+        <label className="live-acct" title="The Hyperliquid API wallet the Forge trades live with (never the main wallet key)">
           <span className="muted">Account</span>
-          <select className="ctl" value={acct.key ?? ""} disabled={busy || armedF || armedH} onFocus={acct.reload} onChange={(e) => void acct.choose(e.target.value || null)} data-live-key>
+          <select className="ctl" value={acct.key ?? ""} disabled={busy || armedF} onFocus={acct.reload} onChange={(e) => void acct.choose(e.target.value || null)} data-live-key>
             <option value="">{acct.keys.length ? "— choose —" : "no Hyperliquid key"}</option>
             {acct.keys.map((k) => (
               <option key={k.id} value={k.id}>
@@ -267,17 +231,8 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
             ● FORGE ARMED
           </button>
         ) : (
-          <button className="btn" disabled={busy || !dk.forge} onClick={() => arm("forge")} data-live-arm-forge>
+          <button className="btn" disabled={busy || !dk.forge} onClick={arm} data-live-arm-forge>
             Arm Forge
-          </button>
-        )}
-        {armedH ? (
-          <button className="btn hft-armed" disabled={busy} onClick={() => act(dk.hft?.arm(false), "HFT disarmed.")} title="Click to disarm the HFT desk">
-            ● HFT ARMED
-          </button>
-        ) : (
-          <button className="btn" disabled={busy || !dk.hft} onClick={() => arm("hft")} data-live-arm-hft>
-            Arm HFT
           </button>
         )}
         {!inWindow && dk.screens && (
@@ -285,7 +240,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
             ⧉ Own window
           </button>
         )}
-        <button className="btn danger hft-kill" disabled={busy} onClick={kill} title="Every Forge and HFT order cancelled, every position closed, both desks disarmed" data-live-kill>
+        <button className="btn danger hft-kill" disabled={busy} onClick={kill} title="Every Forge order cancelled, every position closed, disarmed" data-live-kill>
           ■ KILL SWITCH
         </button>
       </div>
@@ -312,7 +267,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
           <Stat k="Net since live" v={usd(allUsd)} cls={tone(allUsd)} sub={`${trades.length} trades`} />
           <Stat k="Net R" v={withR.length ? sR(sumR, 1) : "—"} cls={tone(sumR)} sub={withR.length ? `${sR(sumR / withR.length)} a trade` : ""} />
           <Stat k="Win rate" v={trades.length ? pc(wins / trades.length) : "—"} />
-          <Stat k="Bots live" v={String(bots.length)} sub={`${nForge} Forge · ${nHft} HFT`} />
+          <Stat k="Bots live" v={String(bots.length)} />
           <Stat k="Positions" v={String(openPos.length)} sub={openPos.map((p) => p.symbol.split("/")[0]).join(" ")} />
         </div>
       </div>
@@ -322,14 +277,13 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
         <table className="pro-table compact live-bots" data-live-bots>
           <thead>
             <tr>
-              <th>Desk</th>
               <th>Bot</th>
               <th>Coins</th>
               <th>Stage</th>
               <th className="num">Trades</th>
               <th className="num">Win</th>
               <th className="num">PF</th>
-              <th className="num">R / bps</th>
+              <th className="num">R</th>
               <th className="num">P&L</th>
               <th>Position</th>
               <th />
@@ -338,16 +292,13 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
           <tbody>
             {bots.map((b) => (
               <tr key={`${b.src}:${b.id}`} className={b.on ? "" : "off"}>
-                <td>
-                  <span className={`hft-tag ${b.src === "forge" ? "ready" : "paper"}`}>{b.src === "forge" ? "FORGE" : "HFT"}</span>
-                </td>
                 <td>{b.name}</td>
                 <td className="muted">{b.coins.join(" ")}</td>
                 <td className="muted">{b.on ? b.trial : "off"}</td>
                 <td className="num">{b.trades}</td>
                 <td className="num">{pc(b.winRate)}</td>
                 <td className="num">{pf(b.pf)}</td>
-                <td className={`num ${tone(b.sumR ?? b.netBps)}`}>{b.sumR !== null ? sR(b.sumR, 1) : `${(b.netBps ?? 0).toFixed(1)} bps`}</td>
+                <td className={`num ${tone(b.sumR)}`}>{sR(b.sumR, 1)}</td>
                 <td className={`num ${tone(b.usd)}`}>{usd(b.usd)}</td>
                 <td>{b.position}</td>
                 <td>
@@ -360,19 +311,19 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
           </tbody>
         </table>
       ) : (
-        <div className="pro-empty live-empty">Nothing live. Set bots live on the Bot Forge or the HFT desk.</div>
+        <div className="pro-empty live-empty">Nothing live. Bots go live from the Optimisation desk.</div>
       )}
 
       {bots.length > 0 && (
         <div className="hft-deployed" data-live-charts>
           {bots.map((b) => (
-            <div key={`${b.src}:${b.id}`} className={`hft-win ${b.src === "forge" ? "forge-win" : ""} live ${b.on ? "" : "off"}`}>
+            <div key={`${b.src}:${b.id}`} className={`hft-win forge-win live ${b.on ? "" : "off"}`}>
               <div className="hft-win-title">
-                <span className="hft-win-coin">{b.src === "forge" ? "FORGE" : b.coins[0]}</span>
+                <span className="hft-win-coin">FORGE</span>
                 <span className="hft-win-name">{b.name}</span>
-                <span className={`hft-tag ${(b.src === "forge" ? armedF : armedH) ? "live" : "wait"}`}>{(b.src === "forge" ? armedF : armedH) ? "LIVE" : "DISARMED"}</span>
+                <span className={`hft-tag ${armedF ? "live" : "wait"}`}>{armedF ? "LIVE" : "DISARMED"}</span>
               </div>
-              {b.src === "forge" ? <StrategyCharts id={b.id} source={forgeSrc} windows={[5, 15, 30, 60, 240, 720, 1440]} start={60} coins={b.coins} /> : <StrategyCharts id={b.id} />}
+              <StrategyCharts id={b.id} source={forgeSrc} windows={[5, 15, 30, 60, 240, 720, 1440]} start={60} coins={b.coins} equity={false} />
               <div className="hft-win-status">
                 <span className={`hft-dot ${b.on ? "live" : ""}`} />
                 <span className="hft-win-state">

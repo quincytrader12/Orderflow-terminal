@@ -1,4 +1,4 @@
-// A deployed HFT strategy as a chart window, as a trading terminal lays out eight charts at once:
+// A deployed bot as a chart window, as a trading terminal lays out eight charts at once:
 // candles on a classic grid with the price scale on the right and the time underneath, a crosshair
 // that reads out each candle, the last price on the scale, every entry, exit and the open position
 // drawn on the candles; an equity pane underneath like an indicator window; and a data panel beside
@@ -6,7 +6,7 @@
 // Every colour is a variable of the terminal's theme: changing the theme repaints the windows.
 // Plain SVG, fed by the desk every three seconds while the window is on screen.
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { desktop, type HftChart } from "../desktop/bridge";
+import type { HftChart } from "../desktop/bridge";
 import { useChartWidth } from "./charts";
 
 const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
@@ -48,19 +48,19 @@ function useOnScreen<T extends Element>() {
   return [ref, on] as const;
 }
 
-/** the desk's chart data for one strategy, every three seconds while on screen */
-/** where a window's chart data comes from: the HFT desk by default, or another desk (the Bot Forge) */
+/** the desk's chart data for one bot, every five seconds while on screen */
+/** where a window's chart data comes from (the Bot Forge) */
 export type ChartSource = (id: string, minutes: number, coin?: string) => Promise<HftChart>;
 
 export function useHftChart(id: string, minutes: number, on: boolean, source?: ChartSource, coin?: string) {
   const [ch, setCh] = useState<HftChart | null>(null);
   useEffect(() => {
-    const get: ChartSource | undefined = source ?? (desktop?.hft?.chart ? (i, m) => desktop!.hft!.chart(i, m) : undefined);
+    const get = source;
     if (!get || !on) return;
     let live = true;
     const pull = () => void get(id, minutes, coin).then((v) => live && setCh(v)).catch(() => undefined);
     pull();
-    const t = setInterval(pull, 3000);
+    const t = setInterval(pull, 5000);
     return () => {
       live = false;
       clearInterval(t);
@@ -381,7 +381,7 @@ export function RecordPanel({ ch, note }: { ch: HftChart; note?: ReactNode }) {
 /** the window's body: its toolbar, the candles, the equity pane and the data panel; `overlay` covers the chart (the strategy's details) */
 const winName = (m: number) => (m < 60 ? `${m}m` : m < 1440 ? `${m / 60}h` : `${m / 1440}d`);
 
-export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30, 60], start = 15, coins }: { id: string; note?: ReactNode; overlay?: ReactNode; source?: ChartSource; windows?: number[]; start?: number; coins?: string[] }) {
+export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30, 60], start = 15, coins, equity = true }: { id: string; note?: ReactNode; overlay?: ReactNode; source?: ChartSource; windows?: number[]; start?: number; coins?: string[]; /** the equity pane under the candles (off where a bot gets one chart only) */ equity?: boolean }) {
   const [ref, on] = useOnScreen<HTMLDivElement>();
   const [minutes, setMinutes] = useState(start);
   // a bot trading several coins: the coin to show (none chosen: the one with a position, else its latest)
@@ -427,7 +427,7 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
           )}
         </div>
         {ch ? <CandleChart ch={ch} /> : <div className="hft-chart-empty" style={{ height: 160 }}>Loading…</div>}
-        {ch && <EquityPane ch={ch} />}
+        {ch && equity && <EquityPane ch={ch} />}
         {overlay && <div className="hft-overlay">{overlay}</div>}
       </div>
       {ch ? <RecordPanel ch={ch} note={note} /> : <div className="hft-side">{note}</div>}

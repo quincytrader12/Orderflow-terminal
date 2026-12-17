@@ -702,46 +702,6 @@ export interface WalletRecord {
   connected_at: number;
 }
 
-/** an HFT strategy's numbers (electron/hft/runner.mjs statsOf) */
-export interface HftStats {
-  trades: number;
-  perDay: number;
-  days: number;
-  winRate: number | null;
-  avgNet: number | null;
-  avgGross: number | null;
-  pf: number | null;
-  sharpe: number | null;
-  t: number | null;
-  maxDD: number | null;
-  retDay: number | null;
-  holdS: number | null;
-  makerIn: number | null;
-}
-export interface HftCand {
-  id: string;
-  fam: string;
-  coin: string;
-  p: Record<string, number | string>;
-  name: string;
-  rule: string;
-  papers: string[];
-  stage: string;
-  why: string;
-  is: HftStats;
-  oos: HftStats;
-  double: HftStats | null;
-  beat: number | null;
-  nudge: { kept: number; tried: number } | null;
-  dsr: number | null;
-  fillRate: number | null;
-  missed: number;
-  hours: number;
-  tried: number;
-  at: number;
-  stale?: boolean;
-  newest?: { stage: string; why: string; avgNet: number | null; perDay: number; trades: number; at: number };
-}
 export interface HftTrade {
   t0: number;
   t1: number;
@@ -756,74 +716,6 @@ export interface HftTrade {
   /** a live trade (real orders), and its entry's slippage in bps */
   live?: boolean;
   slip?: number;
-}
-/** a live strategy's trial: its live trades next to its paper twin's over the same time */
-export interface HftTrial {
-  from: number;
-  usd: number;
-  done: number | null;
-  paused: { at: number; why: string } | null;
-  live: { trades: number; avgNet: number; winRate: number; t: number; sumNet: number; pf: number };
-  paper: { trades: number; avgNet: number; winRate: number; t: number; sumNet: number; pf: number };
-  slipBps: number;
-  slips: number;
-  assumedSlip: number;
-  fillRate: number;
-  judge: number;
-  graduate: number;
-}
-export interface HftLatency {
-  pingMs: number;
-  pingP75: number;
-  orderMs: number;
-  orderP75: number;
-  nPing: number;
-  nOrder: number;
-  from: 'orders' | 'ping' | 'none';
-  measured: number;
-  used: number;
-  auto: boolean;
-  feedLagMs: number | null;
-}
-export interface HftDeployed {
-  id: string;
-  fam: string;
-  coin: string;
-  p: Record<string, number | string>;
-  name: string;
-  rule: string;
-  stage: string;
-  test: HftStats;
-  mode: 'paper' | 'live';
-  on: boolean;
-  at: number;
-  liveCapable: boolean;
-  state: string;
-  live: boolean;
-  tot: { n: number; wins: number; net: number; signals: number; iocMissed: number; restTried: number; restFilled: number; pulled?: number; chased?: number } | null;
-  stats: HftStats;
-  /** every trade since it was deployed */
-  life: HftLife;
-  /** its paper record proved it ready for live */
-  ready: boolean;
-  /** what it still needs to be ready for live */
-  gaps: string[];
-  /** put on paper by the desk itself (it passed the gauntlet) */
-  auto?: boolean;
-  readyAt?: number | null;
-  recent: HftTrade[];
-  lastSignal: { t: number; dir: number; px: number; spread: number } | null;
-  /** its live trial (null: never set live) */
-  trial: HftTrial | null;
-  /** live orders resting on the exchange now, and whether its target rests there */
-  resting: number;
-  liveTp: boolean;
-  /** its order size now: the cap × confidence × calm */
-  size?: { usd: number; conf: number; calm: number; from: string; t?: number };
-  /** the same bet as another deployed strategy (results moving together over the last day) */
-  overlap?: { with: string; name: string; rho: number; n: number; weaker: boolean } | null;
-  /** where its result came from, bps summed over its trades: edge − fees − slippage = net */
-  pnl?: { trades: number; edgeBps: number; feesBps: number; slipBps: number; netBps: number };
 }
 export interface HftLife {
   trades: number;
@@ -1046,6 +938,69 @@ export interface ForgeView {
   models: { id: string; name: string; title: string; school?: string; source: string }[];
   confirm: { scalp: { trades: number; hours: number }; intraday: { trades: number; hours: number }; pf: number; t: number; keep: number; stage: string };
   minTrades: { scalp: number; intraday: number };
+  /** the Optimisation desk (electron/forge/forge.mjs optView) */
+  opt?: ForgeOpt;
+}
+/** a backtest's numbers on the Optimisation desk */
+export interface ForgeOptStats {
+  trades: number;
+  winRate?: number;
+  avgR: number;
+  sumR?: number;
+  pf: number;
+  t: number;
+  maxDD?: number;
+  perDay?: number;
+}
+/** one optimisation: what was asked, why, and what came out */
+export interface ForgeOptRun {
+  at: number;
+  id: string;
+  name: string;
+  ms: number | null;
+  kind: 'retune' | 'lesson' | 'learn' | 'retest';
+  why: string;
+  outcome: string;
+  passes?: boolean;
+  changed?: boolean;
+  changes?: string;
+  note?: string;
+  before?: { rec: number; all: number } | null;
+  after?: { rec: number; all: number } | null;
+  stats?: ForgeOptStats | null;
+  held?: ForgeOptStats | null;
+  curve?: [number, number][];
+  window?: { from: number; split: number; to: number } | null;
+}
+/** a bot that passed its optimisation: the decision is yours */
+export interface ForgeOptReady {
+  id: string;
+  name: string;
+  model: string;
+  style: string;
+  coins: string[];
+  words: string;
+  confirmed: boolean;
+  gaps: string[];
+  pinned: boolean;
+  test: ForgeReport | null;
+  stage: string;
+  opt: ForgeOptRun | null;
+  paper: ForgeLife & { sumR: number; curve: [number, number][] };
+  params: { at: number; why: string; from: string }[];
+  cycle: string;
+  score: number;
+}
+export interface ForgeOpt {
+  job: { id: string; name: string; type: string; why: string; at: number; step: string | null; steps: [string, number][] } | null;
+  queue: { id: string; name: string; why: string; dueAt: number; dueIn: number; urgent: boolean }[];
+  log: ForgeOptRun[];
+  ready: ForgeOptReady[];
+  riskUsd: number;
+  day: { runs: number; passed: number; changed: number; failed: number; dropped: number };
+  worker: boolean;
+  paused: string | null;
+  live: number;
 }
 /** one scheduled release in the economic calendar (electron/forge/news.mjs) */
 export interface CalendarEvent {
@@ -1076,115 +1031,9 @@ export interface MemState {
   level: 'plenty' | 'snug' | 'tight' | 'critical';
   why: string;
   forge: { state: string };
-  hft: { state: string };
   parts: { id: string; bytes: number }[];
 }
-export interface HftCoinView {
-  feed: string;
-  leadFeed: string;
-  error: string | null;
-  lagMs: number | null;
-  days: number;
-  bytes: number;
-  events: number;
-  last: number;
-  live: { mid: number; spreadBps: number; imb1: number; microBps: number; ofiZ: number; flow: number; burst: number; vpin: number; sigmaBps: number; gapBps: number; pairZ: number; bookAge: number } | null;
-}
-export interface HftGateCfg {
-  orderUsd: number;
-  coinUsd: number;
-  grossUsd: number;
-  perMin: number;
-  bandBps: number;
-  dayLossUsd: number;
-  streak: number;
-  pauseMin: number;
-  staleMs: number;
-  maxSpreadBps: number;
-  maxErrors: number;
-  /** live strategies holding one coin in one direction at once */
-  sameDir: number;
-}
-export interface HftCalib {
-  slipBps: number;
-  queueX: number;
-  slipGap: number;
-  liveRate: number;
-  paperRate: number;
-  nLiveSlip: number;
-  nPaperSlip: number;
-  nLiveRest: number;
-  nPaperRest: number;
-  ready: { slip: boolean; queue: boolean };
-  base: number;
-  auto: boolean;
-  used: { slipBps: number; queueX: number };
-  at: number;
-}
 
-export interface HftCfg {
-  on: boolean;
-  coins: string[];
-  leader: 'binance' | 'bybit' | 'off';
-  breed: boolean;
-  pace: 'auto' | 'gentle' | 'balanced' | 'full';
-  breedDays: number;
-  minPerDay: number;
-  costs: { takerBps: number; makerBps: number; slipBps: number; latMs: number; bandBps: number; queueX?: number };
-  gate: HftGateCfg;
-  autoPaper: boolean;
-  autoStage: string;
-  autoMax: number;
-  /** the delay the tests assume follows the measured one */
-  latAuto?: boolean;
-  /** the tests' slippage and queue follow the live fills */
-  calAuto?: boolean;
-  /** the fees in the tests are the account's own */
-  feesAuto?: boolean;
-  /** each order sized by the strategy's proven edge and the market's calm, or every order at the cap */
-  sizing?: 'confidence' | 'flat';
-  /** the desk picks the coins it watches */
-  autoCoins?: boolean;
-  coinsN?: number;
-  /** a summary of the desk on Telegram once a day, at this local hour */
-  daily?: boolean;
-  dailyHour?: number;
-}
-export interface HftCoinRow {
-  coin: string;
-  score: number;
-  volUsd: number;
-  costBps: number | null;
-  rangePct: number;
-  follow: number | null;
-}
-export interface HftView {
-  on: boolean;
-  running: boolean;
-  cfg: HftCfg;
-  armed: boolean;
-  coins: Record<string, HftCoinView>;
-  tapeBytes: number;
-  tapeError: string | null;
-  breeder: { on: boolean; pace?: 'gentle' | 'balanced' | 'full' | null; note: string; perCoin: Record<string, { tried: number; hours: number; at: number }>; cands: HftCand[] };
-  deployed: HftDeployed[];
-  gate: { cfg: HftGateCfg; blocked: Record<string, number>; passed: number; dayPnl: number; pausedUntil: number; killed: { why: string; at: number } | null; perMinNow: number };
-  livePos: Record<string, { qty: number; usd: number }>;
-  notes: { t: number; text: string; kind: string }[];
-  stages: { id: string; name: string; plain: string }[];
-  families: Record<string, { name: string; short: string; plain: string; papers: string[] }>;
-  ready: { trades: number; hours: number; t: number; pf: number };
-  retireTrades: number;
-  /** what the HFT strategies hold now, and what is on its way or resting */
-  exposure: { coinUsd: number; grossUsd: number; heldUsd: number; pendingUsd: number; byCoin: Record<string, number> };
-  latency: HftLatency;
-  /** the tests against the live fills (calibrate.mjs) */
-  calib?: HftCalib;
-  coinPick?: { at: number; rows: HftCoinRow[]; chosen: string[]; keep?: string[]; error: string } | null;
-  fees?: { auto: boolean; takerBps: number; makerBps: number; fromAccount: { takerBps: number; makerBps: number; at: number } | null; error: string };
-  trialRules: { share: number; minUsd: number; judge: number; graduate: number; giveUp: number; worseBps: number; slipX: number };
-  at: number;
-}
 
 export interface NovusApi {
   desktop: true;
@@ -1281,27 +1130,7 @@ export interface NovusApi {
     onHeatAsk?(fn: (id: number) => void): () => void;
     heatReply?(id: number, data: unknown): void;
   };
-  /** the HFT desk: tick feeds, the tape, the breeder, live paper and (armed) live orders */
-  hft?: {
-    state(): Promise<HftView | null>;
-    config(patch: Partial<Omit<HftCfg, 'costs' | 'gate'>> & { costs?: Partial<HftCfg['costs']>; gate?: Partial<HftGateCfg> }): Promise<HftView>;
-    deploy(id: string): Promise<HftView>;
-    undeploy(id: string): Promise<HftView>;
-    /** the best n strategies found, all on paper at once */
-    paperTop(n: number): Promise<HftView>;
-    toggle(id: string, on: boolean): Promise<HftView>;
-    mode(id: string, mode: 'paper' | 'live'): Promise<HftView>;
-    /** several at once: set holds the names changed, skipped the ones that could not be */
-    modes(ids: string[], mode: 'paper' | 'live'): Promise<{ set: string[]; skipped: { id: string; name?: string; why: string }[]; state: HftView }>;
-    /** score every Hyperliquid coin now; with `apply`, watch the best even while the desk does not pick by itself */
-    pickCoins(apply?: boolean): Promise<HftView>;
-    arm(on: boolean, secretId?: string): Promise<HftView>;
-    kill(): Promise<HftView>;
-    resetKill(): Promise<HftView>;
-    chart(id: string, minutes?: number): Promise<HftChart>;
-    onState(fn: (s: HftView) => void): () => void;
-  };
-  /** the Live desk: the exchange key the Forge and the HFT desk trade live with */
+  /** the Live desk: the exchange key the Forge trades live with */
   live?: { key(): Promise<string | null>; setKey(id: string | null): Promise<string | null> };
   /** the Bot Forge: ICT, SMC, CRT and Quarterly Theory bots bred, trained on paper on Hyperliquid, live when you say */
   forge?: {
@@ -1315,6 +1144,10 @@ export interface NovusApi {
     arm(on: boolean): Promise<void>;
     kill(): Promise<number>;
     chart(id: string, minutes?: number, coin?: string): Promise<HftChart>;
+    /** the Optimisation desk: rejected — off the desk, not loaded again unless bred again */
+    reject?(id: string): Promise<ForgeView>;
+    /** the Optimisation desk: re-fit this bot next */
+    reopt?(id: string): Promise<void>;
     onChanged(fn: (e: { what: string }) => void): () => void;
     onNote(fn: (e: { at: number; text: string; level: string }) => void): () => void;
   };

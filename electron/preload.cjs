@@ -24,8 +24,6 @@ const listen = (set, fn) => {
 const verifiedListeners = new Set();
 const cswarmListeners = { state: new Set(), event: new Set() };
 const labListeners = { state: new Set(), event: new Set() };
-const hftListeners = new Set();
-ipcRenderer.on('hft:state', (_e, msg) => hftListeners.forEach((fn) => fn(msg)));
 const forgeListeners = { changed: new Set(), note: new Set() };
 const calendarListeners = new Set();
 ipcRenderer.on('calendar:changed', (_e, msg) => calendarListeners.forEach((fn) => fn(msg)));
@@ -78,22 +76,7 @@ contextBridge.exposeInMainWorld('novus', {
     onChanged: (fn) => listen(screenListeners, fn),
     onDock: (fn) => listen(dockListeners, fn),
   },
-  hft: {
-    state: () => call('hft:state'),
-    config: (patch) => call('hft:config', patch),
-    deploy: (id) => call('hft:deploy', id),
-    undeploy: (id) => call('hft:undeploy', id),
-    paperTop: (n) => call('hft:paperTop', n),
-    toggle: (id, on) => call('hft:toggle', id, on),
-    mode: (id, mode) => call('hft:mode', id, mode),
-    modes: (ids, mode) => call('hft:modes', ids, mode),
-    pickCoins: (apply) => call('hft:pickCoins', apply),
-    arm: (on, secretId) => call('hft:arm', on, secretId),
-    kill: () => call('hft:kill'),
-    resetKill: () => call('hft:resetKill'),
-    chart: (id, minutes) => call('hft:chart', id, minutes),
-    onState: (fn) => listen(hftListeners, fn),
-  },
+
   calendar: {
     view: () => call('calendar:view'),
     refresh: () => call('calendar:refresh'),
@@ -118,6 +101,8 @@ contextBridge.exposeInMainWorld('novus', {
     arm: (on) => call('forge:arm', on),
     kill: () => call('forge:kill'),
     chart: (id, minutes, coin) => call('forge:chart', id, minutes, coin),
+    reject: (id) => call('forge:reject', id),
+    reopt: (id) => call('forge:reopt', id),
     onChanged: (fn) => listen(forgeListeners.changed, fn),
     onNote: (fn) => listen(forgeListeners.note, fn),
   },

@@ -1,10 +1,8 @@
-// The memory governor: the HFT desk and the Bot Forge share the computer — the Forge comes first.
+// The memory governor: the Bot Forge's breeder gives way when memory runs short.
 //
-// Each breeder is a thread with its own memory ceiling (Forge 448 MB, HFT 384 MB); what the governor
-// watches is what the computer has left. While there is plenty, both breed at their pace. As free memory
-// falls the HFT breeder gives way first — it slows, then pauses (its thread waits by itself below
-// 350 MB) — and only after that the Forge's breeder slows, then pauses. Trading never pauses: the feeds,
-// the paper bots and every live position carry on, whatever the breeders do. Each step back up needs
+// The Forge's breeder is a thread with its own memory ceiling (448 MB); what the governor watches is what the
+// computer has left. As free memory falls the breeder slows, then pauses. Trading never pauses: the feeds,
+// the paper bots and every live position carry on, whatever the breeder does. Each step back up needs
 // memory to stay clear of the line for a few minutes, so nothing flaps on and off.
 
 export const GOV = {

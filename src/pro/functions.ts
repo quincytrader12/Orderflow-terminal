@@ -55,14 +55,15 @@ export const FUNCTIONS: Fn[] = [
   { code: 'ECO', name: 'Economic calendar', panel: 'ecocal', ws: 'markets', desc: 'Macro releases, FOMC, impact and countdown; the news filter; the calendar data' },
   { code: 'WEI', name: 'World markets', panel: 'yahoo', ws: 'markets', desc: 'Stocks, indices, FX, futures (Yahoo Finance)' },
   // strategy lab
-  { code: 'BOTS', name: 'Bot Forge & HFT desk', panel: 'labfarm', ws: 'lab', desc: 'ICT, SMC, CRT, Quarterly Theory and opening range bots bred and trained on paper; tick-level HFT strategies' },
+  { code: 'BOTS', name: 'Bot Forge', panel: 'labfarm', ws: 'lab', desc: 'ICT, SMC, CRT, Quarterly Theory and opening range bots bred and trained on paper' },
+  { code: 'OPTD', name: 'Optimisation desk', panel: 'optdesk', ws: 'lab', desc: 'Bots being optimised, what changed, the results and equity curves; go live or reject' },
   { code: 'BOT', name: 'Bot builder', panel: 'labflow', ws: 'lab', desc: 'Build a bot block by block in plain English, backtest it, deploy it' },
   { code: 'LIB', name: 'Strategy library', panel: 'lablib', ws: 'lab', desc: 'Every rule, its papers and rationale' },
   { code: 'RSCH', name: 'Research', panel: 'labresearch', ws: 'lab', desc: 'Search, test and rank strategies; deploy the best' },
   { code: 'BT', name: 'Backtest builder', panel: 'labbuilder', ws: 'lab', desc: 'Build a strategy by hand and test it' },
   { code: 'DEPL', name: 'Deployed', panel: 'labdeployed', ws: 'lab', desc: 'Strategies trading in the swarms' },
   // crypto swarm
-  { code: 'SWRM', name: 'Live desk', panel: 'command', ws: 'swarm', desc: 'The bots trading live from the Forge and the HFT desk, the account, the connectors' },
+  { code: 'SWRM', name: 'Live desk', panel: 'command', ws: 'swarm', desc: 'The Forge bots trading live, the account, the connectors' },
   { code: 'AMT', name: 'AMT bots', panel: 'amt', ws: 'swarm', desc: 'Auction-market-theory bots' },
   { code: 'TKT', name: 'Order ticket', panel: 'ticket', ws: 'swarm', desc: 'Place orders on any exchange' },
   { code: 'PORT', name: 'Portfolio', panel: 'accounts', ws: 'swarm', desc: 'Balances, positions, orders, fills' },

@@ -211,13 +211,15 @@ export class Breeder {
  * more t and no fewer than two thirds the trades), and the choice must still pass parameter optimisation
  * in the real backtest — over the whole window, enough trades, in profit, profit factor and t as in training.
  */
-export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shouldStop = null } = {}) {
+export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shouldStop = null, onStep = () => {} } = {}) {
   const style = bot.style ?? 'scalp';
   const w = windows(datas);
   const spec = [{ id: 'p', model: bot.model, g: bot.g }];
+  onStep('scan');
   const occAll = scanMany(datas, spec, { shouldStop });
   if (!occAll) return null;
   const occ = occAll.get('p');
+  onStep('fit');
   const fit = occ ? fitPattern(datas, occ, bot.g, bot.model, style, { costs, t0: w.tFrom, t1: w.tTo, minN: MIN_TRADES[style] }) : null;
   const cands = [{ id: 'me', model: bot.model, g: bot.g }];
   let better = false;
@@ -228,8 +230,10 @@ export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shoul
     better = rNew.trades >= rMe.trades * 0.66 && rNew.t > (tMe > 0 ? tMe * 1.2 : tMe) + 0.1;
     cands.push({ id: 'fit', model: bot.model, g: fit.g });
   }
+  onStep('backtest');
   const res = runMany(datas, cands, { costs, shouldStop });
   if (!res) return null;
+  onStep('judge');
   const t0 = Math.max(w.tFrom, w.tTo - recentDays * 86_400_000);
   const st = new Map(cands.map((c) => [c.id, { rec: statsOf(slice(res.get(c.id), t0, w.tTo)), all: statsOf(slice(res.get(c.id), w.tFrom, w.tTo)) }]));
   const ok = (id) => passesTrained(st.get(id).all, style);
@@ -247,7 +251,26 @@ export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shoul
     card,
     before: { rec: st.get('me').rec.avgR, all: st.get('me').all.avgR },
     after: best ? { rec: st.get('fit').rec.avgR, all: st.get('fit').all.avgR } : null,
+    // what the optimisation desk shows: the backtest of the bot it settled on, and its equity in R
+    stats: slimStats(pa),
+    held: slimStats(statsOf(slice(res.get(pick), w.tSplit, w.tTo))),
+    curve: curveOf(slice(res.get(pick), w.tFrom, w.tTo)),
+    window: { from: w.tFrom, split: w.tSplit, to: w.tTo },
   };
+}
+
+const slimStats = (s) => ({ trades: s.trades, winRate: s.winRate, avgR: s.avgR, sumR: s.sumR, pf: s.pf, t: s.t, maxDD: s.maxDD, perDay: s.perDay });
+
+/** a trade list's equity in R, at most `n` points: [[time, cumulative R], ...] */
+export function curveOf(trades, n = 160) {
+  const out = [];
+  let cum = 0;
+  const step = Math.max(1, Math.ceil(trades.length / n));
+  trades.forEach((x, i) => {
+    cum += x.r;
+    if (i % step === step - 1 || i === trades.length - 1) out.push([x.t1 ?? x.t0, +cum.toFixed(3)]);
+  });
+  return out;
 }
 
 /**

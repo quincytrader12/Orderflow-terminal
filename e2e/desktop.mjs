@@ -53,7 +53,7 @@ await seedDesktopLedger(userData);
 const app = await electron.launch({
   executablePath: require('electron'),
   args: ['.', '--no-sandbox'],
-  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_HFT_DELAY_MS: '2000', NOVUS_NO_FORGE: '1' },
+  env: { ...process.env, NOVUS_USER_DATA: userData, NOVUS_NO_FORGE: '1' },
 });
 try {
   const page = await terminalWindow(app);
@@ -276,14 +276,25 @@ try {
   expect(riskChips.some((t) => /kelly/i.test(t)), `Kelly sizing from the desk joined the bot’s risk block (${riskChips.join(', ')})`);
   await page.screenshot({ path: `${OUT}desktop-bridge.png` });
   await page.click('.bb2-arrived button');
-  // the automated desks: one panel, the Bot Forge and the HFT desk, headed by function codes, not emoji
+  // the automated desks: one panel, the Bot Forge and its Optimisation desk, headed by function codes, not emoji
   step('the automated desks (BOTS)');
   await page.click('.pro-cmd-input');
   await page.keyboard.type('BOTS');
   await page.keyboard.press('Enter');
   await page.waitForSelector('[data-farm] [data-view]', { timeout: 10_000 });
   const deskTabs = await page.locator('[data-farm] [data-view] .desk-tab').allInnerTexts();
-  expect(deskTabs.length === 2 && /FRG/.test(deskTabs[0]) && /Bot Forge/.test(deskTabs[0]) && /HFT/.test(deskTabs[1]) && (await page.locator('[data-farm] [data-view-forge][aria-selected="true"]').count()) === 1, `BOTS opens on the Bot Forge, the HFT desk beside it (${deskTabs.map((t) => t.replace(/\s+/g, ' ')).join(' | ')})`);
+  expect(deskTabs.length === 2 && /FRG/.test(deskTabs[0]) && /Bot Forge/.test(deskTabs[0]) && /OPT/.test(deskTabs[1]) && /Optimisation desk/.test(deskTabs[1]) && (await page.locator('[data-farm] [data-view-forge][aria-selected="true"]').count()) === 1, `BOTS opens on the Bot Forge, the Optimisation desk beside it (${deskTabs.map((t) => t.replace(/\s+/g, ' ')).join(' | ')})`);
+  expect(await page.evaluate(() => !('hft' in window.novus) && typeof window.novus.forge?.reject === 'function' && typeof window.novus.forge?.reopt === 'function'), 'the HFT desk is gone from the bridge; the Forge has Reject and Re-optimise');
+  await page.click('[data-farm] [data-view-opt]');
+  await page.waitForTimeout(400);
+  const optDeskText = await page.locator('[data-farm] .pro-scroll').innerText();
+  expect((await page.locator('[data-farm] [data-view-opt][aria-selected="true"]').count()) === 1 && /Optimisation desk|Bot Forge starts/i.test(optDeskText) && !/HFT/.test(optDeskText), `the OPT tab opens the Optimisation desk (${optDeskText.slice(0, 60)})`);
+  await page.click('[data-farm] [data-view-forge]');
+  await page.click('.pro-cmd-input');
+  await page.keyboard.type('OPTD');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('[data-opt-panel]', { timeout: 10_000 });
+  expect(true, 'OPTD opens the Optimisation desk as a panel of its own');
   const deskHead = await page.locator('[data-farm] .farm-head').innerText();
   expect(!/\p{Extended_Pictographic}/u.test(deskHead) && !/edge finder/i.test(deskHead), 'no emoji and no edge finder in the header');
   expect(await page.evaluate(() => !('farm' in window.novus.lab)), 'the edge finder is gone from the desktop bridge');

@@ -1,11 +1,11 @@
 // The memory gauge: how the computer's memory is shared between Novus Ordo's parts — the core (feeds,
-// the database, the desks), the HFT breeder, the Bot Forge's breeder and the
+// the database, the desks), the Bot Forge's breeder and the
 // windows — what is left free, and what the memory governor is doing about it.
 import { useEffect, useState } from "react";
 import { desktop, type MemState } from "../desktop/bridge";
 
 const gb = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : `${Math.round(b / 1e6)} MB`);
-const NAMES: Record<string, string> = { core: "Core", hft: "HFT breeder", forge: "Forge breeder", windows: "Windows" };
+const NAMES: Record<string, string> = { core: "Core", forge: "Forge breeder", windows: "Windows" };
 const LEVEL_WORD: Record<string, string> = { plenty: "Plenty", snug: "Snug", tight: "Tight", critical: "Critical" };
 
 export function useMem(every = 5000): MemState | null {
@@ -34,7 +34,6 @@ export function MemGauge({ compact = false }: { compact?: boolean }) {
   const segs = [...m.parts.filter((p) => p.bytes > 0), { id: "other", bytes: other }];
   const pct = (b: number) => `${Math.max(0, Math.min(100, (b / Math.max(1, m.total)) * 100))}%`;
   const states: [string, string][] = [
-    ["HFT", m.hft.state],
     ["Forge", m.forge.state],
   ];
   return (

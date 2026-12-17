@@ -13,7 +13,7 @@
 //   live       only for bots you set live AND while you have armed the Forge: a trial at half risk beside its
 //              paper twin, the stop and target resting on the exchange (live.mjs); a kill switch closes all
 //
-// Hyperliquid keeps one position a coin: the Forge never trades a coin the HFT desk or the swarm holds
+// Hyperliquid keeps one position a coin: the Forge never trades a coin the swarm holds
 // live, and they keep off the Forge's.
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, openSync, readSync, closeSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -26,6 +26,7 @@ import { mergeBars, readRows, barsFile, pairOf } from './bars.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
 import { Calendar, refreshCalendar, setNews } from './news.mjs';
+import { patternKey } from './patterns.mjs';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -100,6 +101,10 @@ export const LOSING = { trades: 25, avgR: -0.1, t: -1.5 };
  */
 export const CYCLE = { trades: 15, days: 5, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
 /** training while running: a closed trade that had run `peak` R and kept under `keep` of it re-fits the exits (at most once per `gapMs`) */
+/** two bots whose last this many paper trades are the same (coin, time, side) are one bot twice */
+export const DUP_TRADES = 5;
+/** optimisations kept on the Optimisation desk's log */
+export const OPT_LOG = 40;
 export const GIVEBACK = { peak: 2.5, keep: 0.4, gapMs: 60 * 60_000 };
 /** a bot dropped for failing re-optimisation is not loaded again for this long (unless bred again later) */
 const DROP_MS = 24 * HOUR;
@@ -161,7 +166,7 @@ export class ForgeDesk {
    * @param o.dir    where the Forge keeps its candles and its state
    * @param o.emit   (channel, payload) to the windows
    * @param o.makeWorker () => Worker running forgeWorker.mjs
-   * @param o.othersHold (coin) => true when the HFT desk or the swarm holds or is entering a live position there
+   * @param o.othersHold (coin) => true when the swarm holds or is entering a live position there
    * @param o.secretOf () => the Hyperliquid key id to trade with
    * @param o.fetchText (url) => the body of a public page (the economic calendar)
    * @param o.calendar the app's economic calendar (news.mjs), when the app keeps it; else the desk keeps its own
@@ -232,6 +237,10 @@ export class ForgeDesk {
     this.history = { busy: false, at: 0, coins: {} };
     this.reqSeq = 1;
     this.waiting = new Map();
+    /** the optimisation running now on the breeder thread (the Optimisation desk shows it) */
+    this.job = null;
+    /** the latest optimisations, newest first: what was asked, why, what came out */
+    this.optLog = Array.isArray(s.optLog) ? s.optLog.slice(0, OPT_LOG) : [];
     this.lastSwap = 0;
     this.started = false;
   }
@@ -273,6 +282,7 @@ export class ForgeDesk {
         dailySent: this.dailySent,
         stats: this.stats,
         summary: this.summary,
+        optLog: this.optLog,
       });
       const tmp = join(this.dir, 'forge.json.tmp');
       writeFileSync(tmp, body);
@@ -376,7 +386,7 @@ export class ForgeDesk {
       pace: this.workerPace ?? this.cfg.pace,
       paused: !!this.pausedBy,
       pausedWhy: this.pausedBy ?? '',
-      // the Forge breeds until the governor pauses it; the HFT breeder steps back long before (memGov.mjs)
+      // the Forge breeds until the governor pauses it (memGov.mjs)
       minFreeBytes: 120e6,
       costs: this.cfg.costs,
     };
@@ -434,13 +444,26 @@ export class ForgeDesk {
       this.roster();
       this.save();
       this.emit('changed', { what: 'gen' });
+    } else if (m.type === 'progress') {
+      if (this.job?.reqId === m.reqId) {
+        this.job.step = m.step;
+        this.job.steps = [...(this.job.steps ?? []), [m.step, this.now()]];
+        this.emit('changed', { what: 'opt' });
+      }
     } else if (m.type === 'retuned' || m.type === 'retested' || m.type === 'learned' || m.type === 'reqFailed') {
       const w = this.waiting.get(m.reqId);
       this.waiting.delete(m.reqId);
+      const job = this.job?.reqId === m.reqId ? this.job : null;
+      this.job = null;
+      this.jobDone = job;
       if (m.type === 'retuned') this.applyRetune(m.id, m.result);
       else if (m.type === 'learned') this.applyLesson(m.id, m.lesson, m.result);
       else if (m.type === 'retested') this.applyRetest(m.id, m);
-      else this.say(`a re-check of ${this.deployed.find((d) => d.id === m.id)?.name ?? m.id} failed (${m.why})`, 'warn');
+      else {
+        const d = this.deployed.find((x) => x.id === m.id);
+        this.say(`a re-check of ${d?.name ?? m.id} failed (${m.why})`, 'warn');
+        if (d && job?.type !== 'retest') this.logOpt(d, { kind: job?.type ?? 'retune', why: job?.why ?? '', outcome: 'error', note: m.why });
+      }
       w?.();
       this.save();
       this.emit('changed', { what: 'retune' });
@@ -451,8 +474,50 @@ export class ForgeDesk {
     if (!this.worker) return false;
     const reqId = this.reqSeq++;
     this.waiting.set(reqId, null);
+    const why = type === 'learn' ? `losing: ${extra.lesson?.words ?? 'learning from its losses'}` : type === 'retest' ? 're-test on the newest data' : (d.reoptWhy ?? 'scheduled re-fit (every 6 h)');
+    this.job = { reqId, id: d.id, name: d.name, type, why, at: this.now(), step: null, steps: [] };
+    this.emit('changed', { what: 'opt' });
     this.worker.postMessage({ type, reqId, bot: { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins }, trials: this.stats.tested, ...extra });
     return true;
+  }
+
+  /** one optimisation on the Optimisation desk's log (and the bot's latest result, with its equity) */
+  logOpt(d, e) {
+    const job = this.jobDone;
+    const entry = { at: this.now(), id: d.id, name: d.name, ms: job ? this.now() - job.at : null, ...e };
+    this.optLog.unshift(entry);
+    if (this.optLog.length > OPT_LOG) this.optLog.length = OPT_LOG;
+    if (e.kind !== 'retest') d.lastOpt = entry;
+    return entry;
+  }
+
+  /** the queue the Optimisation desk shows: the bots due a re-fit, in the order they will be served */
+  optQueue() {
+    const now = this.now();
+    return this.deployed
+      .filter((d) => d.id !== this.job?.id)
+      .map((d) => ({ id: d.id, name: d.name, why: d.reoptWhy ?? (d.cycle?.state === 'learning' ? 'learning from its losses' : 'scheduled re-fit (every 6 h)'), dueAt: (d.retunedAt ?? 0) + RETUNE_MS, urgent: !!d.reoptWhy || (d.retunedAt ?? 0) === 0 }))
+      .sort((a, b) => Number(b.urgent) - Number(a.urgent) || a.dueAt - b.dueAt)
+      .map((x) => ({ ...x, dueIn: Math.max(0, x.dueAt - now) }));
+  }
+
+  /** the Optimisation desk: re-fit this bot next */
+  reoptNow(id) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    d.retunedAt = 0;
+    d.reoptWhy = 'asked by you';
+    this.save();
+    this.emit('changed', { what: 'opt' });
+  }
+
+  /** the Optimisation desk: rejected — off the desk, and not loaded again unless the breeder finds it again */
+  reject(id) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on paper');
+    if (d.mode === 'live') throw new Error('it is live — put it back on paper first');
+    this.dropped[d.key] = this.now();
+    this.undeploy(id, 'rejected by you on the Optimisation desk');
   }
 
   // ----- candidates and the roster on paper
@@ -478,6 +543,13 @@ export class ForgeDesk {
       at: this.now(),
     };
     c.score = rankScore(c);
+    // one bot a pattern: a weaker variant of a pattern already found is not listed twice
+    const pk = patternKey(c.model, c.g);
+    const twin = this.cands.find((x) => x.key !== key && patternKey(x.model, x.g) === pk);
+    if (twin && !had) {
+      if (twin.score >= c.score) return;
+      this.cands = this.cands.filter((x) => x !== twin);
+    }
     if (had) Object.assign(had, c);
     else {
       this.cands.push(c);
@@ -489,20 +561,46 @@ export class ForgeDesk {
 
   /** the paper desk: every bot that passed parameter optimisation, strongest first, until the desk is full */
   roster() {
+    this.dedupe();
     if (!this.cfg.autoPaper) return;
     const N = this.cfg.paperN;
     const on = new Set(this.deployed.map((d) => d.key));
+    const pats = new Set(this.deployed.map((d) => patternKey(d.model, d.g)));
     const per = (m) => this.deployed.filter((d) => d.model === m).length;
     const now = this.now();
     for (const [k, at] of Object.entries(this.dropped)) if (now - at > DROP_MS) delete this.dropped[k];
     for (const c of this.cands) {
       if (this.deployed.length >= N) break;
-      if (stageAt(c.stage) < stageAt(PAPER_FROM) || on.has(c.key)) continue;
+      if (stageAt(c.stage) < stageAt(PAPER_FROM) || on.has(c.key) || pats.has(patternKey(c.model, c.g))) continue;
       // dropped for failing re-optimisation: back only if the breeder found it again since
       if (this.dropped[c.key] && !(c.at > this.dropped[c.key])) continue;
       if (per(c.model) >= this.cfg.perModel) continue;
       this.deploy(c, 'auto');
       on.add(c.key);
+      pats.add(patternKey(c.model, c.g));
+    }
+  }
+
+  /**
+   * One bot a pattern on the desk: a second bot of the same pattern, or one whose paper trades are the same as
+   * another's, takes a chart and a place in the line for nothing — the weaker is retired (live and pinned ones stay).
+   */
+  dedupe() {
+    const rank = (d) => (d.mode === 'live' ? 1e6 : 0) + (d.pinned ? 1e5 : 0) + this.strength(d);
+    const pats = new Map();
+    const prints = new Map();
+    for (const d of [...this.deployed].sort((a, b) => rank(b) - rank(a))) {
+      const pk = patternKey(d.model, d.g);
+      const tr = this.records[d.id]?.trades ?? [];
+      const fp = tr.length >= DUP_TRADES ? tr.slice(-DUP_TRADES).map((t) => `${t.coin}|${t.t0}|${t.dir}`).join(';') : null;
+      const twin = pats.get(pk) ?? (fp ? prints.get(fp) : undefined);
+      if (twin && d.mode !== 'live' && !d.pinned) {
+        this.dropped[d.key] = this.now();
+        this.undeploy(d.id, `retired: ${pats.get(pk) ? 'the same pattern as' : 'the same trades as'} ${twin.name} — one bot a pattern`);
+        continue;
+      }
+      if (!pats.has(pk)) pats.set(pk, d);
+      if (fp && !prints.has(fp)) prints.set(fp, d);
     }
   }
 
@@ -1084,6 +1182,21 @@ export class ForgeDesk {
     if (res.card) d.patternNow = res.card;
     const why = d.reoptWhy;
     d.reoptWhy = null;
+    const kept = d.pinned || d.mode === 'live';
+    this.logOpt(d, {
+      kind: 'retune',
+      why: why ?? 'scheduled re-fit (every 6 h)',
+      outcome: res.passes === false ? (kept ? 'failed · kept' : 'failed · dropped') : res.changed ? 'passed · re-fitted' : 'passed · kept',
+      passes: res.passes !== false,
+      changed: !!res.changed,
+      changes: res.changed ? changes(d.g, res.g) : '',
+      before: res.before ?? null,
+      after: res.after ?? null,
+      stats: res.stats ?? res.best ?? null,
+      held: res.held ?? null,
+      curve: res.curve ?? [],
+      window: res.window ?? null,
+    });
     if (res.passes === false) {
       const best = res.best ? ` (best after re-fitting the execution to its pattern's newest statistics: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
       // pinned or live: never dropped by the desk — you decide
@@ -1194,6 +1307,8 @@ export class ForgeDesk {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) return;
     const why = d.cycle?.why ?? '';
+    const pick = (x) => (x ? { trades: x.trades, avgR: x.avgR, pf: x.pf, t: x.t } : null);
+    this.logOpt(d, { kind: 'lesson', why: `${why}${lesson?.words ? ` → ${lesson.words}` : ''}`, outcome: res?.ok ? 'lesson taken · probation' : 'lesson refused · re-fit next', passes: !!res?.ok, changed: !!res?.ok, changes: res?.ok ? lesson.words : '', before: res ? { rec: res.before.ho.avgR, all: res.before.all.avgR } : null, after: res ? { rec: res.after.ho.avgR, all: res.after.all.avgR } : null, stats: pick(res?.after?.all), curve: [] });
     if (!res?.ok) {
       const ho = res ? ` (held-out ${fmtR(res.before.ho.avgR)} → ${fmtR(res.after.ho.avgR)} R a trade)` : '';
       this.say(`${d.name}: the lesson "${lesson?.words}" did not hold on history${ho} — re-optimising instead`);
@@ -1309,6 +1424,8 @@ export class ForgeDesk {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) throw new Error('not on paper');
     if (mode === 'live') {
+      // the last check before live: a bot whose latest optimisation failed does not go live
+      if (d.failedOpt || d.lastRetune?.passes === false) throw new Error(`${d.name} failed its latest optimisation — re-optimise it first`);
       d.mode = 'live';
       d.pinned = true;
       d.trial = { at: this.now(), live: [], paper: [], state: 'trial' };
@@ -1354,7 +1471,7 @@ export class ForgeDesk {
     if (this.liveDay.day !== day) this.liveDay = { day, lossUsd: 0, trades: 0, usd: 0 };
     const g = this.cfg.gate;
     const why = this.othersHold(coin)
-      ? `the HFT desk or the swarm holds ${coin} live — the Forge keeps off it`
+      ? `the swarm holds ${coin} live — the Forge keeps off it`
       : this.live.holds(coin)
         ? `a Forge position on ${coin} is already open`
         : this.live.open.length >= g.maxOpen
@@ -1420,7 +1537,7 @@ export class ForgeDesk {
       const token = randomBytes(6).toString('hex');
       this.offers[token] = { id: d.id, name: d.name, kind: 'paused', at: this.now() };
       this.say(`${d.name}: live trial paused — ${why}`, 'warn');
-      void Promise.resolve(this.onTrial({ kind: 'paused', d, why, live, paper, n, keyboard: this.keyboard(token, 'paused') })).catch(() => undefined);
+      void Promise.resolve(this.onTrial({ kind: 'paused', d, why, live, paper, n, riskUsd: this.trialRisk(), keyboard: this.keyboard(token, 'paused') })).catch(() => undefined);
     } else if (n >= TRIAL.graduate && sum > 0) {
       t.state = 'full';
       this.say(`${d.name}: live trial passed — full risk now ($${this.cfg.gate.riskUsd} a trade)`);
@@ -1437,7 +1554,10 @@ export class ForgeDesk {
     const since = this.now() - DAY;
     const rows = this.deployed.map((d) => {
       const day = (this.records[d.id]?.trades ?? []).filter((x) => x.t1 >= since);
-      return { d, life: this.lifeOf(d), day: statsOf(day), confirmed: !!d.confirmed };
+      const lrec = this.records[`${d.id}:live`];
+      const lday = (lrec?.trades ?? []).filter((x) => x.t1 >= since);
+      const live = lrec?.tot ? { r: lrec.tot.r, usd: lrec.tot.usd ?? 0, dayR: lday.reduce((a, x) => a + x.r, 0), dayUsd: lday.reduce((a, x) => a + (x.usd ?? 0), 0), dayN: lday.length } : null;
+      return { d, life: this.lifeOf(d), day: statsOf(day), confirmed: !!d.confirmed, live };
     });
     void Promise.resolve(this.onDaily({ rows, live: this.liveDay, stats: this.stats, armed: this.armed, riskUsd: this.cfg.gate.riskUsd })).catch(() => undefined);
   }
@@ -1608,6 +1728,7 @@ export class ForgeDesk {
         lessons: (d.lessons ?? []).map((x) => ({ at: x.at, words: x.words })),
         params: d.params.map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
         lastRetune: d.lastRetune ?? null,
+        lastOpt: d.lastOpt ? { ...d.lastOpt, curve: undefined } : null,
         failedOpt: d.failedOpt ?? null,
         openOn,
         resting,
@@ -1632,6 +1753,50 @@ export class ForgeDesk {
       models: MODEL_IDS.map((m) => ({ id: m, name: MODELS[m].name, title: MODELS[m].title, school: MODELS[m].school, source: SOURCES[m] })),
       confirm: CONFIRM,
       minTrades: MIN_TRADES,
+      opt: this.optView(now),
+    };
+  }
+
+  /** the Optimisation desk: what is being optimised, what is in line, what came out, and the bots ready for your decision */
+  optView(now = this.now()) {
+    const day = now - 24 * HOUR;
+    const recent = this.optLog.filter((e) => e.at >= day);
+    const ready = this.deployed
+      .filter((d) => d.mode !== 'live' && (d.lastOpt ? d.lastOpt.passes !== false : !d.failedOpt))
+      .map((d) => {
+        const life = this.lifeOf(d);
+        const rec = this.records[d.id];
+        return {
+          id: d.id,
+          name: d.name,
+          model: d.model,
+          style: d.style,
+          coins: d.coins,
+          words: [describe(d.model, d.g).words, lessonWords(d.g.no)].filter(Boolean).join(' · '),
+          confirmed: !!d.confirmed,
+          gaps: this.gaps(d, this.confirmLife(d, life)),
+          pinned: !!d.pinned,
+          test: d.reportNow ?? d.report ?? null,
+          stage: d.stageNow ?? d.stage,
+          opt: d.lastOpt ?? null,
+          paper: { ...life, curve: (rec?.curve ?? []).slice(-200) },
+          params: d.params.slice(-6).map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
+          cycle: d.cycle?.state ?? 'ok',
+          score: this.strength(d),
+        };
+      })
+      .sort((a, b) => Number(b.confirmed) - Number(a.confirmed) || b.score - a.score);
+    const job = this.job ? { id: this.job.id, name: this.job.name, type: this.job.type, why: this.job.why, at: this.job.at, step: this.job.step, steps: this.job.steps } : null;
+    return {
+      job,
+      queue: this.optQueue().slice(0, 40),
+      log: this.optLog.map((e) => ({ ...e, curve: undefined })),
+      ready,
+      riskUsd: this.cfg.gate.riskUsd,
+      day: { runs: recent.length, passed: recent.filter((e) => e.passes).length, changed: recent.filter((e) => e.changed).length, failed: recent.filter((e) => e.passes === false && e.kind === 'retune').length, dropped: recent.filter((e) => e.outcome === 'failed · dropped').length },
+      worker: !!this.worker,
+      paused: this.pausedBy ?? null,
+      live: this.deployed.filter((d) => d.mode === 'live').length,
     };
   }
 }
@@ -1672,12 +1837,14 @@ export function lessonFrom(tr, d) {
   const { lost: _l, ...out } = best;
   return out;
 }
+const fmtGene = (v) => (v && typeof v === 'object' ? JSON.stringify(v) : String(v));
 const fmtR = (x) => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFixed(2)}` : '—');
 
 /** what changed between two gene sets, in words */
+const GENE_WORD = { lk: 'profit lock', lkAt: 'lock from R', mo: 'momentum exit (min)', be: 'breakeven at R', rr: 'R:R', minRR: 'min R:R', tgt: 'target', pad: 'stop pad', minStop: 'min stop', hold: 'max hold (min)', ttl: 'entry wait (min)', kz: 'killzone', bias: 'bias', news: 'news filter', wknd: 'weekends' };
 export function changes(a, b) {
   const out = [];
-  for (const k of Object.keys(b)) if (JSON.stringify(a?.[k]) !== JSON.stringify(b[k])) out.push(`${k} ${a?.[k]} → ${b[k]}`);
+  for (const k of Object.keys(b)) if (JSON.stringify(a?.[k]) !== JSON.stringify(b[k])) out.push(`${GENE_WORD[k] ?? k} ${fmtGene(a?.[k])} → ${fmtGene(b[k])}`);
   return out.join(', ') || 'no change';
 }
 

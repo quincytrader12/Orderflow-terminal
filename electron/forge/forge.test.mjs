@@ -142,6 +142,33 @@ describe('Bot Forge desk', () => {
     fd.stop();
   });
 
+  it('one bot a pattern: a second bot of the same pattern, or with the same trades as another, is retired', () => {
+    const { fd } = desk();
+    fd.cfg.paperN = 6;
+    const a = cand('crt', 1, 'trained');
+    const b = { ...cand('crt', 1, 'trained'), g: { ...a.g, be: a.g.be ? 0 : 1, lk: 0.3 } };
+    fd.addCand(a, ['BTC']);
+    fd.cands.push({ ...b, id: 'twin', key: fd.keyOf('crt', b.g), name: 'twin', coins: ['BTC'], score: 1, report: a.report });
+    fd.roster();
+    expect(fd.deployed.length).toBe(1);
+    // already on paper twice (from an older version): the weaker goes
+    fd.deploy({ ...fd.cands.find((c) => c.id === 'twin') });
+    expect(fd.deployed.length).toBe(2);
+    fd.roster();
+    expect(fd.deployed.length).toBe(1);
+    // different patterns but the same paper trades
+    fd.addCand(cand('qt', 11, 'trained'), ['BTC']);
+    fd.roster();
+    const [x, y] = fd.deployed;
+    expect(y).toBeTruthy();
+    const tr = Array.from({ length: 6 }, (_, i) => ({ coin: 'BTC', t0: 1000 + i, t1: 2000 + i, dir: 1, r: 1, net: 1 }));
+    fd.records[x.id].trades = tr.map((t) => ({ ...t }));
+    fd.records[y.id].trades = tr.map((t) => ({ ...t }));
+    fd.roster();
+    expect(fd.deployed.filter((d) => d.id === x.id || d.id === y.id).length).toBe(1);
+    fd.stop();
+  });
+
   it('a losing paper record brings re-optimisation forward instead of retiring the bot', () => {
     const { fd, tick } = desk();
     fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
@@ -350,7 +377,7 @@ describe('Bot Forge desk', () => {
   });
 
   it('helpers: changes in words, slim reports', () => {
-    expect(changes({ rr: 2, kz: 'ny' }, { rr: 3, kz: 'ny' })).toBe('rr 2 → 3');
+    expect(changes({ rr: 2, kz: 'ny' }, { rr: 3, kz: 'ny' })).toBe('R:R 2 → 3');
     expect(changes({ rr: 2 }, { rr: 2 })).toBe('no change');
     expect(slimReport(null)).toBe(null);
     expect(slimReport({ is: { trades: 3, avgR: 1, junk: 5 } }).is).toEqual({ trades: 3, avgR: 1, winRate: undefined, pf: undefined, t: undefined, perDay: undefined, maxDD: undefined, sumR: undefined, holdMin: undefined });
@@ -630,5 +657,40 @@ describe('Bot Forge live orders', () => {
     ccxt.status.set(ccxt.orders[ccxt.orders.length - 1].id, { status: 'closed', filled: 5, average: 100 });
     expect(await live.flattenAll()).toBe(1);
     expect(ccxt.closed.length).toBe(1);
+  });
+});
+
+describe('Bot Forge optimisation desk', () => {
+  it('shows the running optimisation, logs what came out, keeps a failed bot from going live, rejects', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'forge-'));
+    dirs.push(dir);
+    const posted = [];
+    const fd = new ForgeDesk({ ccxt: mockCcxt(), dir, now: () => Date.UTC(2026, 6, 14, 12, 0), log: () => {}, emit: () => {} });
+    fd.worker = { postMessage: (m) => posted.push(m), terminate() {} };
+    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    d.reoptWhy = 'asked by you';
+    expect(fd.ask('retune', d)).toBe(true);
+    const req = posted.at(-1).reqId;
+    expect(fd.view().opt.job).toMatchObject({ id: d.id, type: 'retune', why: 'asked by you' });
+    fd.onWorker({ type: 'progress', reqId: req, id: d.id, step: 'fit' });
+    expect(fd.view().opt.job.step).toBe('fit');
+    const g2 = { ...d.g, mo: d.g.mo === 10 ? 30 : 10 };
+    fd.onWorker({ type: 'retuned', reqId: req, id: d.id, result: { changed: true, passes: true, g: g2, best: { trades: 90, avgR: 0.3, pf: 1.6, t: 2.6 }, stats: { trades: 90, avgR: 0.3, pf: 1.6, t: 2.6, winRate: 0.5 }, curve: [[1, 0.3], [2, 0.9]], before: { rec: 0.1, all: 0.2 }, after: { rec: 0.3, all: 0.3 } } });
+    const v = fd.view().opt;
+    expect(v.job).toBe(null);
+    expect(v.log[0]).toMatchObject({ name: d.name, outcome: 'passed · re-fitted', why: 'asked by you' });
+    expect(v.log[0].changes).toMatch(/momentum exit \(min\)/);
+    expect(v.ready.find((r) => r.id === d.id)?.opt.curve.length).toBe(2);
+    // a failed optimisation: not allowed live
+    d.lastRetune = { passes: false };
+    expect(() => fd.setMode(d.id, 'live')).toThrow(/failed its latest optimisation/);
+    d.lastRetune = { passes: true };
+    fd.reject(d.id);
+    expect(fd.deployed.some((x) => x.id === d.id)).toBe(false);
+    fd.roster();
+    expect(fd.deployed.some((x) => x.key === d.key)).toBe(false);
+    fd.stop();
   });
 });

@@ -7841,3 +7841,36 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .live-desk .live-tool-body > .panel { background: var(--panel2, var(--panel)); }
 .live-desk .pro-table td.up { color: var(--up, var(--buy)); }
 .live-desk .pro-table td.down { color: var(--down, var(--sell)); }
+
+/* ---------- the Optimisation desk (OptDesk.tsx): the HFT desk's look ---------- */
+.opt-now-row { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(320px, 1.4fr); gap: 12px; margin-top: 4px; }
+@media (max-width: 900px) { .opt-now-row { grid-template-columns: 1fr; } }
+.opt-now, .opt-queue { min-width: 0; border: 1px solid var(--border2, var(--border)); border-radius: 3px; padding: 4px 10px 10px; background: color-mix(in srgb, var(--panel2) 40%, transparent); }
+.opt-now-name { display: flex; align-items: baseline; gap: 8px; margin-top: 4px; min-width: 0; }
+.opt-now-name b { font-size: 13px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.opt-why { font-size: 11px; margin: 2px 0 8px; }
+.opt-idle { font-size: 11.5px; padding: 6px 0; }
+.opt-steps { display: flex; flex-direction: column; gap: 6px; }
+.opt-step { display: grid; grid-template-columns: 64px 1fr; align-items: center; gap: 8px; }
+.opt-step-bar { height: 4px; border-radius: 2px; background: var(--border2, var(--border)); overflow: hidden; }
+.opt-step-bar > span { display: block; height: 100%; width: 0; background: var(--accent); }
+.opt-step.done .opt-step-bar > span { width: 100%; opacity: 0.6; }
+.opt-step.on .opt-step-bar > span { width: 100%; animation: opt-pulse 1.2s ease-in-out infinite; }
+@keyframes opt-pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+.opt-step-k { font: 10px var(--mono, monospace); text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); }
+.opt-step.on .opt-step-k { color: var(--text); }
+.opt-step.done .opt-step-k { color: var(--muted); }
+.opt-queue td.warn { color: var(--warn); }
+.opt-eq { border-bottom: 1px solid var(--border2, var(--border)); }
+.opt-eq svg { display: block; }
+.opt-back { stroke: color-mix(in srgb, var(--text) 45%, transparent); }
+.opt-card-foot { display: flex; flex-direction: column; gap: 5px; padding: 6px 8px 8px; border-top: 1px solid var(--border2, var(--border)); }
+.opt-card-line { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.opt-card-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+.opt-card-btns .btn.opt-live { background: color-mix(in srgb, var(--buy) 16%, transparent); border-color: var(--buy); color: var(--buy); font-weight: 700; }
+.opt-card-btns .btn.opt-live:hover:not(:disabled) { background: color-mix(in srgb, var(--buy) 28%, transparent); }
+.opt-desk .pro-table th, .opt-desk .pro-table td { text-align: left; }
+/* a number column in a table stays a table cell (the global .num is an inline-flex chip) */
+.pro-table th.num, .pro-table td.num { display: table-cell; text-align: right; }
+.opt-log td.opt-cell { max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.opt-desk .hft-tag.faded { color: var(--sell); border-color: color-mix(in srgb, var(--sell) 50%, transparent); }

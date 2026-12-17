@@ -48,3 +48,26 @@ describe('position management', () => {
     expect(tr.r).toBeGreaterThan(4);
   });
 });
+
+import { dailyText, statusText } from './cards.mjs';
+
+describe('Forge Telegram cards', () => {
+  it('the day shows every bot with its R and its dollars, paper and live', () => {
+    const rows = [
+      { d: { name: 'CRT · 5m/1h', mode: 'paper' }, life: { sumR: 6 }, day: { trades: 3, sumR: 2.5 }, confirmed: true, live: null },
+      { d: { name: 'SSMT · 15m/1d', mode: 'live' }, life: { sumR: -1 }, day: { trades: 1, sumR: -1 }, confirmed: true, live: { r: 4, usd: 19.5, dayR: 1, dayUsd: 4.9, dayN: 1 } },
+    ];
+    const t = dailyText({ rows, live: { trades: 1, usd: 4.9 }, stats: {}, armed: true, riskUsd: 5 });
+    expect(t).toContain('CRT · 5m/1h');
+    expect(t).toContain('+2.50R');
+    expect(t).toContain('+$12.50');
+    expect(t).toContain('+$30.00');
+    expect(t).toContain('−$5.00');
+    expect(t).toContain('+$19.50');
+  });
+  it('/forge lists each bot with R and dollars', () => {
+    const t = statusText({ cfg: { gate: { riskUsd: 5 } }, deployed: [{ name: 'ORB · 15m/1d', mode: 'paper', life: { trades: 4, sumR: 3 }, confirmed: false, gaps: [] }], breeder: {}, live: {} });
+    expect(t).toContain('+3.00R');
+    expect(t).toContain('+$15.00');
+  });
+});

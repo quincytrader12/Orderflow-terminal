@@ -2,7 +2,7 @@
 // OTE, breakers, iFVG, turtle soup, SMT), Smart Money Concepts and Daye's Quarterly Theory, bred on
 // months of 1-minute history across a basket of coins, taken through an eight-step gauntlet (held-out
 // data, steadiness, dearer costs, random bots at the same time of day, the pattern repeating out of sample, walk-forward + PBO + deflated Sharpe),
-// then trained on paper on Hyperliquid's live minutes — the twelve strongest, on charts like the HFT
+// then trained on paper on Hyperliquid's live minutes — the twelve strongest, on charts like the
 // desk's. A bot whose paper record confirms its test is offered to you on Telegram; it goes live only
 // when you set it live AND arm the Forge.
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -166,7 +166,7 @@ export function ForgeDesk() {
       ) : (
         <>
           <div className="hft-deployed" data-forge-deployed>
-            {(allCharts ? s.deployed : s.deployed.slice(0, chartsN)).map((d) => (
+            {(allCharts ? s.deployed : s.deployed.slice(0, chartsN)).filter((d, i, all) => all.findIndex((x) => x.id === d.id) === i).map((d) => (
               <BotCard key={d.id} d={d} s={s} busy={busy} act={act} source={source} stageName={stageName} />
             ))}
           </div>
@@ -693,7 +693,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
           ✕
         </button>
       </div>
-      <StrategyCharts id={d.id} note={note} source={source} windows={[5, 15, 30, 60, 240, 720, 1440]} start={240} coins={d.coins} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
+      <StrategyCharts id={d.id} note={note} source={source} windows={[5, 15, 30, 60, 240, 720, 1440]} start={240} coins={d.coins} equity={false} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
       <div className="hft-win-status">
         <span className={`hft-dot ${d.on ? (d.mode === "live" && s.armed ? "live" : "on") : ""}`} />
         <span className="hft-win-state">
