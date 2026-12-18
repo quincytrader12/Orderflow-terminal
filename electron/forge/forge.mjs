@@ -211,8 +211,9 @@ export class ForgeDesk {
     this.dailySent = s.dailySent ?? '';
     this.stats = s.stats ?? { gens: 0, tested: 0, found: 0 };
     this.summary = s.summary ?? { scalp: [], intraday: [] };
-    // the live side always starts disarmed: arming is your decision, every session
+    // the live side always starts disarmed: arming is your decision, every session — the Forge and each live bot
     this.armed = false;
+    for (const d of this.deployed) d.armed = false;
     this.live =
       live ??
       new ForgeLive({
@@ -1535,11 +1536,13 @@ export class ForgeDesk {
         throw new Error(`${d.name}: ${gap}`);
       }
       d.mode = 'live';
+      d.armed = false;
       d.pinned = true;
       d.trial = { at: this.now(), live: [], paper: [], state: 'trial' };
-      this.say(`${d.name} set live — trial at $${this.trialRisk()} risk a trade${this.armed ? '' : ' (arm the Forge for real orders)'}`);
+      this.say(`${d.name} set live — trial at $${this.trialRisk()} risk a trade (arm it on the Live desk for real orders)`);
     } else {
       d.mode = 'paper';
+      d.armed = false;
       d.trial = null;
       this.say(`${d.name} back on paper`);
     }
@@ -1547,15 +1550,46 @@ export class ForgeDesk {
     this.emit('changed', { what: 'mode' });
   }
 
+  /**
+   * Arm or disarm the Forge. Arming arms every bot on the Live desk; disarming disarms them all (open
+   * positions keep their stops and targets). A live bot sends real orders only while it is armed itself.
+   */
   arm(on) {
     if (on && !this.secretOf()) throw new Error('connect a Hyperliquid API wallet first (Connect → Hyperliquid)');
+    const live = this.deployed.filter((d) => d.mode === 'live');
+    if (on && !live.length) throw new Error('nothing is live yet — set a bot live on the Optimisation desk first');
     this.armed = !!on;
-    this.say(on ? 'ARMED: bots set live now send real orders (within the gate)' : 'disarmed: no new live entries (open positions keep their stops and targets)');
+    for (const d of live) d.armed = !!on;
+    this.say(on ? `ARMED: ${live.length} live bot${live.length === 1 ? '' : 's'} now send real orders (within the gate)` : 'disarmed: no new live entries (open positions keep their stops and targets)');
+    this.save();
     this.emit('changed', { what: 'arm' });
+  }
+
+  /** arm or disarm one live bot: only armed bots send real orders */
+  armBot(id, on) {
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d) throw new Error('not on the desk');
+    if (on) {
+      if (d.mode !== 'live') throw new Error(`${d.name} is not live — set it live on the Optimisation desk first`);
+      if (!this.secretOf()) throw new Error('connect a Hyperliquid API wallet first (Connect → Hyperliquid)');
+      this.armed = true;
+    }
+    d.armed = !!on;
+    if (!this.deployed.some((x) => x.mode === 'live' && x.armed)) this.armed = false;
+    this.say(on ? `${d.name} ARMED: sends real orders (within the gate)` : `${d.name} disarmed: no new live entries (an open position keeps its stop and target)`);
+    this.save();
+    this.emit('changed', { what: 'arm' });
+  }
+
+  /** a few numbers for the daily health message */
+  brief() {
+    const live = this.deployed.filter((d) => d.mode === 'live');
+    return { paper: this.deployed.length - live.length, live: live.length, armed: this.armed, armedBots: live.filter((d) => d.armed).length, open: this.live.open.length };
   }
 
   async kill() {
     this.armed = false;
+    for (const d of this.deployed) d.armed = false;
     const n = await this.live.flattenAll();
     for (const d of this.deployed) if (d.mode === 'live') {
       d.mode = 'paper';
@@ -1574,7 +1608,7 @@ export class ForgeDesk {
 
   /** every check before a live entry */
   async liveEntry(d, coin, ord) {
-    if (!this.armed || d.mode !== 'live') return;
+    if (!this.armed || !d.armed || d.mode !== 'live') return;
     const day = new Date(this.now()).toISOString().slice(0, 10);
     if (this.liveDay.day !== day) this.liveDay = { day, lossUsd: 0, trades: 0, usd: 0 };
     const g = this.cfg.gate;
@@ -1827,6 +1861,7 @@ export class ForgeDesk {
         mode: d.mode,
         on: d.on !== false,
         pinned: !!d.pinned,
+        armed: !!d.armed,
         life,
         live: lrec?.tot ? { ...lifeOf(lrec.tot, lrec.from, now), usd: lrec.tot.usd ?? 0 } : null,
         trial: d.trial ? { state: d.trial.state, n: d.trial.live.length, at: d.trial.at } : null,

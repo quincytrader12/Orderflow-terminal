@@ -35,6 +35,7 @@ export class Care {
     this.journal = o.journal;
     this.sendFn = o.send;
     this.swarmFn = o.swarm;
+    this.forgeFn = o.forge ?? (() => null);
     this.labFn = o.lab;
     this.botsFn = o.bots;
     /** after each health check: probation and the automatic pause (returns the strategies it told you about itself) */
@@ -146,7 +147,13 @@ export class Care {
     } catch {
       /* the same */
     }
-    return { now, swarm, deployed: lab?.deployed ?? [], bots, wanted: this.wanted, screen: this.screenFn(), errors: this.errors.splice(0) };
+    let forge = null;
+    try {
+      forge = this.forgeFn();
+    } catch {
+      /* the Forge is still starting */
+    }
+    return { now, swarm, forge, deployed: lab?.deployed ?? [], bots, wanted: this.wanted, screen: this.screenFn(), errors: this.errors.splice(0) };
   }
 
   /** the swarm's account once an hour, for the "in 24 hours" and the week's change */

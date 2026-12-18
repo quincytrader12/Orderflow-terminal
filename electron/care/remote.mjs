@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { escapeHtml as e } from '../../src/shared/telegram.ts';
 import { bullets, card, head, note, section, signedUsd as signed, table, usd } from '../../src/shared/tgcard.ts';
 
+const RETIRED = card([head('ℹ️', 'The crypto swarm is retired'), 'Only the Bot Forge trades now: its bots on paper, and the ones you set live and arm on the Live desk.']);
 const STARTING = card([head('⏳', 'Still starting up'), note('The crypto swarm is getting ready — try again in a moment.')]);
 
 const MIN = 60_000;
@@ -30,6 +31,8 @@ export class Remote {
   constructor(o) {
     this.db = o.db;
     this.swarmFn = o.swarm;
+    /** the crypto swarm is retired: its commands answer so, and it cannot be started from the phone */
+    this.retired = !!o.retired;
     this.botsFn = o.bots;
     this.wanted = o.wanted ?? (() => {});
     this.now = o.now ?? Date.now;
@@ -80,6 +83,7 @@ export class Remote {
   /** a command from your chat: the reply (with buttons when it asks to confirm), or null when it is not one of these */
   async command(cmd) {
     const sw = this.swarmFn();
+    if (this.retired && ['/positions', '/pos', '/pause', '/resume', '/startswarm', '/start_swarm'].includes(cmd)) return [{ html: RETIRED }];
     if (cmd === '/positions' || cmd === '/pos') return [{ html: this.positions() }];
     if (cmd === '/pause') {
       if (!sw) return [{ html: STARTING }];
@@ -102,7 +106,7 @@ export class Remote {
           html: card([
             head('⛔', 'Close everything and stop?', sw?.mode === 'live' ? '<b>LIVE — real money</b>' : 'paper'),
             section('This will', bullets([`Close ${n ? `the <b>${n}</b> open swarm trade${n > 1 ? 's' : ''}` : 'any open swarm trade'} at market`, 'Stop the crypto swarm', bots ? `Stop the <b>${bots}</b> running bot${bots > 1 ? 's' : ''} and close their positions` : null])),
-            note('Deployed strategies stay deployed. Start again any time with /startswarm.'),
+            note(this.retired ? 'The Forge’s live bots: use the kill switch on the Live desk.' : 'Deployed strategies stay deployed. Start again any time with /startswarm.'),
           ]),
           keyboard: [[{ text: '⛔ Yes — close everything and stop', callback_data: `rc:${token}:y` }], [{ text: 'Cancel', callback_data: `rc:${token}:n` }]],
         },
@@ -134,6 +138,7 @@ export class Remote {
     if (m[2] === 'n') return card([head('✖️', 'Cancelled'), note('Nothing changed.')]);
     const sw = this.swarmFn();
     if (a.action === 'start') {
+      if (this.retired) return RETIRED;
       if (!sw) return STARTING;
       if (sw.running) return card([head('🟢', 'Already running')]);
       await sw.start();
@@ -160,7 +165,7 @@ export class Remote {
           ...(stoppedBots ? [['Bots stopped', String(stoppedBots)]] : []),
         ]),
         left ? `⚠️ <b>${left} could not be closed</b> — check the exchange.` : null,
-        note('Send /startswarm to begin again.'),
+        this.retired ? null : note('Send /startswarm to begin again.'),
       ]);
     }
     return null;

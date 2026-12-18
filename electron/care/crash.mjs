@@ -94,7 +94,7 @@ export function wakeText({ unclean, offSince }) {
     head('🔒', 'Novus Ordo is waiting for your ledger key'),
     table([['Last session', unclean ? 'did not close properly' : 'closed normally'], ...(offSince ? [['Last seen', when(offSince)]] : [])]),
     unclean ? note('A crash, a power cut, the computer sleeping or Windows restarting.') : null,
-    section('Until you unlock it', bullets(['Nothing trades', 'Once the key is in, the crypto swarm picks up where it left off by itself'])),
+    section('Until you unlock it', bullets(['Nothing trades', 'Once the key is in, the Forge’s bots pick up where they left off by themselves'])),
   ]);
 }
 

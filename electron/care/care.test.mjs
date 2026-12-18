@@ -500,3 +500,22 @@ describe('the monthly re-tuner', () => {
     expect(await r.tap(m.keyboard[1][0].callback_data)).toMatch(/Already answered/);
   });
 });
+
+describe('the crypto swarm is retired', () => {
+  it('the daily message shows the Forge, not the swarm, and the phone cannot start the swarm', async () => {
+    const { Remote } = await import('./remote.mjs');
+    const now = Date.UTC(2026, 11, 18, 8);
+    const html = dailyText({ now, swarm: null, forge: { paper: 7, live: 2, armed: true, armedBots: 1, open: 1 }, day: [], health: [], bots: [] });
+    expect(html).toContain('Bot Forge');
+    expect(html).toContain('1 armed');
+    expect(html).not.toContain('Crypto swarm');
+    expect(html).not.toContain('Prices');
+    expect(backText(now - 3600e3, now)).not.toMatch(/swarm/i);
+    const store = new Map();
+    const db = { get: (k) => store.get(k), set: (k, v) => store.set(k, v) };
+    let started = false;
+    const r = new Remote({ db, retired: true, swarm: () => ({ running: false, mode: 'paper', start: async () => (started = true), open: () => [] }), bots: () => null, wanted: () => {} });
+    for (const cmd of ['/startswarm', '/positions', '/resume', '/pause']) expect((await r.command(cmd))[0].html).toContain('retired');
+    expect(started).toBe(false);
+  });
+});

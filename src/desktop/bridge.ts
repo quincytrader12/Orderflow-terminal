@@ -850,6 +850,8 @@ export interface ForgeBot {
   mode: 'paper' | 'live';
   on: boolean;
   pinned: boolean;
+  /** a live bot armed by you: only armed bots send real orders */
+  armed?: boolean;
   life: ForgeLife;
   live: (ForgeLife & { usd: number }) | null;
   trial: { state: 'trial' | 'full' | 'paused'; n: number; at: number } | null;
@@ -1217,6 +1219,8 @@ export interface NovusApi {
     pin(id: string, on: boolean): Promise<void>;
     mode(id: string, mode: 'paper' | 'live'): Promise<void>;
     arm(on: boolean): Promise<void>;
+    /** arm or disarm one live bot (only armed bots send real orders) */
+    armBot?(id: string, on: boolean): Promise<void>;
     kill(): Promise<number>;
     chart(id: string, minutes?: number, coin?: string): Promise<HftChart>;
     /** the Optimisation desk: rejected — off the desk, not loaded again unless bred again */

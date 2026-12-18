@@ -6957,7 +6957,7 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .hft-explain { margin: 2px 0; max-width: 980px; }
 .hft-empty { padding: 6px 0; }
 .hft-kill { font-weight: 700; letter-spacing: 0.04em; }
-.hft-armed { background: #c0392b; color: #fff; border-color: #e74c3c; font-weight: 700; animation: hft-pulse 1.4s ease-in-out infinite; }
+.hft-armed { background: var(--sell); color: var(--on-accent, #fff); border-color: var(--sell); font-weight: 700; animation: hft-pulse 1.4s ease-in-out infinite; }
 @keyframes hft-pulse { 50% { opacity: 0.7; } }
 .hft-machine td, .hft-machine th { white-space: nowrap; }
 .hft-machine caption { caption-side: bottom; text-align: left; padding-top: 4px; }
@@ -7911,3 +7911,6 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .opt-checks tr.opt-checks-h td.num.up { color: var(--buy); }
 .opt-checks tr.opt-checks-h td.num.down { color: var(--sell); }
 .opt-checks tr.opt-checks-h td.num { text-transform: none; letter-spacing: 0; }
+
+/* the Live desk: arm each live bot (v2.18) */
+.live-bots .live-arm { padding: 1px 10px; font-size: 11px; }

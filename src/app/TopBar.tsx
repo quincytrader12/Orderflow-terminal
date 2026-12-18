@@ -53,10 +53,9 @@ export function ViewTabs() {
   );
 }
 
-/** Switch terminals; the crypto swarm's panel is put in the order-flow layout if it is not there. */
+/** Switch terminals (the crypto swarm is retired: its panel is no longer added to the layout). */
 export function switchView(v: 'command' | 'terminal', set: (p: { view: 'command' | 'terminal' }) => void) {
   set({ view: v });
-  if (v === 'terminal') window.dispatchEvent(new CustomEvent('novus:ensure-panel', { detail: 'cswarm' }));
 }
 
 /** Pyramid mark with three candles — Novus Ordo. */

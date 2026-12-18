@@ -99,6 +99,7 @@ contextBridge.exposeInMainWorld('novus', {
     pin: (id, on) => call('forge:pin', id, on),
     mode: (id, mode) => call('forge:mode', id, mode),
     arm: (on) => call('forge:arm', on),
+    armBot: (id, on) => call('forge:armBot', id, on),
     kill: () => call('forge:kill'),
     chart: (id, minutes, coin) => call('forge:chart', id, minutes, coin),
     reject: (id) => call('forge:reject', id),

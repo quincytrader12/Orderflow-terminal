@@ -362,7 +362,8 @@ describe('Bot Forge desk', () => {
     const { fd, notes } = desk({ othersHold: () => held, secretOf: () => key });
     expect(() => fd.arm(true)).toThrow(/API wallet/);
     key = 'k1';
-    fd.arm(true);
+    // nothing live: nothing to arm
+    expect(() => fd.arm(true)).toThrow(/nothing is live/);
     fd.addCand(cand('crt', 8), ['BTC']);
     fd.roster();
     const d = fd.deployed[0];
@@ -371,13 +372,30 @@ describe('Bot Forge desk', () => {
     expect(() => fd.setMode(d.id, 'live')).toThrow(/failed the final check before live — permutation/);
     fd.onWorker({ type: 'finalDone', id: d.id, result: { gKey: JSON.stringify(d.g), pass: true, why: 'passed every final test', tests: [], p: 0.01 } });
     fd.setMode(d.id, 'live');
+    // set live: disarmed until you arm it — no real order, not even a gate check
+    expect(d.armed).toBe(false);
+    expect(fd.armed).toBe(false);
     held = true;
     await fd.liveEntry(d, 'BTC', { dir: 1, type: 'market', entry: 100, stop: 99, target: 103, hold: 30, ttl: fd.now() + MIN });
+    expect(notes.some((t) => /keeps off it/.test(t))).toBe(false);
+    // armed: it goes through the gate
+    fd.armBot(d.id, true);
+    expect(fd.armed).toBe(true);
+    expect(fd.view().deployed.find((x) => x.id === d.id).armed).toBe(true);
+    expect(fd.brief()).toMatchObject({ live: 1, armedBots: 1, armed: true });
+    await fd.liveEntry(d, 'BTC', { dir: 1, type: 'market', entry: 100, stop: 99, target: 103, hold: 30, ttl: fd.now() + MIN });
     expect(notes.some((t) => /keeps off it/.test(t))).toBe(true);
+    // arm/disarm all
+    fd.arm(false);
+    expect(d.armed).toBe(false);
+    fd.arm(true);
+    expect(d.armed).toBe(true);
     expect(fd.live.open.length).toBe(0);
     await fd.kill();
     expect(fd.armed).toBe(false);
+    expect(d.armed).toBe(false);
     expect(d.mode).toBe('paper');
+    expect(() => fd.armBot(d.id, true)).toThrow(/not live/);
     fd.stop();
   });
 

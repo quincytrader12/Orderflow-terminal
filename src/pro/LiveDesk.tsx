@@ -42,6 +42,7 @@ interface LiveBot {
   name: string;
   coins: string[];
   on: boolean;
+  armed: boolean;
   trial: string;
   trades: number;
   winRate: number;
@@ -60,6 +61,7 @@ function forgeBots(s: ForgeView | null): LiveBot[] {
       name: d.name,
       coins: d.coins,
       on: d.on,
+      armed: !!d.armed,
       trial: d.trial ? (d.trial.state === "trial" ? `trial ${d.trial.n}` : d.trial.state === "paused" ? "paused" : "full size") : "—",
       trades: d.live?.trades ?? 0,
       winRate: d.live?.winRate ?? NaN,
@@ -195,9 +197,18 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
     const names = bots.map((b) => b.name);
     if (!acct.key) return setMsg("Choose the live account first.");
     if (!names.length) return setMsg("No Forge bot is set live.");
-    if (!window.confirm(`Arm the Bot Forge?\n\nReal orders on Hyperliquid for: ${names.join(", ")}.\n\nEach goes through the risk gate; a bot new to live starts on a smaller trial and pauses itself if live does clearly worse.`)) return;
-    act(dk.forge?.arm(true), "Armed.");
+    if (!window.confirm(`Arm every live bot?\n\nReal orders on Hyperliquid for: ${names.join(", ")}.\n\nEach goes through the risk gate; a bot new to live starts on a smaller trial and pauses itself if live does clearly worse.`)) return;
+    act(dk.forge?.arm(true), "All live bots armed.");
   };
+  /** arm or disarm one live bot */
+  const armOne = (b: LiveBot, on: boolean) => {
+    if (on) {
+      if (!acct.key) return setMsg("Choose the live account first.");
+      if (!window.confirm(`Arm ${b.name}?\n\nIt sends real orders on Hyperliquid (${b.coins.join(" ")}) through the risk gate, starting on a smaller trial.`)) return;
+    }
+    act(dk.forge?.armBot?.(b.id, on), on ? `${b.name} armed.` : `${b.name} disarmed.`);
+  };
+  const armedN = bots.filter((b) => b.armed).length;
   const kill = () => {
     if (!window.confirm("Kill switch: cancel every Forge order, close every position it holds at market, and disarm?")) return;
     act(dk.forge?.kill(), "Kill switch: all closed, disarmed.");
@@ -227,12 +238,12 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
           </select>
         </label>
         {armedF ? (
-          <button className="btn hft-armed" disabled={busy} onClick={() => act(dk.forge?.arm(false), "Forge disarmed.")} title="Click to disarm the Forge">
-            ● FORGE ARMED
+          <button className="btn hft-armed" disabled={busy} onClick={() => act(dk.forge?.arm(false), "Every live bot disarmed.")} title="Click to disarm every live bot">
+            ● {armedN}/{bots.length} ARMED · DISARM ALL
           </button>
         ) : (
-          <button className="btn" disabled={busy || !dk.forge} onClick={arm} data-live-arm-forge>
-            Arm Forge
+          <button className="btn" disabled={busy || !dk.forge || !bots.length} onClick={arm} data-live-arm-forge>
+            Arm all
           </button>
         )}
         {!inWindow && dk.screens && (
@@ -286,6 +297,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
               <th className="num">R</th>
               <th className="num">P&L</th>
               <th>Position</th>
+              <th>Real orders</th>
               <th />
             </tr>
           </thead>
@@ -301,6 +313,17 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
                 <td className={`num ${tone(b.sumR)}`}>{sR(b.sumR, 1)}</td>
                 <td className={`num ${tone(b.usd)}`}>{usd(b.usd)}</td>
                 <td>{b.position}</td>
+                <td>
+                  {b.armed ? (
+                    <button className="btn hft-armed live-arm" disabled={busy} onClick={() => armOne(b, false)} title="Click to disarm: no new real orders (an open position keeps its stop and target)" data-live-arm-bot>
+                      ● ARMED
+                    </button>
+                  ) : (
+                    <button className="btn live-arm" disabled={busy} onClick={() => armOne(b, true)} title="Arm: this bot sends real orders" data-live-arm-bot>
+                      Arm
+                    </button>
+                  )}
+                </td>
                 <td>
                   <button className="btn ghost" disabled={busy} onClick={() => toPaper(b)} title="Stop trading it live: back on paper">
                     To paper
@@ -321,7 +344,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
               <div className="hft-win-title">
                 <span className="hft-win-coin">FORGE</span>
                 <span className="hft-win-name">{b.name}</span>
-                <span className={`hft-tag ${armedF ? "live" : "wait"}`}>{armedF ? "LIVE" : "DISARMED"}</span>
+                <span className={`hft-tag ${armedF && b.armed ? "live" : "wait"}`}>{armedF && b.armed ? "ARMED · LIVE" : "DISARMED"}</span>
               </div>
               <StrategyCharts id={b.id} source={forgeSrc} windows={[5, 15, 30, 60, 240, 720, 1440]} start={60} coins={b.coins} equity={false} />
               <div className="hft-win-status">

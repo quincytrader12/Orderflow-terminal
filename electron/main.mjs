@@ -784,8 +784,10 @@ function venueOf(secretId) {
 }
 
 /**
- * Once unlocked: the crash report (if the last session did not close properly), and the crypto
- * swarm picks up where it left off — started again if it was running when Novus Ordo closed.
+ * Once unlocked: the crash report (if the last session did not close properly). The crypto swarm is
+ * retired (v2.18): only the Forge's bots trade — on paper, and live on the Live desk once you arm them.
+ * It never starts again; a swarm left running is stopped, its paper trades closed (nothing real), and live
+ * trades it still holds keep their exchange stops.
  */
 let resumedOnce = false;
 async function afterUnlockCare() {
@@ -797,15 +799,24 @@ async function afterUnlockCare() {
   }
   try {
     await services;
-    if (care?.wanted.swarm && cswarm && !cswarm.running) {
-      await cswarm.start();
-      log('info', 'crypto swarm resumed after the restart');
-      void care.send(`▶️ <b>The crypto swarm has resumed</b>\n${cswarm.mode === 'live' ? '<b>LIVE</b>' : 'paper'} · it was running when Novus Ordo closed${cswarm.holding ? '\n\n<i>Paused for new trades — /resume to trade.</i>' : ''}`, 'resumed');
-    }
+    await retireSwarm();
   } catch (err) {
-    log('warn', 'could not resume the crypto swarm', err);
-    care?.error('resume', `The crypto swarm was running before the restart but could not start again: ${String(err?.message ?? err).slice(0, 160)}. Start it from Novus Ordo or send /startswarm.`);
+    log('warn', 'could not retire the crypto swarm', err);
   }
+}
+
+/** the crypto swarm is retired: never running, no paper trades of its own left open */
+async function retireSwarm() {
+  care?.setWanted('swarm', false);
+  if (!cswarm) return;
+  if (cswarm.running) await cswarm.stop({ flatten: cswarm.mode === 'paper' });
+  if (cswarm.mode === 'paper' && cswarm.open().length) cswarm.resetPaper();
+  const live = cswarm.open().filter((p) => p.mode === 'live').length;
+  if (live && !db.get('cswarm:retiredLiveNote')) {
+    db.set('cswarm:retiredLiveNote', Date.now());
+    void care?.send(`ℹ️ <b>The crypto swarm is retired</b>\nIt still has <b>${live}</b> live trade${live > 1 ? 's' : ''} on Hyperliquid, each with its exchange stop. Close ${live > 1 ? 'them' : 'it'} on Hyperliquid when you choose.`, 'swarm retired');
+  }
+  log('info', 'crypto swarm retired: not started');
 }
 
 function retentionDays() {
@@ -996,7 +1007,7 @@ function registerIpc() {
   handle('amt:start', (_e, id) => bots.start(id));
   handle('amt:stop', (_e, id, flatten) => bots.stop(id, { flatten: Boolean(flatten), reason: flatten ? 'stopped and flattened by you' : 'stopped by you' }));
   handle('amt:stopAll', async () => {
-    // the kill switch stops the crypto swarm too (its positions keep their exchange stops)
+    // the kill switch stops the (retired) crypto swarm too, in case (its positions keep their exchange stops)
     care?.setWanted('swarm', false);
     await cswarm?.stop().catch(() => undefined);
     return bots.stopAll('kill switch');
@@ -1105,6 +1116,7 @@ function registerIpc() {
   handle('forge:pin', (_e, id, on) => fg().pin(String(id), Boolean(on)));
   handle('forge:mode', (_e, id, mode) => fg().setMode(String(id), mode === 'live' ? 'live' : 'paper'));
   handle('forge:arm', (_e, on) => fg().arm(Boolean(on)));
+  handle('forge:armBot', (_e, id, on) => fg().armBot(String(id), Boolean(on)));
   handle('forge:kill', () => fg().kill());
   handle('forge:reject', (_e, id) => {
     fg().reject(String(id));
@@ -1144,10 +1156,9 @@ function registerIpc() {
     };
   });
   handle('cswarm:state', () => cswarm.state());
+  // retired (v2.18): the crypto swarm does not start again — the Bot Forge trades instead
   handle('cswarm:start', async () => {
-    const r = await cswarm.start();
-    care?.setWanted('swarm', true);
-    return r;
+    throw new Error('The crypto swarm is retired — the Bot Forge trades instead (paper, and live from the Live desk)');
   });
   handle('cswarm:stop', (_e, flatten) => {
     // stopped by you: not a warning
@@ -1931,7 +1942,9 @@ app.whenReady().then(async () => {
       if (!s.fields.chatId) return delivery.track(html, () => Promise.reject(new Error('No chat id yet — the Telegram bot has no chat; detect it on the Telegram panel')));
       return tgSendLong(s.fields.token, s.fields.chatId, html);
     },
-    swarm: () => cswarm?.state() ?? null,
+    // the crypto swarm is retired: no swarm section, warnings or prices in the reports
+    swarm: () => null,
+    forge: () => forge?.brief() ?? null,
     lab: () => (lab ? { deployed: lab.deployedList.map((d) => ({ id: d.id, name: d.spec.name, stats: d.stats, deployedAt: d.deployedAt, on: d.on })), labBook: cswarm?.labBook ?? {} } : null),
     bots: () => (bots ? bots.list().map((b) => ({ name: b.name, mode: b.mode, running: b.running, feed: b.feed })) : []),
     screen: () => screenState,
@@ -1956,7 +1969,7 @@ app.whenReady().then(async () => {
   });
   probation = new Probation({ db, lab: () => lab });
   retuner = new Retuner({ db, lab: () => lab, log });
-  remote = new Remote({ db, swarm: () => cswarm, bots: () => bots, wanted: (on) => care?.setWanted('swarm', on) });
+  remote = new Remote({ db, retired: true, swarm: () => cswarm, bots: () => bots, wanted: (on) => care?.setWanted('swarm', on) });
   // when this computer last saw Novus Ordo running (for the crash report), and — if you asked for it —
   // a fixed message that it has started and waits for the ledger key (nothing private in it)
   {

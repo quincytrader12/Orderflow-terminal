@@ -160,12 +160,11 @@ try {
   await page.waitForSelector('[data-delivery="failing"]', { timeout: 40_000 });
   await page.locator('[data-care]').scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${OUT}desktop-telegram-away.png` });
-  const wanted = await page.evaluate(async () => {
+  const retired = await page.evaluate(async () => {
     await window.novus.cswarm.start();
-    await window.novus.cswarm.stop(false);
-    return true;
+    return 'started';
   }).catch((e) => String(e?.message ?? e));
-  expect(wanted === true, 'starting and stopping the swarm yourself is remembered (a stop you asked for is never a warning)');
+  expect(/retired/.test(retired), `the crypto swarm is retired: it cannot be started (${retired})`);
 
   step('a backup, saved and restored');
   const bak = join(userData, 'all.novus');

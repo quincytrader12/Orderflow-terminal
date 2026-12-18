@@ -61,10 +61,12 @@ export function RunningBar() {
           {bots.running ? `${bots.running} AMT bot${bots.running > 1 ? 's' : ''} running${bots.live ? ` (${bots.live} live)` : ''}` : 'No AMT bots running'}
         </div>
       )}
-      <div className="rb-line">
-        <span className={swarmOn ? 'rb-ok' : 'rb-idle'}>{swarmOn ? '● ' : '○ '}</span>
-        {swarmOn ? `Old crypto swarm ${cs!.mode === 'live' ? 'LIVE' : 'on · paper'}` : 'Old crypto swarm off'}
-      </div>
+      {swarmOn && (
+        <div className="rb-line">
+          <span className="rb-warn">● </span>
+          Old crypto swarm still {cs!.mode === 'live' ? 'LIVE' : 'on · paper'} — retired, stopping
+        </div>
+      )}
     </div>
   );
 }

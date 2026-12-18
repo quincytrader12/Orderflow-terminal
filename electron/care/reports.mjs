@@ -83,6 +83,16 @@ export function dailyText(s) {
           ...(sw.open ?? []).map((p) => `• ${e(p.coin)} ${p.side === 'buy' ? 'long' : 'short'} · <b>${signed(p.upnl ?? 0)}</b>`),
         ])
       : null,
+    s.forge
+      ? section(`🤖 Bot Forge`, [
+          table([
+            ['On paper', String(s.forge.paper)],
+            ['Live', `${s.forge.live}${s.forge.live ? ` · ${s.forge.armedBots} armed` : ''}`],
+            ['Live trades open', String(s.forge.open)],
+          ]),
+          s.forge.armed ? '<b>ARMED</b> — armed live bots send real orders' : 'Disarmed — no real orders',
+        ])
+      : null,
     section('📒 Last 24 hours', [
       day.length
         ? table(Object.entries(byQ).flatMap(([q, t]) => [[`Trades${q === 'ZAR' ? ' (R)' : ''}`, `${t.n} · ${t.wins} won`], [`Result${q === 'ZAR' ? ' (R)' : ''}`, signed(t.pnl, q)]]))
@@ -117,7 +127,7 @@ export function backText(offFrom, now) {
       ['Off for', ago(now - offFrom).replace(' ago', '')],
     ]),
     section('While it was off', bullets(['Nothing new was traded', 'Open live trades kept their exchange stops'])),
-    note('Start the swarm again if it does not start by itself.'),
+    note('The Forge’s bots carry on by themselves; live bots start disarmed — arm them on the Live desk.'),
   ]);
 }
 
