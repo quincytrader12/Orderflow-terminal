@@ -1,9 +1,10 @@
 // The Optimisation desk: the Bot Forge's last check before live. What is being optimised now and what is
 // in line, what each optimisation changed, and every bot that passed — its backtest and paper equity in
-// one chart, its numbers in R and dollars — with Go live and Reject. Nothing goes live from anywhere else
-// without passing its latest optimisation (forge.mjs setMode).
+// one chart, its numbers in R and dollars, its grade and test sheet from the optimisation pipeline
+// (optimise.mjs: purged walk-forward, lockbox, robustness, PBO, deflated Sharpe) — with Go live and Reject.
+// Nothing goes live from anywhere else without passing its latest optimisation (forge.mjs setMode).
 import { useEffect, useId, useState } from "react";
-import { desktop, type ForgeOpt, type ForgeOptReady, type ForgeOptRun } from "../desktop/bridge";
+import { desktop, type ForgeOpt, type ForgeOptReady, type ForgeOptRun, type ForgeOptReport, type ForgeOptSide } from "../desktop/bridge";
 import { useForge } from "./ForgeDesk";
 
 const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
@@ -16,19 +17,27 @@ const clock = (t: number) => new Date(t).toLocaleString("en-GB", { hour12: false
 const dur = (ms: number | null | undefined) => (ms === null || ms === undefined || !Number.isFinite(ms) ? "—" : ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} s` : ms < 3_600_000 ? `${Math.round(ms / 60_000)} min` : `${(ms / 3_600_000).toFixed(1)} h`);
 const ago = (t: number, now: number) => (t ? `${dur(now - t)} ago` : "never");
 
-/** the steps of a re-fit, as the breeder thread reports them (breed.mjs retune) */
+/** the steps of a re-fit, as the breeder thread reports them (breed.mjs retune → optimise.mjs) */
 const STEPS: [string, string][] = [
   ["scan", "Pattern scan"],
-  ["fit", "Fit stop · target · gates · hold · exits"],
-  ["backtest", "Backtest"],
-  ["judge", "Judge · held-out"],
+  ["walk", "Purged walk-forward · 4 folds"],
+  ["fit", "Fit · plateau centres · trust region"],
+  ["assess", "Robustness · PBO · deflated Sharpe"],
+  ["decide", "Champion vs challenger · lockbox"],
+  ["backtest", "Confirm in the real backtest"],
 ];
+
+/** the side of the comparison a run settled on */
+const sideOf = (r: ForgeOptReport | null | undefined, changed?: boolean): ForgeOptSide | null => (r ? ((changed ? r.challenger : r.champion) ?? r.champion ?? null) : null);
+const GRADE_WORD: Record<string, string> = { A: "A · LIVE-READY", B: "B · PAPER ONLY", F: "F · FAILED" };
+const gradeCls = (g?: string) => (g === "A" ? "ready" : g === "B" ? "trial" : "faded");
 
 export function OptDesk() {
   const s = useForge();
   const [msg, setMsg] = useState("");
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [sheet, setSheet] = useState<string | null>(null);
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
@@ -46,7 +55,10 @@ export function OptDesk() {
       .finally(() => setBusy(false));
   };
   const goLive = (b: ForgeOptReady) => {
-    const warn = b.confirmed ? "" : `\n\nNot confirmed on paper yet: ${b.gaps.slice(0, 2).join("; ")}.`;
+    const side = sideOf(b.opt?.report, b.opt?.changed);
+    const rep = b.opt?.report;
+    const notLive = rep && !rep.live ? `\n\nPaper only: its deflated Sharpe is ${f(side?.dsr)} (live needs 0.95 after ${rep.nEff ?? "?"} effective tries) — the edge may still be luck.` : "";
+    const warn = (b.confirmed ? "" : `\n\nNot confirmed on paper yet: ${b.gaps.slice(0, 2).join("; ")}.`) + notLive;
     if (!window.confirm(`Set ${b.name} live?${warn}\n\nIt starts on a live trial at a smaller risk beside its paper twin and pauses itself if live does clearly worse. Real orders only while the Forge is armed.`)) return;
     act(api.mode(b.id, "live"), `${b.name} is live (trial).`);
   };
@@ -153,12 +165,26 @@ export function OptDesk() {
       {o.ready.length ? (
         <div className="hft-deployed opt-ready" data-opt-ready>
           {o.ready.map((b) => (
-            <ReadyCard key={b.id} b={b} riskUsd={o.riskUsd} now={now} busy={busy} onLive={() => goLive(b)} onReject={() => reject(b)} onReopt={() => act(api.reopt?.(b.id), `${b.name} is next in line.`)} />
+            <ReadyCard key={b.id} b={b} riskUsd={o.riskUsd} now={now} busy={busy} open={sheet === b.id} onSheet={() => setSheet(sheet === b.id ? null : b.id)} onLive={() => goLive(b)} onReject={() => reject(b)} onReopt={() => act(api.reopt?.(b.id), `${b.name} is next in line.`)} />
           ))}
         </div>
       ) : (
         <div className="muted hft-empty">No bot has passed an optimisation yet.</div>
       )}
+      {(() => {
+        const b = o.ready.find((x) => x.id === sheet);
+        const rep = b?.opt?.report;
+        const side = sideOf(rep, b?.opt?.changed);
+        if (!b || !rep || !side) return null;
+        return (
+          <>
+            <h4 className="hft-h">
+              Test sheet · {b.name} · {GRADE_WORD[rep.grade]}
+            </h4>
+            <TestSheet rep={rep} side={side} />
+          </>
+        );
+      })()}
 
       <h4 className="hft-h">Optimisation log</h4>
       {o.log.length ? (
@@ -197,8 +223,8 @@ function LogRow({ e }: { e: ForgeOptRun }) {
       <td className="muted">{clock(e.at)}</td>
       <td>{e.name}</td>
       <td className="muted opt-cell">{e.why}</td>
-      <td>
-        <span className={`hft-tag ${bad ? "faded" : e.changed ? "ready" : "paper"}`}>{e.outcome.toUpperCase()}</span>
+      <td title={e.report?.decision ?? ""}>
+        {e.report?.grade && <span className={`hft-tag ${gradeCls(e.report.grade)}`}>{e.report.grade}</span>} <span className={`hft-tag ${bad ? "faded" : e.changed ? "ready" : "paper"}`}>{e.outcome.toUpperCase()}</span>
       </td>
       <td className="num">
         <span className={tone(e.before?.rec)}>{sR(e.before?.rec)}</span>
@@ -220,10 +246,12 @@ function LogRow({ e }: { e: ForgeOptRun }) {
   );
 }
 
-function ReadyCard({ b, riskUsd, now, busy, onLive, onReject, onReopt }: { b: ForgeOptReady; riskUsd: number; now: number; busy: boolean; onLive: () => void; onReject: () => void; onReopt: () => void }) {
+function ReadyCard({ b, riskUsd, now, busy, open, onSheet, onLive, onReject, onReopt }: { b: ForgeOptReady; riskUsd: number; now: number; busy: boolean; open: boolean; onSheet: () => void; onLive: () => void; onReject: () => void; onReopt: () => void }) {
   const bt = b.opt?.stats ?? b.test?.all ?? null;
   const held = b.opt?.held ?? b.test?.oos ?? null;
   const paperR = b.paper.sumR ?? 0;
+  const rep = b.opt?.report ?? null;
+  const side = sideOf(rep, b.opt?.changed);
   return (
     <div className={`hft-win forge-win ${b.confirmed ? "ready" : ""}`} data-opt-card>
       <div className="hft-win-title">
@@ -231,6 +259,7 @@ function ReadyCard({ b, riskUsd, now, busy, onLive, onReject, onReopt }: { b: Fo
         <span className="hft-win-name" title={b.words}>
           {b.name}
         </span>
+        {rep?.grade && <span className={`hft-tag ${gradeCls(rep.grade)}`} title={rep.decision}>{GRADE_WORD[rep.grade]}</span>}
         <span className={`hft-tag ${b.confirmed ? "ready" : "trial"}`}>{b.confirmed ? "CONFIRMED" : "PROVING"}</span>
       </div>
       <div className="hft-win-body">
@@ -263,6 +292,21 @@ function ReadyCard({ b, riskUsd, now, busy, onLive, onReject, onReopt }: { b: Fo
           )}
         </div>
         {!b.confirmed && b.gaps.length > 0 && <div className="muted opt-card-line">{b.gaps[0]}</div>}
+        {rep && side && (
+          <>
+            <div className="opt-keys" data-opt-keys>
+              <Key k="Tests" v={`${side.checks.filter((c) => c.ok).length}/${side.checks.length}`} c={side.pass ? "up" : "down"} />
+              <Key k="Haircut R" v={sR(side.haircut)} c={tone(side.haircut)} t="the edge a trade left after the multiple-testing haircut" />
+              <Key k="PBO" v={f(rep.pbo)} c={rep.pbo != null && rep.pbo < 0.2 ? "up" : rep.pbo != null && rep.pbo >= 0.5 ? "down" : ""} t="probability of backtest overfitting (CSCV)" />
+              <Key k="DSR" v={f(side.dsr)} c={side.dsr != null && side.dsr >= 0.95 ? "up" : side.dsr != null && side.dsr < 0.8 ? "down" : ""} t={`deflated Sharpe after ${rep.nEff ?? "?"} effective tries`} />
+              <Key k="WFE" v={f(rep.wf?.wfe)} c={rep.wf?.wfe != null && rep.wf.wfe >= 0.5 ? "up" : "down"} t="walk-forward efficiency" />
+              <Key k="Trades needed" v={`${side.minTRL ?? "∞"} / ${side.have}`} c={side.minTRL != null && side.minTRL <= side.have ? "up" : "down"} t="minimum track record length against the expected-best of its tries / trades it has" />
+              <button className={`hft-win-btn opt-sheet-btn ${open ? "on" : ""}`} onClick={onSheet} title="The test sheet" data-opt-sheet-btn>
+                {open ? "−" : "+"}
+              </button>
+            </div>
+          </>
+        )}
         <div className="opt-card-btns">
           <button className="btn opt-live" disabled={busy} onClick={onLive} data-opt-live>
             Go live
@@ -274,6 +318,80 @@ function ReadyCard({ b, riskUsd, now, busy, onLive, onReject, onReopt }: { b: Fo
             Re-optimise
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function Key({ k, v, c = "", t }: { k: string; v: string; c?: string; t?: string }) {
+  return (
+    <span className="opt-key" title={t}>
+      <i>{k}</i>
+      <b className={c}>{v}</b>
+    </span>
+  );
+}
+
+/** the pipeline's test sheet for one bot: the walk-forward folds, every test, and the decision */
+function TestSheet({ rep, side }: { rep: ForgeOptReport; side: ForgeOptSide }) {
+  return (
+    <div className="opt-sheet" data-opt-sheet>
+      {rep.wf && rep.wf.folds.length > 0 && <FoldChart wf={rep.wf} />}
+      <table className="pro-table compact opt-checks">
+        <tbody>
+          {side.checks.map((c) => (
+            <tr key={c.k} className={c.ok ? "" : "bad"}>
+              <td className={c.ok ? "up" : "down"}>{c.ok ? "✓" : "✗"}</td>
+              <td>
+                {c.label}
+                {c.hard ? <span className="muted"> · must</span> : null}
+              </td>
+              <td className="num">{c.v}</td>
+              <td className="num muted">{c.need}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="muted opt-sheet-foot">
+        {rep.decision}
+        {rep.held?.length ? ` · held near its settings: ${rep.held.join(", ")}` : ""} · {rep.tried ?? "?"} configurations · {rep.nEff ?? "?"} effective tries · embargo {rep.embargoMin ?? "?"} min
+      </div>
+    </div>
+  );
+}
+
+/** the walk-forward: what each fold's fit made in training and then on the fold it never saw (R a trade) */
+function FoldChart({ wf }: { wf: NonNullable<ForgeOptReport["wf"]> }) {
+  const W = 420;
+  const H = 74;
+  const vals = wf.folds.flatMap((x) => [x.isAvg ?? 0, x.oosAvg ?? 0]);
+  const m = Math.max(0.1, ...vals.map((v) => Math.abs(v)));
+  const n = wf.folds.length;
+  const bw = W / n;
+  const mid = H / 2 - 4;
+  const h = (v: number) => (Math.abs(v) / m) * (mid - 4);
+  return (
+    <div className="opt-folds">
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" height={H} preserveAspectRatio="none" role="img" aria-label="Walk-forward folds">
+        <line x1={0} x2={W} y1={mid} y2={mid} className="hft-grid strong" />
+        {wf.folds.map((x, i) => {
+          const a = x.isAvg ?? 0;
+          const b = x.oosAvg ?? 0;
+          const x0 = i * bw + bw * 0.2;
+          const w = bw * 0.28;
+          return (
+            <g key={i}>
+              <rect x={x0} width={w} y={a >= 0 ? mid - h(a) : mid} height={h(a)} className="opt-fold-is" />
+              <rect x={x0 + w + 2} width={w} y={b >= 0 ? mid - h(b) : mid} height={h(b)} className={b >= 0 ? "opt-fold-up" : "opt-fold-dn"} />
+              <text x={i * bw + bw / 2} y={H - 2} className="hft-tick" textAnchor="middle">
+                {x.fitted ? `${x.oosN} tr` : "no fit"}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+      <div className="muted opt-folds-k">
+        walk-forward · fit <i className="opt-fold-is-k" /> · unseen fold <i className="opt-fold-up-k" /> · {wf.up}/{wf.used} folds up · {sR(wf.oosSumR, 1)}R on {wf.oosTrades} unseen trades
       </div>
     </div>
   );

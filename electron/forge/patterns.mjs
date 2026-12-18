@@ -449,7 +449,7 @@ const passes = (oc, G) => (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 
  * The pattern's independent instances in [t0, t1): occurrences that pass the gates, one per run — a
  * pattern still standing on the next bars is the same instance, not a new one.
  */
-function instances(occ, G, t0, t1, coolMin) {
+export function instances(occ, G, t0, t1, coolMin) {
   const out = [];
   for (const [coin, list] of occ) {
     if (!list) continue;
@@ -498,7 +498,7 @@ export function replay(datas, occ, g, model, { costs = FORGE_COSTS, t0 = -Infini
   return out;
 }
 
-const tStat = (a, minN) => {
+export const tStat = (a, minN) => {
   const n = a.length;
   if (n < minN || n < 2) return -Infinity;
   let s = 0;
@@ -512,7 +512,7 @@ const tStat = (a, minN) => {
   const sd = Math.max(0.05, Math.sqrt(Math.max(0, (ss - n * m * m) / (n - 1))));
   return (m / sd) * Math.sqrt(n);
 };
-const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN);
+export const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : NaN);
 const clampT = (t) => (t === -Infinity ? -3 : Math.max(-5, Math.min(100, t)));
 const quant = (a, q) => {
   if (!a.length) return NaN;
@@ -521,7 +521,7 @@ const quant = (a, q) => {
 };
 
 /** the lab for one pattern over one basket: memoised trades of each occurrence under each bracket */
-class Lab {
+export class Lab {
   constructor(datas, occ, model, style, costs) {
     this.datas = datas;
     this.occ = occ;
@@ -582,7 +582,7 @@ class Lab {
 }
 
 /** the target choices: the model's own (if it gives one), the next liquidity, or a multiple of R */
-function targets(sp, hasOwn) {
+export function targets(sp, hasOwn) {
   const out = [];
   if (hasOwn) for (const m of sp.minRR) out.push({ fam: 'own', tfix: false, tgt: 'liq', minRR: m, rr: 2 });
   for (const m of sp.minRR) out.push({ fam: 'liq', tfix: true, tgt: 'liq', minRR: m, rr: 2 });
@@ -653,10 +653,13 @@ function plateauPick(lab, ins, base, axes, minN) {
  * @param spec  the pattern's genes (its execution genes are ignored and replaced)
  * @returns { g, card } or null when the pattern occurred too rarely to judge
  */
-export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS, t0 = -Infinity, t1 = Infinity, minN = 15 } = {}) {
+export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS, t0 = -Infinity, t1 = Infinity, minN = 15, lab: shared = null } = {}) {
   if (!occ) return null;
   const sp = geneSpace(model, style);
-  const lab = new Lab(datas, occ, model, style, costs);
+  // a lab shared between fits (the walk-forward's folds) reuses every trade it already worked out
+  const lab = shared ?? new Lab(datas, occ, model, style, costs);
+  // every configuration the fit looks at: what the deflated Sharpe and the haircut count as tries
+  let tried = 0;
   const cool = 3 * (spec.tf ?? 1);
   let gates = { kz: 'any', bias: 'none', news: 'off', nwin: 30, wknd: true };
   let ins = instances(occ, gateOf(gates, model), t0, t1, cool);
@@ -676,9 +679,14 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
         ['tgt', T, true],
       ],
       minN,
-    ).best;
+    );
+  const pickST = () => {
+    const r = stopTarget();
+    tried += r.cells.length;
+    return r.best;
+  };
   // A: the stop and the target, on every instance
-  let cell = stopTarget();
+  let cell = pickST();
   if (!cell) return null;
   let p = cell.p;
   // the conditions: a session, a bias, a news filter or no weekends is kept only when the pattern
@@ -686,6 +694,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   const n0 = ins.length;
   const score = (G) => {
     const i2 = instances(occ, gateOf(G, model), t0, t1, cool);
+    tried++;
     const a = lab.rs(i2, p).r;
     return { t: tStat(a, minN), n: a.length };
   };
@@ -716,7 +725,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   if (ins.length < minN) return null;
   // B: the hold, the breakeven and the life of a limit, at that stop and target
   const tStop = { pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR };
-  const b = plateauPick(
+  const bRes = plateauPick(
     lab,
     ins,
     tStop,
@@ -726,13 +735,15 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
       ['ttl', anyLimit ? sp.ttl : [ex.ttl]],
     ],
     minN,
-  ).best;
+  );
+  tried += bRes.cells.length;
+  const b = bRes.best;
   if (b) ex = { ...ex, be: b.p.be, hold: b.p.hold, ttl: b.p.ttl };
   // M: managing the position, fitted on this pattern's own instances — how far its trades run and where
   // they turn: the profit lock (how much of a run it may give back, from how far) and the momentum exit.
   // "None" is one of the choices: management is kept only where it makes this pattern more.
   const LOCKS = [{ lk: 0, lkAt: 2 }, ...(sp.lk ?? []).filter((v) => v > 0).flatMap((lk) => (sp.lkAt ?? [2]).map((lkAt) => ({ lk, lkAt })))];
-  const mg = plateauPick(
+  const mgRes = plateauPick(
     lab,
     ins,
     { ...tStop, ...ex },
@@ -741,14 +752,16 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
       ['mo', sp.mo ?? [0]],
     ],
     minN,
-  ).best;
+  );
+  tried += mgRes.cells.length;
+  const mg = mgRes.best;
   if (mg) ex = { ...ex, lk: mg.p.lk ?? 0, lkAt: mg.p.lkAt ?? 2, mo: mg.p.mo ?? 0 };
   // C: the stop and the target again, with that hold, on the instances the conditions keep
-  cell = stopTarget();
+  cell = pickST();
   if (!cell) return null;
   p = cell.p;
   const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ...gates };
-  return { g, card: cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) };
+  return { g, tried, card: cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) };
 }
 
 /**
@@ -808,7 +821,7 @@ export function cardOf(datas, occ, g, model, style, { costs = FORGE_COSTS, t0, t
 }
 
 /** a bracket's neighbours (one step of the stop padding, the minimum stop, the target or the hold) */
-function bracketNeighbours(g, model, style, hasOwn) {
+export function bracketNeighbours(g, model, style, hasOwn) {
   const sp = geneSpace(model, style);
   const T = targets(sp, hasOwn);
   const p = paramsOf(g);
@@ -894,11 +907,14 @@ export function patternWalk(datas, occ, spec, model, style, w, { costs = FORGE_C
   let isAvg = 0;
   let oosAvg = 0;
   let used = 0;
+  // purged: the fit stops an embargo before each test fold, so no training trade is still open in it
+  const emb = embargoMs(spec);
+  const lab = new Lab(datas, occ, model, style, costs);
   for (let k = 1; k <= folds; k++) {
     const tIs = w.tFrom + k * span;
-    const f = fitPattern(datas, occ, spec, model, style, { costs, t0: w.tFrom, t1: tIs, minN: Math.max(5, Math.round(minN / 3)) });
+    const f = fitPattern(datas, occ, spec, model, style, { costs, t0: w.tFrom, t1: tIs - emb, minN: Math.max(5, Math.round(minN / 3)), lab });
     if (!f) continue;
-    const is = statsOf(replay(datas, occ, f.g, model, { costs, t0: w.tFrom, t1: tIs }));
+    const is = statsOf(replay(datas, occ, f.g, model, { costs, t0: w.tFrom, t1: tIs - emb }));
     const o = statsOf(replay(datas, occ, f.g, model, { costs, t0: tIs, t1: tIs + span }));
     if (!o.trades || !is.trades) continue;
     used++;
@@ -909,6 +925,14 @@ export function patternWalk(datas, occ, spec, model, style, w, { costs = FORGE_C
   }
   const wfe = used && isAvg > 0 ? oosAvg / isAvg : NaN;
   return { folds: used, oosSumR: oosSum, oosTrades: oosN, oosAvgR: oosN ? oosSum / oosN : NaN, wfe, ok: used >= 3 && oosSum > 0 && wfe >= 0.4 };
+}
+
+/**
+ * How long a trade of a bot can stay open: its order life plus its longest hold (an hour at least). The
+ * purge and embargo of every fit/test split: training stops this long before the test begins.
+ */
+export function embargoMs(g) {
+  return Math.max(60, (Number(g?.ttl) || 0) + (Number(g?.hold) || 0)) * MIN;
 }
 
 /** the pattern genes of a bot (what the breeder breeds and what identifies the pattern) */

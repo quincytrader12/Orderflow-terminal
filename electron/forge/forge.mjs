@@ -477,7 +477,14 @@ export class ForgeDesk {
     const why = type === 'learn' ? `losing: ${extra.lesson?.words ?? 'learning from its losses'}` : type === 'retest' ? 're-test on the newest data' : (d.reoptWhy ?? 'scheduled re-fit (every 6 h)');
     this.job = { reqId, id: d.id, name: d.name, type, why, at: this.now(), step: null, steps: [] };
     this.emit('changed', { what: 'opt' });
-    this.worker.postMessage({ type, reqId, bot: { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins }, trials: this.stats.tested, ...extra });
+    // what the optimisation pipeline needs for its cooldown and its count of tries: when the settings last
+    // changed, the trades since, and how many re-tunes this bot had in the last week (they share the data)
+    const week = this.now() - 7 * 86_400_000;
+    d.optRuns = (d.optRuns ?? []).filter((t) => t > week);
+    const changedAt = d.params?.length > 1 ? d.settledAt ?? null : null;
+    const bot = { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins, changedAt, newTrades: changedAt ? this.tradesSince(d, changedAt).length : 0, retunes: d.optRuns.length };
+    if (type === 'retune') d.optRuns.push(this.now());
+    this.worker.postMessage({ type, reqId, bot, trials: this.stats.tested, ...extra });
     return true;
   }
 
@@ -1196,6 +1203,7 @@ export class ForgeDesk {
       held: res.held ?? null,
       curve: res.curve ?? [],
       window: res.window ?? null,
+      report: res.report ?? null,
     });
     if (res.passes === false) {
       const best = res.best ? ` (best after re-fitting the execution to its pattern's newest statistics: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
@@ -1728,7 +1736,7 @@ export class ForgeDesk {
         lessons: (d.lessons ?? []).map((x) => ({ at: x.at, words: x.words })),
         params: d.params.map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
         lastRetune: d.lastRetune ?? null,
-        lastOpt: d.lastOpt ? { ...d.lastOpt, curve: undefined } : null,
+        lastOpt: d.lastOpt ? { ...d.lastOpt, curve: undefined, report: d.lastOpt.report ? { grade: d.lastOpt.report.grade, live: d.lastOpt.report.live } : null } : null,
         failedOpt: d.failedOpt ?? null,
         openOn,
         resting,
@@ -1790,7 +1798,8 @@ export class ForgeDesk {
     return {
       job,
       queue: this.optQueue().slice(0, 40),
-      log: this.optLog.map((e) => ({ ...e, curve: undefined })),
+      // the log carries the verdict and the walk-forward; the full test sheets stay on the bots' cards
+      log: this.optLog.map((e) => ({ ...e, curve: undefined, report: e.report ? { ...e.report, champion: undefined, challenger: undefined } : null })),
       ready,
       riskUsd: this.cfg.gate.riskUsd,
       day: { runs: recent.length, passed: recent.filter((e) => e.passes).length, changed: recent.filter((e) => e.changed).length, failed: recent.filter((e) => e.passes === false && e.kind === 'retune').length, dropped: recent.filter((e) => e.outcome === 'failed · dropped').length },

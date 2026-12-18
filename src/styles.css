@@ -7881,3 +7881,28 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .pro-table th.num, .pro-table td.num { display: table-cell; text-align: right; }
 .opt-log td.opt-cell { max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .opt-desk .hft-tag.faded { color: var(--sell); border-color: color-mix(in srgb, var(--sell) 50%, transparent); }
+
+/* ---------- the Optimisation desk's test sheet (v2.16 pipeline) ---------- */
+.opt-keys { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding: 2px 0; }
+.opt-key { display: inline-flex; flex-direction: column; gap: 1px; min-width: 0; }
+.opt-key i { font: 9.5px var(--mono, monospace); font-style: normal; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); white-space: nowrap; }
+.opt-key b { font: 600 12px var(--mono, monospace); font-variant-numeric: tabular-nums; color: var(--text); }
+.opt-sheet-btn { margin-left: auto; border-color: var(--border2, var(--border)); }
+.opt-sheet { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid var(--border2, var(--border)); padding-top: 4px; }
+.opt-checks td { padding-top: 1px; padding-bottom: 1px; font-size: 11px; }
+.opt-checks tr.bad td:not(:first-child) { color: var(--muted); }
+.opt-desk .opt-checks td.num { text-align: right; white-space: nowrap; }
+.opt-sheet-foot { font-size: 10.5px; line-height: 1.35; }
+.opt-folds svg { display: block; }
+.opt-fold-is { fill: color-mix(in srgb, var(--text) 30%, transparent); }
+.opt-fold-up { fill: var(--pro-head, var(--accent)); }
+.opt-fold-dn { fill: var(--sell); }
+.opt-folds-k { font-size: 10.5px; }
+.opt-folds-k i { display: inline-block; width: 8px; height: 8px; vertical-align: middle; margin: 0 2px; }
+.opt-fold-is-k { background: color-mix(in srgb, var(--text) 30%, transparent); }
+.opt-fold-up-k { background: var(--pro-head, var(--accent)); }
+.opt-sheet { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(420px, 1.6fr); gap: 4px 16px; border: 1px solid var(--border2, var(--border)); border-radius: 3px; padding: 8px 10px; background: color-mix(in srgb, var(--panel2) 40%, transparent); }
+@media (max-width: 900px) { .opt-sheet { grid-template-columns: 1fr; } }
+.opt-sheet .opt-folds { grid-column: 1; grid-row: 1 / span 2; }
+.opt-sheet .opt-checks { grid-column: 2; }
+.opt-sheet .opt-sheet-foot { grid-column: 2; }

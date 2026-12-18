@@ -11,6 +11,7 @@ import { runMany, slice } from './backtest.mjs';
 import { statsOf, FORGE_COSTS } from './sim.mjs';
 import { windows, trainScore, passesTrained, judge, stageAt, MIN_TRADES, MIN_OOS } from './gauntlet.mjs';
 import { scanMany, fitPattern, replay, cardOf, FIT_KEYS, patternKey } from './patterns.mjs';
+import { optimise } from './optimise.mjs';
 
 const ELITE = 6;
 
@@ -205,13 +206,13 @@ export class Breeder {
 }
 
 /**
- * Re-tune a bot on the newest data: its pattern's occurrences are found again over the whole history the
- * desk holds (the newest days included), and its execution and conditions fitted again from the pattern's
- * statistics. The bot's genes change only if the re-fit is clearly better on those statistics (a fifth
- * more t and no fewer than two thirds the trades), and the choice must still pass parameter optimisation
- * in the real backtest — over the whole window, enough trades, in profit, profit factor and t as in training.
+ * Re-tune a bot on the newest data, through the optimisation pipeline (optimise.mjs): the newest 20% held
+ * back as a lockbox, a purged walk-forward of the fit, the challenger fitted on the rest and held near a
+ * healthy champion, both put through the same robustness and overfitting tests, and the challenger taken
+ * only when it passes and beats the champion on the lockbox. The settings it ends on are then run once more
+ * through the real backtest, which must agree.
  */
-export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shouldStop = null, onStep = () => {} } = {}) {
+export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shouldStop = null, onStep = () => {}, now = Date.now() } = {}) {
   const style = bot.style ?? 'scalp';
   const w = windows(datas);
   const spec = [{ id: 'p', model: bot.model, g: bot.g }];
@@ -219,43 +220,40 @@ export function retune(datas, bot, { costs = FORGE_COSTS, recentDays = 21, shoul
   const occAll = scanMany(datas, spec, { shouldStop });
   if (!occAll) return null;
   const occ = occAll.get('p');
-  onStep('fit');
-  const fit = occ ? fitPattern(datas, occ, bot.g, bot.model, style, { costs, t0: w.tFrom, t1: w.tTo, minN: MIN_TRADES[style] }) : null;
-  const cands = [{ id: 'me', model: bot.model, g: bot.g }];
-  let better = false;
-  if (fit && JSON.stringify(fit.g) !== JSON.stringify(bot.g)) {
-    const rMe = statsOf(replay(datas, occ, bot.g, bot.model, { costs, t0: w.tFrom, t1: w.tTo }));
-    const rNew = statsOf(replay(datas, occ, fit.g, bot.model, { costs, t0: w.tFrom, t1: w.tTo }));
-    const tMe = Number.isFinite(rMe.t) ? rMe.t : -Infinity;
-    better = rNew.trades >= rMe.trades * 0.66 && rNew.t > (tMe > 0 ? tMe * 1.2 : tMe) + 0.1;
-    cands.push({ id: 'fit', model: bot.model, g: fit.g });
-  }
+  const op = occ ? optimise(datas, occ, bot, w, { costs, now, onStep }) : null;
+  const g = op ? op.g : bot.g;
   onStep('backtest');
-  const res = runMany(datas, cands, { costs, shouldStop });
+  const res = runMany(datas, [{ id: 'pick', model: bot.model, g }], { costs, shouldStop });
   if (!res) return null;
-  onStep('judge');
+  const tr = res.get('pick');
+  const pa = statsOf(slice(tr, w.tFrom, w.tTo));
+  // the real backtest must agree with the pipeline (and, with no pattern found, it is all there is)
+  const real = passesTrained(pa, style);
+  const passes = real && (op ? op.passes : false);
   const t0 = Math.max(w.tFrom, w.tTo - recentDays * 86_400_000);
-  const st = new Map(cands.map((c) => [c.id, { rec: statsOf(slice(res.get(c.id), t0, w.tTo)), all: statsOf(slice(res.get(c.id), w.tFrom, w.tTo)) }]));
-  const ok = (id) => passesTrained(st.get(id).all, style);
-  // the re-fit is taken when it is clearly better and passes in the real backtest, or when only it passes
-  let pick = 'me';
-  if (st.has('fit') && ok('fit') && (better || !ok('me'))) pick = 'fit';
-  const best = pick === 'fit' ? cands[1] : null;
-  const pa = st.get(pick).all;
-  const card = occ ? cardOf(datas, occ, best ? best.g : bot.g, bot.model, style, { costs, t0: w.tFrom, t1: w.tTo }) : null;
+  const recent = (gg) => (occ ? statsOf(replay(datas, occ, gg, bot.model, { costs, t0, t1: w.tTo })).avgR : NaN);
+  const allOf = (a) => (a ? a.tot.avgR : NaN);
+  const card = occ ? cardOf(datas, occ, g, bot.model, style, { costs, t0: w.tFrom, t1: w.tTo }) : null;
+  const report = op ? { ...op.report } : { grade: 'F', decision: 'its pattern was not found in the newest data' };
+  if (op && !real) {
+    report.grade = 'F';
+    report.decision = `${report.decision}; the real backtest disagreed (${pa.trades} trades, ${Number.isFinite(pa.avgR) ? pa.avgR.toFixed(2) : '—'}R a trade)`;
+  }
+  const split = op ? op.report.lockboxFrom : w.tSplit;
   return {
-    changed: !!best,
-    passes: ok(pick),
+    changed: !!op?.changed,
+    passes,
     best: { trades: pa.trades, avgR: pa.avgR, pf: pa.pf, t: pa.t },
-    g: best ? best.g : bot.g,
+    g,
     card,
-    before: { rec: st.get('me').rec.avgR, all: st.get('me').all.avgR },
-    after: best ? { rec: st.get('fit').rec.avgR, all: st.get('fit').all.avgR } : null,
+    before: { rec: recent(bot.g), all: op ? allOf(op.champ) : pa.avgR },
+    after: op?.changed ? { rec: recent(g), all: allOf(op.chall) } : null,
     // what the optimisation desk shows: the backtest of the bot it settled on, and its equity in R
     stats: slimStats(pa),
-    held: slimStats(statsOf(slice(res.get(pick), w.tSplit, w.tTo))),
-    curve: curveOf(slice(res.get(pick), w.tFrom, w.tTo)),
-    window: { from: w.tFrom, split: w.tSplit, to: w.tTo },
+    held: slimStats(statsOf(slice(tr, split, w.tTo))),
+    curve: curveOf(slice(tr, w.tFrom, w.tTo)),
+    window: { from: w.tFrom, split, to: w.tTo },
+    report,
   };
 }
 

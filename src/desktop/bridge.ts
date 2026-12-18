@@ -971,6 +971,63 @@ export interface ForgeOptRun {
   held?: ForgeOptStats | null;
   curve?: [number, number][];
   window?: { from: number; split: number; to: number } | null;
+  report?: ForgeOptReport | null;
+}
+/** one test of the optimisation pipeline (electron/forge/optimise.mjs) */
+export interface ForgeOptCheck {
+  k: string;
+  label: string;
+  v: string;
+  need: string;
+  ok: boolean;
+  hard?: boolean;
+}
+/** one side of the champion-vs-challenger comparison */
+export interface ForgeOptSide {
+  pass: boolean;
+  soft: number;
+  checks: ForgeOptCheck[];
+  fit: { trades: number; avgR: number | null; t: number | null; pf: number | null };
+  box: { trades: number; avgR: number | null; t: number | null; pf: number | null };
+  cost: number | null;
+  boot: number | null;
+  dsr: number | null;
+  live: boolean;
+  haircut: number | null;
+  minTRL: number | null;
+  have: number;
+  mcDD: number | null;
+}
+/** what the optimisation pipeline found */
+export interface ForgeOptReport {
+  grade: 'A' | 'B' | 'F';
+  live?: boolean;
+  soft?: number;
+  softNeed?: number;
+  decision: string;
+  locked?: boolean;
+  held?: string[];
+  embargoMin?: number;
+  lockboxFrom?: number;
+  wf?: {
+    used: number;
+    up: number;
+    wfe: number | null;
+    oosSumR: number | null;
+    oosTrades: number;
+    oosAvgR: number | null;
+    oosT: number | null;
+    oneFold: number | null;
+    folds: { from: number; to: number; fitted: boolean; isAvg: number | null; isN: number; oosAvg: number | null; oosN: number; oosSum: number | null }[];
+  };
+  pbo?: number | null;
+  tried?: number;
+  trials?: number;
+  nEff?: number;
+  rho?: number | null;
+  tNeed?: number | null;
+  champion?: ForgeOptSide | null;
+  challenger?: ForgeOptSide | null;
 }
 /** a bot that passed its optimisation: the decision is yours */
 export interface ForgeOptReady {
