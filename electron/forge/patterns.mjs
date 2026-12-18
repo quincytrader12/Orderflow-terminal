@@ -653,7 +653,7 @@ function plateauPick(lab, ins, base, axes, minN) {
  * @param spec  the pattern's genes (its execution genes are ignored and replaced)
  * @returns { g, card } or null when the pattern occurred too rarely to judge
  */
-export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS, t0 = -Infinity, t1 = Infinity, minN = 15, lab: shared = null } = {}) {
+export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS, t0 = -Infinity, t1 = Infinity, minN = 15, lab: shared = null, card = true } = {}) {
   if (!occ) return null;
   const sp = geneSpace(model, style);
   // a lab shared between fits (the walk-forward's folds) reuses every trade it already worked out
@@ -761,7 +761,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   if (!cell) return null;
   p = cell.p;
   const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ...gates };
-  return { g, tried, card: cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) };
+  return { g, tried, card: card ? cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) : null };
 }
 
 /**

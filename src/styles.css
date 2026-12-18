@@ -7906,3 +7906,8 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .opt-sheet .opt-folds { grid-column: 1; grid-row: 1 / span 2; }
 .opt-sheet .opt-checks { grid-column: 2; }
 .opt-sheet .opt-sheet-foot { grid-column: 2; }
+/* the final check before live: its own section of the test sheet (v2.17) */
+.opt-checks tr.opt-checks-h td { border-top: 1px solid var(--pro-head, var(--accent)); padding-top: 4px; font-weight: 600; color: var(--pro-head, var(--accent)); text-transform: uppercase; letter-spacing: 0.05em; font-size: 10.5px; }
+.opt-checks tr.opt-checks-h td.num.up { color: var(--buy); }
+.opt-checks tr.opt-checks-h td.num.down { color: var(--sell); }
+.opt-checks tr.opt-checks-h td.num { text-transform: none; letter-spacing: 0; }

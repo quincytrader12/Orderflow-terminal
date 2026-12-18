@@ -11,6 +11,7 @@ import { judge, windows } from './gauntlet.mjs';
 import { scanMany, cardOf } from './patterns.mjs';
 import { runMany } from './backtest.mjs';
 import { newsFromFile } from './news.mjs';
+import { newFinal, finalStep } from './final.mjs';
 
 let cfg = null;
 let states = {};
@@ -18,6 +19,8 @@ let running = false;
 let stop = false;
 let wake = null;
 const queue = [];
+/** final checks before live: one at a time, a small step between the desk's requests */
+const finals = [];
 const sleep = (ms) =>
   new Promise((ok) => {
     const t = setTimeout(ok, ms);
@@ -124,6 +127,28 @@ async function serveQueue() {
   }
 }
 
+/** one step of the first final check in line; the check's copies of the candles live only while it runs */
+function finalChunk() {
+  const q = finals[0];
+  try {
+    if (!q.st) {
+      const b = basket(q.bot.style);
+      const datas = q.bot.coins?.length ? new Map([...b.datas].filter(([c]) => q.bot.coins.includes(c))) : b.datas;
+      if (!datas.size) throw new Error('no candles yet for its coins');
+      q.st = newFinal(datas, q.bot, { costs: cfg.costs });
+    }
+    const p = finalStep(q.st, { shouldStop: () => stop });
+    post({ type: 'finalProgress', reqId: q.reqId, id: q.bot.id, gKey: q.st.gKey, ...p });
+    if (q.st.done) {
+      finals.shift();
+      post({ type: 'finalDone', reqId: q.reqId, id: q.bot.id, result: q.st.result });
+    }
+  } catch (err) {
+    finals.shift();
+    post({ type: 'finalDone', reqId: q.reqId, id: q.bot?.id, result: null, why: String(err?.message ?? err) });
+  }
+}
+
 async function loop() {
   if (running) return;
   running = true;
@@ -141,6 +166,15 @@ async function loop() {
       if (freemem() < (cfg.minFreeBytes ?? 200e6)) {
         post({ type: 'note', note: `waiting: the computer has ${Math.round(freemem() / 1e6)} MB of memory free — breeding resumes when more is free`, heap: heap() });
         await sleep(30_000);
+        continue;
+      }
+      // a final check before live comes before breeding: one step, then a rest in proportion (the pace)
+      if (finals.length) {
+        const t0 = Date.now();
+        finalChunk();
+        const ms = Date.now() - t0;
+        const pace = cfg.pace ?? 'balanced';
+        await sleep(Math.max(50, pace === 'full' ? ms * 0.1 : pace === 'balanced' ? ms * 0.5 : ms * 1.5));
         continue;
       }
       const styles = (cfg.styles ?? ['scalp', 'intraday']).filter((s) => cfg.basket?.[s]?.length);
@@ -196,6 +230,21 @@ parentPort.on('message', (m) => {
   } else if (m.type === 'retune' || m.type === 'retest' || m.type === 'learn') {
     queue.push(m);
     wake?.();
+  } else if (m.type === 'final') {
+    // a newer request for the same bot replaces the one in line (its settings may have changed); a request the
+    // desk needs now (you asked for live) goes next — behind the one running, so only one holds its copies
+    const i = finals.findIndex((x) => x.bot.id === m.bot.id);
+    if (i >= 0) {
+      const same = JSON.stringify(finals[i].bot.g) === JSON.stringify(m.bot.g);
+      if (same && (!m.first || i === 0 || finals[i].st)) return;
+      if (!same || i > 0) finals.splice(i, 1);
+    }
+    if (m.first) finals.splice(finals[0]?.st ? 1 : 0, 0, m);
+    else finals.push(m);
+    wake?.();
+  } else if (m.type === 'finalCancel') {
+    const i = finals.findIndex((x) => x.bot.id === m.id);
+    if (i >= 0) finals.splice(i, 1);
   } else if (m.type === 'heap?') {
     post({ type: 'heap', heap: heap() });
   } else if (m.type === 'stop') {

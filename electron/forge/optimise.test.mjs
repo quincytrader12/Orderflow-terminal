@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { blockBootstrap, skipTrades, withoutBest, evenness, minTRL, haircutR, sr0Of, dsrOf, trustRegion, meanCorr, OPT } from './optimise.mjs';
+import { blockBootstrap, skipTrades, withoutBest, evenness, minTRL, haircutR, sr0Of, dsrOf, trustRegion, meanCorr, OPT, choose, occWithout, cpcv, regimes, regimeMap } from './optimise.mjs';
 import { retune } from './breed.mjs';
 import { randomGenes } from './models.mjs';
 
@@ -129,6 +129,45 @@ function walk(days, r) {
   return d;
 }
 
+describe('cross-validation and regimes', () => {
+  it('CPCV with 6 groups and 2 test groups makes 15 splits and 5 paths', () => {
+    expect(choose(6, 2).length).toBe(15);
+    expect(choose(5, 1).length).toBe(5);
+    // every group is tested in exactly five splits
+    const n = new Array(6).fill(0);
+    for (const s of choose(6, 2)) for (const i of s) n[i]++;
+    expect(n).toEqual([5, 5, 5, 5, 5, 5]);
+  });
+
+  it('the training set leaves out the test groups and their embargo', () => {
+    const occ = new Map([['BTC', Array.from({ length: 100 }, (_, k) => ({ t: T0 + k * 3600e3, x: k * 60 }))]]);
+    const cut = occWithout(occ, [[T0 + 10 * 3600e3, T0 + 20 * 3600e3]]);
+    expect(cut.get('BTC').length).toBe(90);
+    expect(cut.get('BTC').some((oc) => oc.t >= T0 + 10 * 3600e3 && oc.t < T0 + 20 * 3600e3)).toBe(false);
+    expect(occWithout(occ, [], new Set(['ETH'])).size).toBe(0);
+  });
+
+  it('regimes split trades into calm/normal/wild days and up/down markets', () => {
+    const r = rng(4);
+    const d = walk(12, r);
+    const map = regimeMap(new Map([['BTC', d]]), T0, T0 + 12 * DAY);
+    const tr = Array.from({ length: 120 }, (_, k) => ({ coin: 'BTC', t0: T0 + 2 * DAY + k * 70 * MIN, r: 0.5 }));
+    const g = regimes(tr, map);
+    expect(g.vol.reduce((a, x) => a + x.n, 0)).toBe(120);
+    expect(g.trend.reduce((a, x) => a + x.n, 0)).toBe(120);
+    expect(g.volOk).toBe(true);
+    expect(g.trendOk).toBe(true);
+    const bad = regimes(tr.map((x, k) => ({ ...x, r: k % 2 ? -2 : 1 })), map);
+    expect(bad.trendOk && bad.volOk).toBe(false);
+  });
+
+  it('CPCV of a procedure on an empty pattern finds no paths', () => {
+    const res = cpcv(new Map(), new Map(), {}, 'crt', 'scalp', T0, T0 + 10 * DAY, {});
+    expect(res.paths.length).toBe(0);
+    expect(res.splits).toBe(15);
+  });
+});
+
 describe('a re-tune through the pipeline', () => {
   it('runs every stage and reports its test sheet, walk-forward, overfitting and decision', () => {
     const r = rng(21);
@@ -148,12 +187,17 @@ describe('a re-tune through the pipeline', () => {
     expect(steps).toContain('scan');
     expect(steps).toContain('backtest');
     if (res.report.wf) {
-      expect(steps).toEqual(expect.arrayContaining(['walk', 'fit', 'assess', 'decide']));
+      expect(steps).toEqual(expect.arrayContaining(['walk', 'cpcv', 'fit', 'assess', 'decide']));
       const rep = res.report;
       expect(['A', 'B', 'F']).toContain(rep.grade);
       expect(rep.wf.folds.length).toBe(OPT.folds);
-      expect(rep.champion.checks.length).toBe(14);
-      expect(rep.champion.checks.filter((c) => c.hard).length).toBe(5);
+      expect(rep.champion.checks.length).toBe(19);
+      expect(rep.champion.checks.filter((c) => c.hard).length).toBe(6);
+      // two coins: the unseen-coin test does not apply and is not counted
+      expect(rep.champion.checks.find((c) => c.k === 'unseen').na).toBe(true);
+      expect(rep.champion.softOf).toBe(12);
+      expect(rep.cpcv.splits).toBe(15);
+      expect(rep.cpcv.paths.length).toBeLessThanOrEqual(5);
       expect(rep.nEff).toBeGreaterThanOrEqual(2);
       expect(typeof rep.decision).toBe('string');
       expect(rep.lockboxFrom).toBe(res.window.split);

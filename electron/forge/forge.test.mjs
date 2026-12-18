@@ -337,6 +337,19 @@ describe('Bot Forge desk', () => {
     expect(offered.length).toBe(1);
     expect(offered[0].keyboard.flat().map((k) => k.callback_data.slice(-1))).toEqual(['l', 'k', 'x']);
     const token = offered[0].keyboard[0][0].callback_data.slice(3, 15);
+    // the final check before live (permutation, noise, entry delay, jitter) has not run: asked for, first in line
+    const posted = [];
+    fd.worker = { postMessage: (m) => posted.push(m), terminate: async () => undefined };
+    expect(fd.tap(`fg:${token}:l`)).toContain('final check');
+    expect(d.mode).toBe('paper');
+    const fin = posted.filter((m) => m.type === 'final').at(-1);
+    expect(fin).toMatchObject({ first: true, bot: { id: d.id } });
+    fd.onWorker({ type: 'finalProgress', reqId: fin.reqId, id: d.id, gKey: JSON.stringify(d.g), done: 40, of: 76, phase: 'perm' });
+    expect(fd.view().opt.ready.find((r) => r.id === d.id).final).toMatchObject({ state: 'running', done: 40, of: 76 });
+    fd.onWorker({ type: 'finalDone', reqId: fin.reqId, id: d.id, result: { gKey: JSON.stringify(d.g), pass: true, why: 'passed every final test', tests: [], p: 0.016, ms: 30_000 } });
+    expect(fd.view().deployed.find((x) => x.id === d.id).final).toMatchObject({ state: 'passed', p: 0.016 });
+    // the final check is on the log, and leaves the latest optimisation as it was
+    expect(fd.view().opt.log[0]).toMatchObject({ kind: 'final', outcome: 'final · passed' });
     expect(fd.tap(`fg:${token}:l`)).toContain('Set live');
     expect(d.mode).toBe('live');
     expect(d.trial.state).toBe('trial');
@@ -353,6 +366,10 @@ describe('Bot Forge desk', () => {
     fd.addCand(cand('crt', 8), ['BTC']);
     fd.roster();
     const d = fd.deployed[0];
+    expect(() => fd.setMode(d.id, 'live')).toThrow(/final check before live/);
+    fd.onWorker({ type: 'finalDone', id: d.id, result: { gKey: JSON.stringify(d.g), pass: false, why: 'failed: permutation (60 shuffles)', tests: [], p: 0.2 } });
+    expect(() => fd.setMode(d.id, 'live')).toThrow(/failed the final check before live — permutation/);
+    fd.onWorker({ type: 'finalDone', id: d.id, result: { gKey: JSON.stringify(d.g), pass: true, why: 'passed every final test', tests: [], p: 0.01 } });
     fd.setMode(d.id, 'live');
     held = true;
     await fd.liveEntry(d, 'BTC', { dir: 1, type: 'market', entry: 100, stop: 99, target: 103, hold: 30, ttl: fd.now() + MIN });

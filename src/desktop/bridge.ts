@@ -958,7 +958,7 @@ export interface ForgeOptRun {
   id: string;
   name: string;
   ms: number | null;
-  kind: 'retune' | 'lesson' | 'learn' | 'retest';
+  kind: 'retune' | 'lesson' | 'learn' | 'retest' | 'final';
   why: string;
   outcome: string;
   passes?: boolean;
@@ -981,11 +981,25 @@ export interface ForgeOptCheck {
   need: string;
   ok: boolean;
   hard?: boolean;
+  /** the test does not apply (e.g. unseen coins with under three coins) and is not counted */
+  na?: boolean;
+}
+/** the final check before live (electron/forge/final.mjs): entry a bar late, jitter, price noise, permutation */
+export interface ForgeFinal {
+  state: 'none' | 'queued' | 'running' | 'passed' | 'failed' | 'error';
+  at?: number;
+  done?: number;
+  of?: number;
+  phase?: string;
+  why?: string;
+  result?: { pass: boolean; why: string; tests: ForgeOptCheck[]; p: number | null; real: number | null; base: { avgR: number | null; trades: number }; ms: number };
 }
 /** one side of the champion-vs-challenger comparison */
 export interface ForgeOptSide {
   pass: boolean;
   soft: number;
+  softOf?: number;
+  softNeed?: number;
   checks: ForgeOptCheck[];
   fit: { trades: number; avgR: number | null; t: number | null; pf: number | null };
   box: { trades: number; avgR: number | null; t: number | null; pf: number | null };
@@ -1003,8 +1017,11 @@ export interface ForgeOptReport {
   grade: 'A' | 'B' | 'F';
   live?: boolean;
   soft?: number;
+  softOf?: number;
   softNeed?: number;
   decision: string;
+  cpcv?: { splits: number; done: number; fitted: number; up: number; median: number | null; paths: { sumR: number | null; trades: number }[] };
+  unseen?: { tested: number; up: number; coins: { coin: string; fitted: boolean; trades: number; sumR: number; avgR?: number | null }[] } | null;
   locked?: boolean;
   held?: string[];
   embargoMin?: number;
@@ -1043,6 +1060,7 @@ export interface ForgeOptReady {
   test: ForgeReport | null;
   stage: string;
   opt: ForgeOptRun | null;
+  final?: ForgeFinal;
   paper: ForgeLife & { sumR: number; curve: [number, number][] };
   params: { at: number; why: string; from: string }[];
   cycle: string;

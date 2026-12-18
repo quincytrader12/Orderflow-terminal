@@ -243,6 +243,9 @@ export class ForgeDesk {
     this.optLog = Array.isArray(s.optLog) ? s.optLog.slice(0, OPT_LOG) : [];
     this.lastSwap = 0;
     this.started = false;
+    /** the bots whose final check before live is with the breeder thread now (id → reqId) */
+    this.finalsOut = new Map();
+    this.bootAt = this.now();
   }
 
   // ----- state on disk
@@ -397,6 +400,8 @@ export class ForgeDesk {
     try {
       const w = this.makeWorker();
       this.worker = w;
+      // a new thread has none of the old one's final checks: they are asked again
+      this.finalsOut.clear();
       w.on('message', (m) => this.onWorker(m));
       w.on('error', (err) => {
         this.say(`the breeder stopped (${err?.message ?? err}) — it restarts by itself`, 'warn');
@@ -450,6 +455,23 @@ export class ForgeDesk {
         this.job.steps = [...(this.job.steps ?? []), [m.step, this.now()]];
         this.emit('changed', { what: 'opt' });
       }
+    } else if (m.type === 'finalProgress') {
+      const d = this.deployed.find((x) => x.id === m.id);
+      if (d && m.gKey === JSON.stringify(d.g)) {
+        const was = d.finalCheck;
+        d.finalCheck = { gKey: m.gKey, state: 'running', at: was?.at ?? this.now(), done: m.done, of: m.of, phase: m.phase };
+        // the desk redraws at most every two seconds for this (and at each new test)
+        if (!this.finalEmitAt || this.now() - this.finalEmitAt > 2000 || was?.phase !== m.phase) {
+          this.finalEmitAt = this.now();
+          this.emit('changed', { what: 'opt' });
+        }
+      }
+    } else if (m.type === 'finalDone') {
+      this.finalsOut.delete(m.id);
+      const d = this.deployed.find((x) => x.id === m.id);
+      if (d) this.applyFinal(d, m.result, m.why);
+      this.save();
+      this.emit('changed', { what: 'opt' });
     } else if (m.type === 'retuned' || m.type === 'retested' || m.type === 'learned' || m.type === 'reqFailed') {
       const w = this.waiting.get(m.reqId);
       this.waiting.delete(m.reqId);
@@ -488,13 +510,62 @@ export class ForgeDesk {
     return true;
   }
 
+  /**
+   * The final check before live (final.mjs: entry a bar late, jittered settings, price noise, the permutation
+   * test), on the breeder thread for the bot's current settings. `first`: you asked for live — it goes next.
+   */
+  askFinal(d, first = false) {
+    if (!this.worker) return false;
+    const reqId = this.reqSeq++;
+    this.finalsOut.set(d.id, reqId);
+    d.finalCheck = { gKey: JSON.stringify(d.g), state: 'queued', at: this.now(), done: 0, of: 0, phase: 'queued' };
+    this.worker.postMessage({ type: 'final', reqId, first, bot: { id: d.id, model: d.model, style: d.style, g: d.g, coins: d.coins } });
+    this.emit('changed', { what: 'opt' });
+    return true;
+  }
+
+  applyFinal(d, res, why = '') {
+    if (!res) {
+      d.finalCheck = { gKey: JSON.stringify(d.g), state: 'error', at: this.now(), why: why || 'stopped' };
+      this.say(`the final check of ${d.name} stopped (${why || 'unknown'}) — it is asked again`, 'warn');
+      return;
+    }
+    // settings changed while it ran: the result is for settings it no longer has
+    if (res.gKey !== JSON.stringify(d.g)) return;
+    d.finalCheck = { gKey: res.gKey, state: res.pass ? 'passed' : 'failed', at: this.now(), result: res };
+    this.logOpt(d, { kind: 'final', why: 'final check before live', ms: res.ms, outcome: res.pass ? 'final · passed' : 'final · failed', passes: res.pass, changed: false, note: res.why, final: res });
+    this.say(`${d.name}: final check before live ${res.pass ? 'passed' : `failed — ${res.why.replace(/^failed: /, '')}`}${res.p != null ? ` (permutation p ${res.p})` : ''}`, res.pass ? 'info' : 'warn');
+    if (!res.pass && d.mode === 'live') this.say(`${d.name} is live but its current settings failed the final check — your decision: put it back on paper?`, 'warn');
+  }
+
+  /** the final check of the bot's current settings: { state: none | queued | running | passed | failed | error, ... } */
+  finalOf(d) {
+    const f = d.finalCheck;
+    if (!f || f.gKey !== JSON.stringify(d.g)) return { state: 'none' };
+    const out = { ...f };
+    delete out.gKey;
+    // queued or running before a restart: it is asked again
+    if ((f.state === 'queued' || f.state === 'running') && !this.finalsOut.has(d.id)) out.state = 'queued';
+    return out;
+  }
+
+  /** what stops a bot going live on its final check (null: nothing) */
+  finalGap(d) {
+    const f = this.finalOf(d);
+    if (f.state === 'passed') return null;
+    if (f.state === 'failed') return `failed the final check before live — ${String(f.result?.why ?? '').replace(/^failed: /, '')}`;
+    if (f.state === 'running') return `its final check before live is running (${f.done}/${f.of}) — set it live when it passes`;
+    return 'its final check before live is queued — set it live when it passes';
+  }
+
   /** one optimisation on the Optimisation desk's log (and the bot's latest result, with its equity) */
   logOpt(d, e) {
     const job = this.jobDone;
     const entry = { at: this.now(), id: d.id, name: d.name, ms: job ? this.now() - job.at : null, ...e };
     this.optLog.unshift(entry);
     if (this.optLog.length > OPT_LOG) this.optLog.length = OPT_LOG;
-    if (e.kind !== 'retest') d.lastOpt = entry;
+    // a re-test and the final check before live leave the latest optimisation as it was
+    if (e.kind !== 'retest' && e.kind !== 'final') d.lastOpt = entry;
     return entry;
   }
 
@@ -655,6 +726,7 @@ export class ForgeDesk {
     if (d.mode === 'live' && [...this.live.pos.values()].some((p) => p.id === id && p.state !== 'done')) throw new Error('it has a live position open — wait for it to close, or use the kill switch');
     this.detach(d);
     this.deployed = this.deployed.filter((x) => x.id !== id);
+    if (this.finalsOut.delete(id)) this.worker?.postMessage({ type: 'finalCancel', id });
     this.say(`${d.name}: ${why}`);
     this.syncFeeds();
     this.save();
@@ -1170,6 +1242,7 @@ export class ForgeDesk {
         }
       }
     }
+    this.finalChores(now);
     for (const d of [...this.deployed]) {
       const life = this.lifeOf(d);
       this.cycle(d, now);
@@ -1180,6 +1253,24 @@ export class ForgeDesk {
     this.roster();
     this.maybeDaily();
     this.persistSoon();
+  }
+
+  /**
+   * One final check at a time, for the bots whose optimisation passed and whose current settings were not
+   * checked yet (confirmed and live bots first) — never in the first ten minutes after start-up, and never
+   * while a re-tune is waiting.
+   */
+  finalChores(now = this.now()) {
+    if (!this.worker || this.finalsOut.size || this.waiting.size || now - this.bootAt < 10 * 60_000) return;
+    const due = this.deployed
+      .filter((d) => !d.failedOpt && d.lastOpt && d.lastOpt.passes !== false && d.lastRetune?.passes !== false)
+      .filter((d) => {
+        const f = this.finalOf(d);
+        // a check that stopped is asked again after an hour
+        return f.state === 'none' || f.state === 'queued' || (f.state === 'error' && now - (f.at ?? 0) > HOUR);
+      })
+      .sort((a, b) => Number(b.mode === 'live') - Number(a.mode === 'live') || Number(!!b.confirmed) - Number(!!a.confirmed) || this.strength(b) - this.strength(a))[0];
+    if (due) this.askFinal(due);
   }
 
   applyRetune(id, res) {
@@ -1404,7 +1495,9 @@ export class ForgeDesk {
     let out;
     if (m[2] === 'l') {
       const gaps = o.kind === 'ready' ? this.gaps(d) : [];
-      if (gaps.length) return tapText('notReady', { name: d.name, gaps });
+      const fin = this.finalGap(d);
+      if (fin && this.finalOf(d).state !== 'running' && this.finalOf(d).state !== 'failed') this.askFinal(d, true);
+      if (gaps.length || fin) return tapText('notReady', { name: d.name, gaps: fin ? [...gaps, fin] : gaps });
       this.setMode(d.id, 'live');
       o.done = 'set live';
       out = tapText('live', { name: d.name, armed: this.armed, risk: this.trialRisk() });
@@ -1434,6 +1527,13 @@ export class ForgeDesk {
     if (mode === 'live') {
       // the last check before live: a bot whose latest optimisation failed does not go live
       if (d.failedOpt || d.lastRetune?.passes === false) throw new Error(`${d.name} failed its latest optimisation — re-optimise it first`);
+      // and its final check (permutation, noise, entry delay, jitter) must have passed for these settings
+      const gap = this.finalGap(d);
+      if (gap) {
+        const f = this.finalOf(d);
+        if (f.state !== 'running' && f.state !== 'failed') this.askFinal(d, true);
+        throw new Error(`${d.name}: ${gap}`);
+      }
       d.mode = 'live';
       d.pinned = true;
       d.trial = { at: this.now(), live: [], paper: [], state: 'trial' };
@@ -1736,7 +1836,8 @@ export class ForgeDesk {
         lessons: (d.lessons ?? []).map((x) => ({ at: x.at, words: x.words })),
         params: d.params.map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
         lastRetune: d.lastRetune ?? null,
-        lastOpt: d.lastOpt ? { ...d.lastOpt, curve: undefined, report: d.lastOpt.report ? { grade: d.lastOpt.report.grade, live: d.lastOpt.report.live } : null } : null,
+        lastOpt: d.lastOpt ? { ...d.lastOpt, curve: undefined, final: undefined, report: d.lastOpt.report ? { grade: d.lastOpt.report.grade, live: d.lastOpt.report.live } : null } : null,
+        final: (({ result, ...f }) => ({ ...f, p: result?.p ?? null, why: result?.why ?? f.why ?? '' }))(this.finalOf(d)),
         failedOpt: d.failedOpt ?? null,
         openOn,
         resting,
@@ -1787,6 +1888,7 @@ export class ForgeDesk {
           test: d.reportNow ?? d.report ?? null,
           stage: d.stageNow ?? d.stage,
           opt: d.lastOpt ?? null,
+          final: this.finalOf(d),
           paper: { ...life, curve: (rec?.curve ?? []).slice(-200) },
           params: d.params.slice(-6).map((p) => ({ at: p.at, why: p.why, from: p.from ?? '' })),
           cycle: d.cycle?.state ?? 'ok',
@@ -1799,7 +1901,7 @@ export class ForgeDesk {
       job,
       queue: this.optQueue().slice(0, 40),
       // the log carries the verdict and the walk-forward; the full test sheets stay on the bots' cards
-      log: this.optLog.map((e) => ({ ...e, curve: undefined, report: e.report ? { ...e.report, champion: undefined, challenger: undefined } : null })),
+      log: this.optLog.map((e) => ({ ...e, curve: undefined, final: undefined, report: e.report ? { ...e.report, champion: undefined, challenger: undefined } : null })),
       ready,
       riskUsd: this.cfg.gate.riskUsd,
       day: { runs: recent.length, passed: recent.filter((e) => e.passes).length, changed: recent.filter((e) => e.changed).length, failed: recent.filter((e) => e.passes === false && e.kind === 'retune').length, dropped: recent.filter((e) => e.outcome === 'failed · dropped').length },

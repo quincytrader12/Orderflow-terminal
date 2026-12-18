@@ -4,7 +4,7 @@
 // (optimise.mjs: purged walk-forward, lockbox, robustness, PBO, deflated Sharpe) — with Go live and Reject.
 // Nothing goes live from anywhere else without passing its latest optimisation (forge.mjs setMode).
 import { useEffect, useId, useState } from "react";
-import { desktop, type ForgeOpt, type ForgeOptReady, type ForgeOptRun, type ForgeOptReport, type ForgeOptSide } from "../desktop/bridge";
+import { desktop, type ForgeOpt, type ForgeOptReady, type ForgeOptRun, type ForgeOptReport, type ForgeOptSide, type ForgeFinal } from "../desktop/bridge";
 import { useForge } from "./ForgeDesk";
 
 const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
@@ -21,6 +21,7 @@ const ago = (t: number, now: number) => (t ? `${dur(now - t)} ago` : "never");
 const STEPS: [string, string][] = [
   ["scan", "Pattern scan"],
   ["walk", "Purged walk-forward · 4 folds"],
+  ["cpcv", "CPCV · 15 splits · unseen coins"],
   ["fit", "Fit · plateau centres · trust region"],
   ["assess", "Robustness · PBO · deflated Sharpe"],
   ["decide", "Champion vs challenger · lockbox"],
@@ -30,6 +31,13 @@ const STEPS: [string, string][] = [
 /** the side of the comparison a run settled on */
 const sideOf = (r: ForgeOptReport | null | undefined, changed?: boolean): ForgeOptSide | null => (r ? ((changed ? r.challenger : r.champion) ?? r.champion ?? null) : null);
 const GRADE_WORD: Record<string, string> = { A: "A · LIVE-READY", B: "B · PAPER ONLY", F: "F · FAILED" };
+/** grade A is live-ready only once the final check before live passed for its settings */
+const gradeWord = (g: string, fin?: ForgeFinal) => (g === "A" && fin?.state !== "passed" ? "A · FINAL CHECK" : GRADE_WORD[g]);
+const FINAL_PHASE: Record<string, string> = { base: "scan", delay: "entry delay", jitter: "jitter", noise: "noise", perm: "permutation", queued: "queued" };
+/** the final check in a few words */
+const finalWord = (fin?: ForgeFinal) =>
+  !fin || fin.state === "none" ? "not run" : fin.state === "passed" ? `passed${fin.result?.p != null ? ` · p ${fin.result.p}` : ""}` : fin.state === "failed" ? "failed" : fin.state === "running" ? `${FINAL_PHASE[fin.phase ?? ""] ?? "running"} ${fin.done ?? 0}/${fin.of ?? "?"}` : fin.state === "error" ? "stopped" : "queued";
+const finalCls = (fin?: ForgeFinal) => (fin?.state === "passed" ? "up" : fin?.state === "failed" ? "down" : "");
 const gradeCls = (g?: string) => (g === "A" ? "ready" : g === "B" ? "trial" : "faded");
 
 export function OptDesk() {
@@ -55,6 +63,10 @@ export function OptDesk() {
       .finally(() => setBusy(false));
   };
   const goLive = (b: ForgeOptReady) => {
+    if (b.final?.state !== "passed") {
+      act(api.mode(b.id, "live"));
+      return;
+    }
     const side = sideOf(b.opt?.report, b.opt?.changed);
     const rep = b.opt?.report;
     const notLive = rep && !rep.live ? `\n\nPaper only: its deflated Sharpe is ${f(side?.dsr)} (live needs 0.95 after ${rep.nEff ?? "?"} effective tries) — the edge may still be luck.` : "";
@@ -179,9 +191,9 @@ export function OptDesk() {
         return (
           <>
             <h4 className="hft-h">
-              Test sheet · {b.name} · {GRADE_WORD[rep.grade]}
+              Test sheet · {b.name} · {gradeWord(rep.grade, b.final)}
             </h4>
-            <TestSheet rep={rep} side={side} />
+            <TestSheet rep={rep} side={side} fin={b.final} />
           </>
         );
       })()}
@@ -259,7 +271,11 @@ function ReadyCard({ b, riskUsd, now, busy, open, onSheet, onLive, onReject, onR
         <span className="hft-win-name" title={b.words}>
           {b.name}
         </span>
-        {rep?.grade && <span className={`hft-tag ${gradeCls(rep.grade)}`} title={rep.decision}>{GRADE_WORD[rep.grade]}</span>}
+        {rep?.grade && (
+          <span className={`hft-tag ${rep.grade === "A" && b.final?.state !== "passed" ? "trial" : gradeCls(rep.grade)}`} title={rep.decision}>
+            {gradeWord(rep.grade, b.final)}
+          </span>
+        )}
         <span className={`hft-tag ${b.confirmed ? "ready" : "trial"}`}>{b.confirmed ? "CONFIRMED" : "PROVING"}</span>
       </div>
       <div className="hft-win-body">
@@ -295,12 +311,14 @@ function ReadyCard({ b, riskUsd, now, busy, open, onSheet, onLive, onReject, onR
         {rep && side && (
           <>
             <div className="opt-keys" data-opt-keys>
-              <Key k="Tests" v={`${side.checks.filter((c) => c.ok).length}/${side.checks.length}`} c={side.pass ? "up" : "down"} />
+              <Key k="Tests" v={`${side.checks.filter((c) => c.ok).length}/${side.checks.filter((c) => !c.na).length}`} c={side.pass ? "up" : "down"} />
+              <Key k="CPCV" v={rep.cpcv ? `${rep.cpcv.up}/${rep.cpcv.paths.length}` : "—"} c={rep.cpcv && rep.cpcv.paths.length && rep.cpcv.up >= Math.ceil(rep.cpcv.paths.length * 0.8) ? "up" : "down"} t="combinatorial purged cross-validation: paths in profit / paths" />
               <Key k="Haircut R" v={sR(side.haircut)} c={tone(side.haircut)} t="the edge a trade left after the multiple-testing haircut" />
               <Key k="PBO" v={f(rep.pbo)} c={rep.pbo != null && rep.pbo < 0.2 ? "up" : rep.pbo != null && rep.pbo >= 0.5 ? "down" : ""} t="probability of backtest overfitting (CSCV)" />
               <Key k="DSR" v={f(side.dsr)} c={side.dsr != null && side.dsr >= 0.95 ? "up" : side.dsr != null && side.dsr < 0.8 ? "down" : ""} t={`deflated Sharpe after ${rep.nEff ?? "?"} effective tries`} />
               <Key k="WFE" v={f(rep.wf?.wfe)} c={rep.wf?.wfe != null && rep.wf.wfe >= 0.5 ? "up" : "down"} t="walk-forward efficiency" />
               <Key k="Trades needed" v={`${side.minTRL ?? "∞"} / ${side.have}`} c={side.minTRL != null && side.minTRL <= side.have ? "up" : "down"} t="minimum track record length against the expected-best of its tries / trades it has" />
+              <Key k="Final check" v={finalWord(b.final)} c={finalCls(b.final)} t="before live: entry a bar late, settings jittered, price noise, permutation test" />
               <button className={`hft-win-btn opt-sheet-btn ${open ? "on" : ""}`} onClick={onSheet} title="The test sheet" data-opt-sheet-btn>
                 {open ? "−" : "+"}
               </button>
@@ -333,18 +351,36 @@ function Key({ k, v, c = "", t }: { k: string; v: string; c?: string; t?: string
 }
 
 /** the pipeline's test sheet for one bot: the walk-forward folds, every test, and the decision */
-function TestSheet({ rep, side }: { rep: ForgeOptReport; side: ForgeOptSide }) {
+function TestSheet({ rep, side, fin }: { rep: ForgeOptReport; side: ForgeOptSide; fin?: ForgeFinal }) {
+  const ft = fin?.state === "passed" || fin?.state === "failed" ? (fin.result?.tests ?? []) : [];
   return (
     <div className="opt-sheet" data-opt-sheet>
       {rep.wf && rep.wf.folds.length > 0 && <FoldChart wf={rep.wf} />}
       <table className="pro-table compact opt-checks">
         <tbody>
           {side.checks.map((c) => (
-            <tr key={c.k} className={c.ok ? "" : "bad"}>
-              <td className={c.ok ? "up" : "down"}>{c.ok ? "✓" : "✗"}</td>
+            <tr key={c.k} className={c.ok || c.na ? "" : "bad"}>
+              <td className={c.na ? "muted" : c.ok ? "up" : "down"}>{c.na ? "–" : c.ok ? "✓" : "✗"}</td>
               <td>
                 {c.label}
                 {c.hard ? <span className="muted"> · must</span> : null}
+              </td>
+              <td className="num">{c.v}</td>
+              <td className="num muted">{c.need}</td>
+            </tr>
+          ))}
+          <tr className="opt-checks-h">
+            <td />
+            <td>Final check before live</td>
+            <td className={`num ${finalCls(fin)}`}>{finalWord(fin)}</td>
+            <td className="num muted">all four</td>
+          </tr>
+          {ft.map((c) => (
+            <tr key={`f-${c.k}`} className={c.ok ? "" : "bad"}>
+              <td className={c.ok ? "up" : "down"}>{c.ok ? "✓" : "✗"}</td>
+              <td>
+                {c.label}
+                <span className="muted"> · must</span>
               </td>
               <td className="num">{c.v}</td>
               <td className="num muted">{c.need}</td>
@@ -354,6 +390,9 @@ function TestSheet({ rep, side }: { rep: ForgeOptReport; side: ForgeOptSide }) {
       </table>
       <div className="muted opt-sheet-foot">
         {rep.decision}
+        {rep.cpcv ? ` · CPCV ${rep.cpcv.fitted}/${rep.cpcv.splits} splits fitted, median path ${sR(rep.cpcv.median, 1)}R` : ""}
+        {rep.unseen ? ` · unseen coins ${rep.unseen.up}/${rep.unseen.tested} up` : ""}
+        {fin?.state === "failed" && fin.result?.why ? ` · final: ${fin.result.why}` : ""}
         {rep.held?.length ? ` · held near its settings: ${rep.held.join(", ")}` : ""} · {rep.tried ?? "?"} configurations · {rep.nEff ?? "?"} effective tries · embargo {rep.embargoMin ?? "?"} min
       </div>
     </div>
