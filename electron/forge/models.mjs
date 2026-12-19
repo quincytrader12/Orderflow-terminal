@@ -41,6 +41,7 @@ import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES, 
 import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
 import { MORE3_MODELS, MORE3_DECIDE, more3Words, MORE3_OWN_TARGET, MORE3_SOURCES } from './schools3.mjs';
 import { NEWS_LEVELS, NEWS_WORD, currentNews } from './news.mjs';
+import { MAX_RR, MAX_HOLD } from './sim.mjs';
 
 const MIN = 60_000;
 
@@ -56,11 +57,12 @@ const COMMON = {
   rr: [1.5, 2, 2.5, 3, 4, 5],
   minRR: [1, 1.5, 2, 3],
   pad: [0, 0.1, 0.25, 0.5],
-  be: [0, 1, 1.5],
+  // every trade is managed (sim.mjs managed): the breakeven and the profit lock are always on
+  be: [0.5, 1, 1.5],
   // position management (sim.mjs manageStep): the profit lock — give back at most this share of the run once
   // it has run lkAt R — and the momentum exit: out at the close once it is back through its mo-minute average
-  lk: [0, 0.3, 0.5],
-  lkAt: [1, 2, 3],
+  lk: [0.3, 0.5],
+  lkAt: [1, 1.5, 2],
   mo: [0, 10, 30],
   ttl: [2, 4, 8, 12],
   minStop: [6, 10, 15, 25],
@@ -69,7 +71,7 @@ const COMMON = {
   news: NEWS_LEVELS,
   nwin: [15, 30, 60],
 };
-const HOLD = { scalp: [15, 30, 60, 120, 240], intraday: [120, 240, 480, 960, 1440] };
+const HOLD = { scalp: [15, 30, 60, 120, 240], intraday: [60, 120, 240, 360, 480] };
 const LIQ = ['any', 'session', 'swing', 'eq'];
 const SESSION_KINDS = new Set(['pdh', 'pdl', 'pwh', 'pwl', 'asiaH', 'asiaL', 'londonH', 'londonL', 'nyamH', 'nyamL', 'nypmH', 'nypmL', 'q90H', 'q90L', 'htfH', 'htfL']);
 
@@ -247,7 +249,7 @@ function finish(e, g, o) {
   const risk = (entry - stop) * dir;
   if (!(risk > 0) || risk / entry > 0.03) return null;
   // tfix: the pattern lab found a fixed target (liquidity or a multiple of R) better than the model's own
-  let target = g.tfix ? NaN : o.far ? entry + dir * risk * 8 : o.target;
+  let target = g.tfix ? NaN : o.far ? entry + dir * risk * MAX_RR : o.target;
   if (!(target > 0) || (target - entry) * dir <= 0) {
     if (g.tgt === 'liq') {
       const lv = e.liquidity(dir, entry, risk * g.minRR);
@@ -256,14 +258,14 @@ function finish(e, g, o) {
   }
   const rr = ((target - entry) * dir) / risk;
   if (rr < g.minRR) return null;
-  if (rr > 8) target = entry + dir * risk * 8;
+  if (rr > MAX_RR) target = entry + dir * risk * MAX_RR;
   return {
     dir,
     type,
     entry,
     stop,
     target,
-    hold: Number.isFinite(o.hold) ? Math.max(5, Math.min(1440, o.hold)) : g.hold,
+    hold: Number.isFinite(o.hold) ? Math.max(5, Math.min(MAX_HOLD, o.hold)) : Math.min(MAX_HOLD, g.hold),
     ttl: e.ev.t + g.ttl * e.tfMs,
     be: g.be,
     lk: g.lk ?? 0,

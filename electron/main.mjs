@@ -1123,7 +1123,7 @@ function registerIpc() {
     return fg().view();
   });
   handle('forge:reopt', (_e, id) => fg().reoptNow(String(id)));
-  handle('forge:chart', (_e, id, minutes, coin) => fg().chart(String(id), Number(minutes) || 240, coin ? String(coin) : null));
+  handle('forge:chart', (_e, id, minutes, coin, tf) => fg().chart(String(id), Number(minutes) || 240, coin ? String(coin) : null, Number(tf) || 0));
   // the memory gauge: what the computer has, what Novus Ordo uses, and how it is split
   handle('mem:state', async () => {
     const heapOf = async (w) => {

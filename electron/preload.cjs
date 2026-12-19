@@ -101,7 +101,7 @@ contextBridge.exposeInMainWorld('novus', {
     arm: (on) => call('forge:arm', on),
     armBot: (id, on) => call('forge:armBot', id, on),
     kill: () => call('forge:kill'),
-    chart: (id, minutes, coin) => call('forge:chart', id, minutes, coin),
+    chart: (id, minutes, coin, tf) => call('forge:chart', id, minutes, coin, tf),
     reject: (id) => call('forge:reject', id),
     reopt: (id) => call('forge:reopt', id),
     onChanged: (fn) => listen(forgeListeners.changed, fn),

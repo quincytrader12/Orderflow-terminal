@@ -24,7 +24,7 @@ import { Engine } from './concepts.mjs';
 import { Bot, MODELS, geneSpace, engineKey, blockedBy } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, manageStep, statsOf, warmFrom, STOPS } from './sim.mjs';
+import { FORGE_COSTS, manageStep, managed, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD } from './sim.mjs';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -200,7 +200,7 @@ function bracket(oc, p) {
   if ((entry - stop) * dir < minRisk) stop = entry - dir * minRisk;
   const risk = (entry - stop) * dir;
   if (!(risk > 0) || risk / entry > 0.03) return null;
-  let target = p.tfix ? NaN : oc.far ? entry + dir * risk * 8 : oc.tgt;
+  let target = p.tfix ? NaN : oc.far ? entry + dir * risk * MAX_RR : oc.tgt;
   if (!(target > 0) || (target - entry) * dir <= 0) {
     if (p.tgt === 'liq') {
       const need = risk * p.minRR;
@@ -215,8 +215,8 @@ function bracket(oc, p) {
   }
   const rr = ((target - entry) * dir) / risk;
   if (rr < p.minRR) return null;
-  if (rr > 8) target = entry + dir * risk * 8;
-  const hold = Number.isFinite(oc.hold) ? Math.max(5, Math.min(1440, oc.hold)) : p.hold;
+  if (rr > MAX_RR) target = entry + dir * risk * MAX_RR;
+  const hold = Number.isFinite(oc.hold) ? Math.max(5, Math.min(MAX_HOLD, oc.hold)) : Math.min(MAX_HOLD, p.hold);
   return { stop, target, hold, ttl: oc.t + p.ttl * oc.tfMs };
 }
 
@@ -270,12 +270,12 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   OUT.target = target;
   OUT.maker = maker;
   OUT.peak = 0;
-  const until = t[y] + b.hold * MIN;
+  const until = t[y] + Math.min(b.hold, MAX_HOLD) * MIN;
   const riskF = Math.abs(fill - stop);
   if (dir > 0 ? l[y] <= stop : h[y] >= stop) return close(data, y, stop, 'stop', false, o[y], dir, C);
   if (oc.type === 'market' && (dir > 0 ? h[y] >= target * (1 + thr) : l[y] <= target * (1 - thr))) return close(data, y, target, 'target', true, NaN, dir, C);
   // position management: the same rule as the paper simulator (manageStep)
-  const P = { dir, stop, be: p.be ?? 0, beDone: false, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ema: fill, peak: 0, locked: false };
+  const P = { dir, stop, ...managed(p, fill, stop, target), beDone: false, mo: p.mo ?? 0, ema: fill, peak: 0, locked: false };
   for (let z = y + 1; z < n; z++) {
     if (dir > 0 ? l[z] <= P.stop : h[z] >= P.stop) {
       OUT.peak = P.peak;
@@ -327,7 +327,7 @@ export function playMany(data, oc, ps, C = FORGE_COSTS) {
   if (!(risk > 0) || risk / entry > 0.03) return out;
   // each bracket's target (bracket() without the stop part)
   const tg = ps.map((p) => {
-    let target = p.tfix ? NaN : oc.far ? entry + dir * risk * 8 : oc.tgt;
+    let target = p.tfix ? NaN : oc.far ? entry + dir * risk * MAX_RR : oc.tgt;
     if (!(target > 0) || (target - entry) * dir <= 0) {
       if (p.tgt === 'liq') {
         const need = risk * p.minRR;
@@ -434,7 +434,7 @@ function pathOf(data, oc, p, C) {
 export function paramsOf(g) {
   return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4, lk: g.lk ?? 0, lkAt: g.lkAt ?? 2, mo: g.mo ?? 0 };
 }
-const pkey = (p) => `${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}`;
+const pkey = (p) => `${p.raw ? 'raw|' : ''}${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}`;
 
 /** a bot's gates as bit positions in an occurrence's masks */
 export function gateOf(g, model) {
@@ -537,7 +537,7 @@ export class Lab {
   prefill(ins, ps) {
     const groups = new Map();
     for (const p of ps) {
-      if (p.be || p.lk || p.mo) continue;
+      if (p.mo || (!p.raw && (p.be || p.lk))) continue;
       const k = `${p.pad}|${p.minStop}|${p.hold}|${p.ttl}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(p);
@@ -667,12 +667,14 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   const hasOwn = ins.filter((it) => it.oc.far || (it.oc.tgt > 0 && (it.oc.tgt - it.oc.entry) * it.oc.dir > 0)).length >= 0.3 * ins.length;
   const T = targets(sp, hasOwn);
   const anyLimit = ins.some((it) => it.oc.type === 'limit');
-  let ex = { be: 0, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: 0, lkAt: 2, mo: 0 };
-  const stopTarget = () =>
+  let ex = { be: 1, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: 0.5, lkAt: 1.5, mo: 0 };
+  // the first pick of the stop and the target reads the raw pattern (no management: one walk prices every
+  // target); the second, after the hold and the management are fitted, reads it as it will trade
+  const stopTarget = (raw) =>
     plateauPick(
       lab,
       ins,
-      ex,
+      raw ? { ...ex, be: 0, lk: 0, mo: 0, raw: true } : ex,
       [
         ['pad', sp.pad],
         ['minStop', sp.minStop],
@@ -680,15 +682,15 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
       ],
       minN,
     );
-  const pickST = () => {
-    const r = stopTarget();
+  const pickST = (raw = false) => {
+    const r = stopTarget(raw);
     tried += r.cells.length;
     return r.best;
   };
   // A: the stop and the target, on every instance
-  let cell = pickST();
+  let cell = pickST(true);
   if (!cell) return null;
-  let p = cell.p;
+  let p = { ...cell.p, raw: false, be: ex.be, lk: ex.lk, lkAt: ex.lkAt, mo: ex.mo };
   // the conditions: a session, a bias, a news filter or no weekends is kept only when the pattern
   // resolves clearly better under it, on enough of its instances
   const n0 = ins.length;
@@ -741,8 +743,8 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   if (b) ex = { ...ex, be: b.p.be, hold: b.p.hold, ttl: b.p.ttl };
   // M: managing the position, fitted on this pattern's own instances — how far its trades run and where
   // they turn: the profit lock (how much of a run it may give back, from how far) and the momentum exit.
-  // "None" is one of the choices: management is kept only where it makes this pattern more.
-  const LOCKS = [{ lk: 0, lkAt: 2 }, ...(sp.lk ?? []).filter((v) => v > 0).flatMap((lk) => (sp.lkAt ?? [2]).map((lkAt) => ({ lk, lkAt })))];
+  // Every bot manages its trades (sim.mjs managed): the fit picks how, never whether.
+  const LOCKS = (sp.lk ?? [0.5]).filter((v) => v > 0).flatMap((lk) => (sp.lkAt ?? [1.5]).map((lkAt) => ({ lk, lkAt })));
   const mgRes = plateauPick(
     lab,
     ins,

@@ -36,6 +36,30 @@ export function warmFrom(t, warmDays = 3) {
 /** exits that are stop orders: a gap through them fills at the open */
 export const STOPS = new Set(['stop', 'breakeven', 'profit lock']);
 
+/** the furthest a target may sit (R) and the longest a trade may be held (minutes): no bot holds for days */
+export const MAX_RR = 5;
+export const MAX_HOLD = 480;
+
+/**
+ * The management every trade gets — no bot trades without it. The fitted breakeven and profit lock, with
+ * floors: the stop goes to the entry by halfway to the target at the latest, and once the trade has run
+ * most of the way the lock keeps at least half of the run. (A bot fitted with none gets 1 R and 50% from 1.5 R.)
+ */
+export function managed(q, entry, stop, target) {
+  // the optimiser's raw read of a pattern (patterns.mjs fitPattern's first pick) only
+  if (q.raw) return { be: 0, lk: 0, lkAt: 2 };
+  const risk = Math.abs(entry - stop);
+  const tR = risk > 0 && Number.isFinite(target) ? Math.abs(target - entry) / risk : NaN;
+  let be = q.be > 0 ? q.be : 1;
+  const lk = q.lk > 0 ? Math.min(q.lk, 0.5) : 0.5;
+  let lkAt = q.lkAt > 0 ? q.lkAt : 1.5;
+  if (tR > 0) {
+    be = Math.min(be, Math.max(0.5, tR * 0.5));
+    lkAt = Math.min(lkAt, Math.max(be, tR * 0.6));
+  }
+  return { be, lk, lkAt };
+}
+
 export function manageStep(P, entry, risk, h, l, c) {
   const dir = P.dir;
   const fav = risk > 0 ? ((dir > 0 ? h - entry : entry - l) / risk) : 0;
@@ -123,7 +147,7 @@ export class BotSim {
         return null;
       }
       this.tot.filled++;
-      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + q.hold * MIN, maker, be: q.be ?? 0, beDone: false, lk: q.lk ?? 0, lkAt: q.lkAt ?? 2, mo: q.mo ?? 0, ema: fill, peak: 0, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
+      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + Math.min(q.hold, MAX_HOLD) * MIN, maker, ...managed(q, fill, q.stop, q.target), beDone: false, mo: q.mo ?? 0, ema: fill, peak: 0, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
       this.order = null;
       this.state = 'in';
       // the fill's own minute: only the stop (a market fill at the open sees the whole minute after it)

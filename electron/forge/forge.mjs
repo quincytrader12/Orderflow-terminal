@@ -22,7 +22,7 @@ import { Engine } from './concepts.mjs';
 import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES } from './models.mjs';
 import { BotSim, lifeOf, statsOf, FORGE_COSTS } from './sim.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
-import { mergeBars, readRows, barsFile, pairOf } from './bars.mjs';
+import { mergeBars, readRows, tailRows, barsFile, pairOf } from './bars.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
 import { Calendar, refreshCalendar, setNews } from './news.mjs';
@@ -145,6 +145,10 @@ const firstRowTime = (file) => {
     return 0;
   }
 };
+
+/** the chart's timeframes (minutes) and how many candles it shows */
+const CHART_TFS = [1, 3, 5, 15, 30, 60];
+const CHART_BARS = 100;
 
 const lastRowTime = (file) => {
   try {
@@ -328,6 +332,8 @@ export class ForgeDesk {
     };
     // minutes close on the clock even when no trade comes
     every(2000, () => this.closeMinutes());
+    // the live minutes corrected to Hyperliquid's own 1-minute candles (a missed print leaves a wrong high or low)
+    every(2 * MIN, () => this.reconcile());
     // the live positions
     every(5000, () => this.live.tick().then(() => this.persistSoon()));
     // the roster, confirmation, the trial, the day
@@ -1063,6 +1069,57 @@ export class ForgeDesk {
     }
   }
 
+  /**
+   * The live minutes are built from the trade prints the feed delivers; a print missed (a reconnect, a
+   * polled feed) leaves a minute with the wrong high or low, and a quiet stretch is filled flat. Every two
+   * minutes the closed minutes are set to Hyperliquid's own candles, a coin at a time.
+   */
+  async reconcile() {
+    if (this.reconciling || typeof this.ccxt?.ohlcv !== 'function') return;
+    this.reconciling = true;
+    try {
+      for (const f of [...this.feeds.values()]) {
+        if (!f.done.length) continue;
+        let rows;
+        try {
+          rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(f.coin), '1m', 30);
+        } catch {
+          continue;
+        }
+        for (const r of rows ?? []) {
+          const b = f.byT.get(r.time);
+          if (!b || !(r.high > 0) || !(r.low > 0)) continue;
+          b.o = r.open;
+          b.h = r.high;
+          b.l = r.low;
+          b.c = r.close;
+          b.v = r.volume ?? b.v;
+        }
+      }
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
+  /** a coin's stored minutes over [from, to) for a chart (the end of its file, kept a minute) */
+  chartRows(coin, from, to) {
+    const now = this.now();
+    const need = Math.min(6200, Math.ceil((now - from) / MIN) + 30);
+    const c = (this.chartCache ??= new Map());
+    let e = c.get(coin);
+    if (!e || now - e.at > MIN || e.need < need) {
+      e = { at: now, need, rows: tailRows(barsFile(this.barsDir, coin), need) };
+      c.set(coin, e);
+    }
+    const out = [];
+    const R = e.rows;
+    for (let i = 0; i < R.length; i += 6) {
+      const t = R[i];
+      if (t >= from && t < to) out.push({ t, o: R[i + 1], h: R[i + 2], l: R[i + 3], c: R[i + 4], v: R[i + 5] });
+    }
+    return out;
+  }
+
   async fillGap(coin, from, to) {
     try {
       const rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(coin), '1m', Math.min(5000, Math.ceil((to - from) / MIN) + 5));
@@ -1781,36 +1838,55 @@ export class ForgeDesk {
 
   // ----- what the windows show
 
-  /** a bot's chart on one coin: candles over the window, its trades, its position, its equity in R */
-  chart(id, minutes = 240, coin = null) {
+  /**
+   * A bot's chart on one coin: its candles, its trades, its position, its equity in R. With `tf` (minutes:
+   * 1, 5, 15, 30, 60…) the last CHART_BARS candles of that timeframe on the clock's boundaries, as any
+   * exchange draws them (the live minutes, and the stored ones before the app started); without it, the
+   * window of `minutes` in about 90 candles.
+   */
+  chart(id, minutes = 240, coin = null, tf = 0) {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) throw new Error('not on paper');
-    const now = this.now();
-    const from = now - Math.max(5, Math.min(2880, minutes)) * MIN;
+    const clock = this.now();
+    const tfMin = CHART_TFS.includes(tf) ? tf : 0;
+    const barMs = tfMin ? tfMin * MIN : Math.max(MIN, Math.ceil((Math.max(5, Math.min(2880, minutes)) * MIN) / 90 / MIN) * MIN);
+    const cur0 = Math.floor(clock / barMs) * barMs;
+    const from = tfMin ? cur0 - (CHART_BARS - 1) * barMs : clock - Math.max(5, Math.min(2880, minutes)) * MIN;
+    // the right edge: the end of the forming candle (a timeframe), else now
+    const now = tfMin ? cur0 + barMs : clock;
     const r = this.run.get(id);
     // the coin with a position, else the newest trade's, else the first
     const open = r ? [...r.sims.entries()].find(([, s]) => s.state !== 'flat') : null;
     const rec = this.records[id];
     const c = coin ?? open?.[0] ?? rec?.trades?.[rec.trades.length - 1]?.coin ?? d.coins[0];
     const f = this.feeds.get(c);
-    const m1 = (f?.done ?? []).filter((b) => b.t + MIN > from);
+    const m1 = (f?.done ?? []).filter((b) => b.t >= from);
     if (f?.cur) m1.push(f.cur);
-    const barMs = Math.max(MIN, Math.ceil((now - from) / 90 / MIN) * MIN);
+    // before the live minutes: the stored ones
+    const firstLive = m1.length ? m1[0].t : clock;
+    if (firstLive > from + MIN) m1.unshift(...this.chartRows(c, from, firstLive));
     const bars = [];
     for (const b of m1) {
+      if (!(b.h > 0) || !(b.l > 0)) continue;
       const k = Math.floor(b.t / barMs) * barMs;
       const last = bars[bars.length - 1];
       if (last && last[0] === k) {
         if (b.h > last[2]) last[2] = b.h;
         if (b.l < last[3]) last[3] = b.l;
         last[4] = b.c;
-      } else bars.push([k, b.o, b.h, b.l, b.c]);
+      } else if (!last || k > last[0]) bars.push([k, b.o, b.h, b.l, b.c]);
     }
     const sim = r?.sims.get(c);
-    const pos = sim?.pos ? { dir: sim.pos.dir, entry: sim.pos.entry, at: sim.pos.at, maker: !!sim.pos.maker, stop: sim.pos.stop, target: sim.pos.target } : null;
+    const P = sim?.pos;
+    const pos = P ? { dir: P.dir, entry: P.entry, at: P.at, maker: !!P.maker, stop: P.stop, stop0: P.stop0, target: P.target, be: !!P.beDone, locked: !!P.locked, peak: P.peak ?? 0 } : null;
     const rest = sim?.order ? [{ dir: sim.order.dir, px: sim.order.entry }] : [];
-    const trades = (rec?.trades ?? []).filter((x) => x.coin === c && x.t1 >= from).map((x) => ({ t0: x.t0, t1: x.t1, dir: x.dir, entry: x.entry, exit: x.exit, net: x.net, r: x.r, why: x.why }));
+    const rrOf = (x) => (x.stop !== undefined && x.target !== undefined && Math.abs(x.entry - x.stop) > 0 ? Math.abs(x.target - x.entry) / Math.abs(x.entry - x.stop) : null);
+    const trades = (rec?.trades ?? []).filter((x) => x.coin === c && x.t1 >= from).map((x) => ({ t0: x.t0, t1: x.t1, dir: x.dir, entry: x.entry, exit: x.exit, net: x.net, r: x.r, why: x.why, rr: rrOf(x), peak: x.peak }));
     const life = this.lifeOf(d);
+    // the R:R its trades were planned at, and how much of their best run the winners kept
+    const recent = (rec?.trades ?? []).slice(-200);
+    const rrs = recent.map(rrOf).filter((v) => v !== null && Number.isFinite(v));
+    const avgRR = rrs.length ? rrs.reduce((a, b) => a + b, 0) / rrs.length : null;
     return {
       id,
       coin: c,
@@ -1826,7 +1902,9 @@ export class ForgeDesk {
       pos,
       rest,
       curve: rec?.curve ?? [],
-      life: { trades: life.trades, wins: life.wins, losses: life.losses, winRate: life.winRate, netBps: life.netBps, avgNet: life.avgNet, pf: life.pf, t: life.t, perDay: life.perDay, days: life.days, sumR: life.sumR, avgR: life.avgR },
+      life: { trades: life.trades, wins: life.wins, losses: life.losses, winRate: life.winRate, netBps: life.netBps, avgNet: life.avgNet, pf: life.pf, t: life.t, perDay: life.perDay, days: life.days, sumR: life.sumR, avgR: life.avgR, avgRR },
+      tf: tfMin,
+      botTf: d.g?.tf ?? null,
       orderUsd: 0,
       unit: 'R',
       riskUsd: this.cfg.gate.riskUsd,
@@ -1849,6 +1927,7 @@ export class ForgeDesk {
         modelName: MODELS[d.model]?.title ?? d.model,
         style: d.style,
         coins: d.coins,
+        tf: d.g?.tf ?? null,
         words: [describe(d.model, d.g).words, lessonWords(d.g.no)].filter(Boolean).join(' · '),
         source: SOURCES[d.model] ?? '',
         stage: d.stage,

@@ -8,7 +8,7 @@ import type { PanelProps } from "../ui/controls";
 import { takePendingDrawer } from "../command/drawer";
 import { openSwarmWindow } from "../command/SwarmWindow";
 import { useForge } from "./ForgeDesk";
-import { StrategyCharts, type ChartSource } from "./HftCharts";
+import { StrategyCharts, CHART_TFS, type ChartSource } from "./HftCharts";
 import { switchUi } from "./ProBar";
 import { canPopOut, popOut } from "./Screens";
 
@@ -41,6 +41,7 @@ interface LiveBot {
   id: string;
   name: string;
   coins: string[];
+  tf: number | null;
   on: boolean;
   armed: boolean;
   trial: string;
@@ -58,6 +59,7 @@ function forgeBots(s: ForgeView | null): LiveBot[] {
     .map((d: ForgeBot) => ({
       src: "forge",
       id: d.id,
+      tf: d.tf ?? null,
       name: d.name,
       coins: d.coins,
       on: d.on,
@@ -167,7 +169,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
   }, []);
 
   const bots = useMemo(() => forgeBots(forge), [forge]);
-  const forgeSrc = useCallback<ChartSource>((id, m, coin) => desktop!.forge!.chart(id, m, coin) as Promise<HftChart>, []);
+  const forgeSrc = useCallback<ChartSource>((id, m, coin, tf) => desktop!.forge!.chart(id, m, coin, tf) as Promise<HftChart>, []);
 
   const act = (p: Promise<unknown> | undefined, done?: string) => {
     if (!p) return;
@@ -346,7 +348,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
                 <span className="hft-win-name">{b.name}</span>
                 <span className={`hft-tag ${armedF && b.armed ? "live" : "wait"}`}>{armedF && b.armed ? "ARMED · LIVE" : "DISARMED"}</span>
               </div>
-              <StrategyCharts id={b.id} source={forgeSrc} windows={[5, 15, 30, 60, 240, 720, 1440]} start={60} coins={b.coins} equity={false} />
+              <StrategyCharts id={b.id} source={forgeSrc} tfs={CHART_TFS} tf0={b.tf} coins={b.coins} equity={false} />
               <div className="hft-win-status">
                 <span className={`hft-dot ${b.on ? "live" : ""}`} />
                 <span className="hft-win-state">

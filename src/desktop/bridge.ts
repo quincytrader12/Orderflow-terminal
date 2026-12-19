@@ -739,11 +739,14 @@ export interface HftChart {
   /** candles: [start, open, high, low, close], `barMs` apart */
   bars?: [number, number, number, number, number][];
   barMs?: number;
-  trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string; r?: number }[];
-  pos: { dir: number; entry: number; at: number; maker: boolean; stop?: number; target?: number } | null;
+  trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string; r?: number; /** the R:R it was planned at */ rr?: number | null; peak?: number }[];
+  pos: { dir: number; entry: number; at: number; maker: boolean; stop?: number; /** the stop it opened with (1 R) */ stop0?: number; target?: number; /** the stop is at the entry */ be?: boolean; /** the profit lock is trailing it */ locked?: boolean; peak?: number } | null;
   rest: { dir: number; px: number }[];
   curve: [number, number][];
-  life: HftLife & { sumR?: number; avgR?: number };
+  life: HftLife & { sumR?: number; avgR?: number; /** the R:R its trades were planned at, on average */ avgRR?: number | null };
+  /** the candles' timeframe in minutes (0: sized to the window) and the one the bot trades on */
+  tf?: number;
+  botTf?: number | null;
   orderUsd: number;
   /** 'live': a price a second from the feed; 'minute': 1-minute prices while the feed is not arriving */
   source?: 'live' | 'minute';
@@ -837,6 +840,8 @@ export interface ForgeBot {
   modelName: string;
   style: 'scalp' | 'intraday';
   coins: string[];
+  /** the timeframe it trades on (minutes) */
+  tf?: number | null;
   words: string;
   source: string;
   stage: string;
@@ -1222,7 +1227,7 @@ export interface NovusApi {
     /** arm or disarm one live bot (only armed bots send real orders) */
     armBot?(id: string, on: boolean): Promise<void>;
     kill(): Promise<number>;
-    chart(id: string, minutes?: number, coin?: string): Promise<HftChart>;
+    chart(id: string, minutes?: number, coin?: string, tf?: number): Promise<HftChart>;
     /** the Optimisation desk: rejected — off the desk, not loaded again unless bred again */
     reject?(id: string): Promise<ForgeView>;
     /** the Optimisation desk: re-fit this bot next */

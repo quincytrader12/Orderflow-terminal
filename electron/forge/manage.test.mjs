@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { BotSim } from './sim.mjs';
+import { BotSim, managed, MAX_HOLD } from './sim.mjs';
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 5, 1);
@@ -24,12 +24,37 @@ function runAndReverse(sim) {
 }
 
 describe('position management', () => {
-  it('without it, a trade at +8 R rides all the way back to its stop', () => {
+  it('a bot fitted with no management still gets it: a +8 R run is never given back to the stop', () => {
     const s = new BotSim({ costs: COSTS });
     const tr = runAndReverse(s);
-    expect(tr.why).toBe('stop');
-    expect(tr.r).toBeCloseTo(-1, 1);
+    expect(tr.why).toBe('profit lock');
+    expect(tr.r).toBeGreaterThan(3.5);
     expect(tr.peak).toBeGreaterThanOrEqual(8);
+  });
+
+  it('the stop goes to breakeven by halfway to the target at the latest', () => {
+    // a long from 100, stop 99, target 102 (2 R), fitted breakeven at 1.5 R: managed from 1 R
+    expect(managed({ be: 1.5, lk: 0.3, lkAt: 2 }, 100, 99, 102)).toEqual({ be: 1, lk: 0.3, lkAt: 1.2 });
+    expect(managed({ be: 0, lk: 0 }, 100, 99, 104)).toEqual({ be: 1, lk: 0.5, lkAt: 1.5 });
+    const s = new BotSim({ costs: COSTS });
+    s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 102, hold: 600, ttl: T0 + 10 * MIN, be: 0 }, T0);
+    let t = T0;
+    s.bar((t += MIN), 100, 100.1, 99.95, 100); // filled at 100
+    s.bar((t += MIN), 100, 101.2, 100, 101.1); // runs 1.2 R: the stop to the entry
+    s.bar((t += MIN), 101.1, 101.1, 99.5, 99.6); // all the way back
+    const tr = s.trades.at(-1);
+    expect(['breakeven', 'profit lock']).toContain(tr.why);
+    expect(tr.r).toBeGreaterThanOrEqual(0);
+  });
+
+  it('no trade is held past the longest hold', () => {
+    const s = new BotSim({ costs: COSTS });
+    s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 5000, ttl: T0 + 10 * MIN }, T0);
+    let t = T0;
+    for (let k = 0; k < MAX_HOLD + 5 && s.state !== 'flat'; k++) s.bar((t += MIN), 100, 100.2, 99.9, 100.05);
+    const tr = s.trades.at(-1);
+    expect(tr.why).toBe('time');
+    expect((tr.t1 - tr.t0) / MIN).toBeLessThanOrEqual(MAX_HOLD + 1);
   });
 
   it('the profit lock keeps most of the run', () => {

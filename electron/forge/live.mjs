@@ -6,6 +6,7 @@
 // cancelled and the position closed; the breakeven rule moves the stop. Positions are saved, and on
 // start-up each one is checked against the exchange before anything else happens.
 
+import { managed, MAX_HOLD } from './sim.mjs';
 const DONE = new Set(['closed', 'canceled', 'cancelled', 'expired', 'rejected']);
 
 export const hlSymbol = (coin) => `${coin}/USDC:USDC`;
@@ -74,14 +75,13 @@ export class ForgeLive {
       at: this.now(),
       ttl: ord.ttl,
       until: NaN,
-      hold: ord.hold,
+      hold: Math.min(ord.hold, MAX_HOLD),
       stop: ord.stop,
       stop0: ord.stop,
       target: ord.target,
-      be: ord.be ?? 0,
+      // every trade is managed (sim.mjs managed): the same breakeven and profit lock as on paper
+      ...managed(ord, entry, ord.stop, ord.target),
       beDone: false,
-      lk: ord.lk ?? 0,
-      lkAt: ord.lkAt ?? 2,
       mo: ord.mo ?? 0,
       peak: 0,
       ema: NaN,

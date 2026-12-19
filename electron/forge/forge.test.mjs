@@ -255,7 +255,7 @@ describe('Bot Forge desk', () => {
     expect(lessonFrom(spread, d)).toBeNull();
   });
 
-  it('builds minutes from Hyperliquid trades, paper-trades them, and keeps everything across a restart', () => {
+  it('builds minutes from Hyperliquid trades, paper-trades them, and keeps everything across a restart', async () => {
     const { fd, ccxt, dir, tick, at } = desk();
     fd.addCand(cand('turtle', 5), ['BTC']);
     fd.roster();
@@ -283,6 +283,25 @@ describe('Bot Forge desk', () => {
     expect(ch.coin).toBe('BTC');
     expect(ch.bars.length).toBeGreaterThan(50);
     expect(ch.unit).toBe('R');
+    // a timeframe: candles on its boundaries, one every 5 minutes, the newest the forming one
+    const c5 = fd.chart(d.id, 500, null, 5);
+    expect(c5.tf).toBe(5);
+    expect(c5.barMs).toBe(5 * MIN);
+    expect(c5.bars.length).toBeGreaterThan(70);
+    expect(c5.bars.length).toBeLessThanOrEqual(100);
+    for (let i = 0; i < c5.bars.length; i++) {
+      expect(c5.bars[i][0] % (5 * MIN)).toBe(0);
+      if (i) expect(c5.bars[i][0] - c5.bars[i - 1][0]).toBe(5 * MIN);
+      expect(c5.bars[i][2]).toBeGreaterThanOrEqual(Math.max(c5.bars[i][1], c5.bars[i][4]));
+      expect(c5.bars[i][3]).toBeLessThanOrEqual(Math.min(c5.bars[i][1], c5.bars[i][4]));
+    }
+    expect(c5.now).toBeGreaterThanOrEqual(c5.bars.at(-1)[0] + 5 * MIN);
+    // the minutes are set to Hyperliquid's own candles
+    const m = f.done.at(-3);
+    ccxt.ohlcv = async () => [{ time: m.t, open: m.o, high: m.h * 1.01, low: m.l * 0.99, close: m.c, volume: 5 }];
+    await fd.reconcile();
+    expect(f.done.at(-3).h).toBeCloseTo(m.h, 6);
+    expect(f.byT.get(m.t).v).toBe(5);
     const v = fd.view();
     expect(v.deployed[0].id).toBe(d.id);
     expect(v.feeds.BTC.state).toBe('open');

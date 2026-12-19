@@ -127,8 +127,8 @@ describe('forge pattern lab', () => {
     for (const b of bots)
       for (const oc of occ.get(b.id).get('A').slice(0, 60))
         for (const base of [
-          { pad: 0, minStop: 6, hold: 30, ttl: 4, be: 0 },
-          { pad: 0.25, minStop: 15, hold: 240, ttl: 12, be: 0 },
+          { pad: 0, minStop: 6, hold: 30, ttl: 4, be: 0, raw: true },
+          { pad: 0.25, minStop: 15, hold: 240, ttl: 12, be: 0, raw: true },
         ]) {
           const list = ps.map((x) => ({ ...base, ...x }));
           const many = playMany(datas.get('A'), oc, list);

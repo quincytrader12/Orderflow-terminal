@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { desktop, type ForgeBot, type ForgeCand, type ForgeCfg, type ForgeGate, type ForgePattern, type ForgeReport, type ForgeStats, type ForgeView, type HftChart } from "../desktop/bridge";
 import { Popover } from "../ui/controls";
-import { StrategyCharts, type ChartSource } from "./HftCharts";
+import { StrategyCharts, CHART_TFS, type ChartSource } from "./HftCharts";
 import { MemGauge } from "./MemGauge";
 
 const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
@@ -65,7 +65,7 @@ export function ForgeDesk() {
   const [busy, setBusy] = useState(false);
   const [allCharts, setAllCharts] = useState(false);
   const api = desktop?.forge;
-  const source = useCallback<ChartSource>((id, minutes, coin) => api!.chart(id, minutes, coin) as Promise<HftChart>, [api]);
+  const source = useCallback<ChartSource>((id, minutes, coin, tf) => api!.chart(id, minutes, coin, tf) as Promise<HftChart>, [api]);
   if (!api) return <div className="pro-empty">The Bot Forge runs in the desktop app.</div>;
   if (!s) return <div className="pro-empty">The Bot Forge starts about two minutes after the app — its candles, its breeder and its bots on paper.</div>;
   const act = (p: Promise<unknown>, done?: string) => {
@@ -693,7 +693,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
           ✕
         </button>
       </div>
-      <StrategyCharts id={d.id} note={note} source={source} windows={[5, 15, 30, 60, 240, 720, 1440]} start={240} coins={d.coins} equity={false} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
+      <StrategyCharts id={d.id} note={note} source={source} tfs={CHART_TFS} tf0={d.tf} coins={d.coins} equity={false} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
       <div className="hft-win-status">
         <span className={`hft-dot ${d.on ? (d.mode === "live" && s.armed ? "live" : "on") : ""}`} />
         <span className="hft-win-state">

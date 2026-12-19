@@ -200,3 +200,26 @@ export function loadBasket(dir, coins, days = 60, minDays = 1) {
   const full = [...out].filter(([, d]) => span(d) >= longest * 0.5);
   return full.length >= 2 ? new Map(full) : out;
 }
+
+/** the last `n` rows of a coin's file (a chart's history): one read at the end, not the whole file */
+export function tailRows(file, n) {
+  try {
+    if (!existsSync(file)) return new Float64Array(0);
+    const size = statSync(file).size;
+    const rows = Math.floor(size / (ROW * 8));
+    const k = Math.min(rows, Math.max(0, n));
+    if (!k) return new Float64Array(0);
+    const buf = Buffer.alloc(k * ROW * 8);
+    const fd = openSync(file, 'r');
+    try {
+      readSync(fd, buf, 0, buf.length, (rows - k) * ROW * 8);
+    } finally {
+      closeSync(fd);
+    }
+    const out = new Float64Array(k * ROW);
+    for (let i = 0; i < k * ROW; i++) out[i] = buf.readDoubleLE(i * 8);
+    return out;
+  } catch {
+    return new Float64Array(0);
+  }
+}
