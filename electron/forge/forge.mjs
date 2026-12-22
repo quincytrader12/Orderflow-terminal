@@ -20,14 +20,15 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Engine } from './concepts.mjs';
 import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES, MIN_STOP } from './models.mjs';
-import { BotSim, lifeOf, statsOf, FORGE_COSTS } from './sim.mjs';
+import { BotSim, lifeOf, statsOf, FORGE_COSTS, HOUSE } from './sim.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
 import { mergeBars, readRows, tailRows, barsFile, pairOf } from './bars.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
 import { Calendar, refreshCalendar, setNews } from './news.mjs';
 import { patternKey } from './patterns.mjs';
-import { failing, paperScore } from './rank.mjs';
+import { failing, paperScore, proofShare, costGap, COSTGAP } from './rank.mjs';
+import { Crowd } from './crowd.mjs';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -65,7 +66,7 @@ export const FORGE_DEFAULTS = {
   perModel: 6,
   costs: { ...FORGE_COSTS },
   /** the live gate */
-  gate: { riskUsd: 5, maxUsd: 250, maxOpen: 3, dayLossUsd: 25, postOnly: true },
+  gate: { riskUsd: 5, maxUsd: 250, maxOpen: 3, dayLossUsd: 25, postOnly: true, sideR: 2 },
   daily: true,
   dailyHour: 21,
 };
@@ -235,6 +236,7 @@ export class ForgeDesk {
     this.records = s.records ?? {};
     this.states = s.states ?? {};
     if ((s.cfgV ?? 1) < 5) this.widenStops();
+    if ((s.cfgV ?? 1) < 6) this.houseRules();
     this.offers = s.offers ?? {};
     this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
     this.dailySent = s.dailySent ?? '';
@@ -250,11 +252,16 @@ export class ForgeDesk {
         secretOf: () => this.secretOf(),
         priceOf: (c) => this.feeds.get(c)?.last ?? NaN,
         onClosed: (tr) => this.liveClosed(tr),
+        onCost: (x) => this.liveCost(x),
+        onMissed: (x) => this.liveFill(x.id, 'missed'),
+        slipBps: this.cfg.costs.slipBps,
         say: (t, lvl) => this.say(t, lvl),
         now,
         fees: { makerBps: this.cfg.costs.makerBps, takerBps: this.cfg.costs.takerBps },
       });
     this.live.restore(s.live ?? []);
+    /** the crowd's lean (crowd.mjs): bots that trade with the larger trend skip what the crowd already piled into */
+    this.crowd = new Crowd({ fetchText: this.fetchText, now });
     this.worker = null;
     this.workerNote = '';
     this.workerHeap = null;
@@ -315,7 +322,7 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 5,
+        cfgV: 6,
         cfg: this.cfg,
         dropped: this.dropped,
         bench: this.bench,
@@ -382,6 +389,8 @@ export class ForgeDesk {
     // history: the basket's candles, and Hyperliquid's own candles over any gap in the live minutes
     every(10 * MIN, () => this.topUp());
     every(30 * MIN, () => this.flushAll());
+    every(10 * MIN, () => this.crowd.refresh(this.crowdCoins()));
+    setTimeout(() => void this.crowd.refresh(this.crowdCoins()).catch(() => undefined), 20_000).unref?.();
     // the calendar: ForexFactory's week every four hours, the Fed's meetings daily (refreshCalendar keeps the pace)
     if (this.ownCalendar) {
       every(15 * MIN, () => this.refreshNews());
@@ -650,6 +659,25 @@ export class ForgeDesk {
       (d.params ??= []).push({ at: this.now(), g: d.g, why: 'wider stops: fees were too large a share of the risk', from: changes(old, d.g) });
       d.retunedAt = 0;
       d.reoptWhy = 'wider stops';
+    }
+  }
+
+  /**
+   * v6: the rules every bot trades by now (sim.mjs HOUSE): entries that rest, and only with the larger trend.
+   * On paper: they apply at once and the bot is re-fitted next. Found but not on paper: dropped (they were
+   * tested without them; the breeder re-fits their patterns). A live bot keeps its rules until its own re-fit.
+   */
+  houseRules() {
+    const old = (g) => !!g && ((HOUSE.wait && !g.wait) || (HOUSE.wt && !g.wt) || (g.minStop ?? MIN_STOP) < MIN_STOP);
+    this.cands = this.cands.filter((c) => !old(c.g));
+    for (const d of this.deployed) {
+      if (d.mode === 'live' || !old(d.g)) continue;
+      const was = d.g;
+      d.g = { ...was, wait: HOUSE.wait, wt: HOUSE.wt, minStop: Math.max(was.minStop ?? MIN_STOP, MIN_STOP) };
+      d.key = this.keyOf(d.model, d.g);
+      (d.params ??= []).push({ at: this.now(), g: d.g, why: 'cheaper entries, only with the larger trend', from: changes(was, d.g) });
+      d.retunedAt = 0;
+      d.reoptWhy = 'new trading rules';
     }
   }
 
@@ -1000,12 +1028,18 @@ export class ForgeDesk {
     // the warm-up's start on the minute (so bots loading together share the pair's map)
     const since = Math.floor((this.now() - warmDays * DAY) / MIN) * MIN;
     // the first stored minute of the warm-up (the rows are in time order)
-    let lo = 0;
-    for (let hi = rows.length / 6; lo < hi; ) {
-      const mid = (lo + hi) >> 1;
-      if (rows[mid * 6] < since) lo = mid + 1;
-      else hi = mid;
-    }
+    const firstAt = (t) => {
+      let a = 0;
+      for (let hi = rows.length / 6; a < hi; ) {
+        const mid = (a + hi) >> 1;
+        if (rows[mid * 6] < t) a = mid + 1;
+        else hi = mid;
+      }
+      return a;
+    };
+    const lo = firstAt(since);
+    // the larger trend looks back a week: the minutes before the warm-up go to it alone
+    for (let i = firstAt(since - (8 - warmDays) * DAY); i < lo; i++) e.trendPush(rows[i * 6 + 4], rows[i * 6 + 5]);
     E.warm = { rows, pm: this.pairMap(coin, since), i: lo * 6 };
     this.engines.set(key, E);
     // while the desk loads, the warm-up runs in slices (attachSoon); otherwise at once
@@ -1075,6 +1109,7 @@ export class ForgeDesk {
         if (sim.state !== 'flat') continue;
         const ord = r.bots.get(coin).decide(E.e);
         if (!ord) continue;
+        if (d.g.wt && this.crowd.against(coin, ord.dir)) continue;
         sim.place(ord, b.t);
         if (d.mode === 'live' && this.exNow() - (b.t + MIN) < FRESH_MS) void this.liveEntry(d, coin, ord);
       }
@@ -1944,9 +1979,22 @@ export class ForgeDesk {
     return n;
   }
 
+  /** the coins the crowd is read for */
+  crowdCoins() {
+    return [...new Set(this.deployed.flatMap((d) => d.coins))];
+  }
+
+  /** what a bot may risk on a trade: your 1 R times the share its record has earned (a trial never above half) */
   riskFor(d) {
     const full = this.cfg.gate.riskUsd;
-    return d.trial?.state === 'trial' ? Math.max(1, full * TRIAL.riskShare) : full;
+    const L = this.records[`${d.id}:live`]?.tot;
+    const share = proofShare(this.lifeOf(d), L ? lifeOf(L) : null);
+    return Math.max(1, Math.round(full * (d.trial?.state === 'trial' ? Math.min(TRIAL.riskShare, share) : share) * 100) / 100);
+  }
+
+  /** the dollars already at risk one way: longs on BTC, ETH and SOL are one bet three times */
+  sideRisk(dir) {
+    return this.live.open.filter((p) => p.dir === dir).reduce((a, p) => a + (p.riskUsd ?? 0), 0);
   }
 
   /** every check before a live entry */
@@ -1955,6 +2003,7 @@ export class ForgeDesk {
     const day = new Date(this.now()).toISOString().slice(0, 10);
     if (this.liveDay.day !== day) this.liveDay = { day, lossUsd: 0, trades: 0, usd: 0 };
     const g = this.cfg.gate;
+    const risk = this.riskFor(d);
     const why = this.othersHold(coin)
       ? `the swarm holds ${coin} live — the Forge keeps off it`
       : this.live.holds(coin)
@@ -1963,18 +2012,57 @@ export class ForgeDesk {
           ? `${g.maxOpen} live positions already open (the gate's limit)`
           : g.dayLossUsd > 0 && this.liveDay.lossUsd >= g.dayLossUsd
             ? `the day's live loss reached $${g.dayLossUsd} — no new entries until tomorrow`
-            : null;
+            : g.sideR > 0 && this.sideRisk(ord.dir) + risk > g.sideR * g.riskUsd * 1.001
+              ? `$${this.sideRisk(ord.dir).toFixed(2)} already at risk on ${ord.dir > 0 ? 'longs' : 'shorts'} (the gate allows ${g.sideR} R one way)`
+              : null;
     if (why) {
       this.say(`${d.name} on ${coin}: not sent — ${why}`);
       return;
     }
     try {
-      await this.live.enter(d, coin, ord, { riskUsd: this.riskFor(d), maxUsd: g.maxUsd, postOnly: g.postOnly !== false });
+      await this.live.enter(d, coin, ord, { riskUsd: risk, maxUsd: g.maxUsd, postOnly: g.postOnly !== false });
+      this.liveFill(d.id, 'sent');
       this.say(`${d.name}: live ${ord.dir > 0 ? 'long' : 'short'} ${coin} sent (${ord.type === 'limit' ? 'resting at ' + ord.entry : 'at market'}, stop ${ord.stop}, target ${ord.target})`);
       this.save();
     } catch (err) {
       this.say(`${d.name} on ${coin}: live order refused (${err?.message ?? err})`, 'warn');
     }
+  }
+
+  costOf(id) {
+    return ((this.records[`${id}:live`] ??= { trades: [], tot: null, curve: [], from: this.now() }).cost ??= { sent: 0, missed: 0, last: [] });
+  }
+  liveFill(id, what) {
+    this.costOf(id)[what]++;
+    this.persistSoon();
+  }
+
+  /** a finished live trade's real cost: a bot that pays clearly more than its test assumed goes back on paper */
+  liveCost(x) {
+    const C = this.costOf(x.id);
+    C.last.push({ real: +x.real.toFixed(2), assumed: +x.assumed.toFixed(2), riskBps: +x.riskBps.toFixed(1), coin: x.coin });
+    if (C.last.length > COSTGAP.keep) C.last.shift();
+    const d = this.deployed.find((y) => y.id === x.id);
+    const gap = costGap(C);
+    if (d?.mode === 'live' && gap?.over) {
+      this.pauseLive(d, `its live trades cost ${gap.real.toFixed(1)} bps against the ${gap.assumed.toFixed(1)} its test assumed`, { n: gap.n });
+      // measured afresh if you set it live again
+      C.last = [];
+      this.emit('changed', { what: 'mode' });
+    }
+    this.persistSoon();
+  }
+
+  /** a live bot back on paper by its own record, with the buttons to put it back */
+  pauseLive(d, why, { live = NaN, paper = NaN, n = 0 } = {}) {
+    d.mode = 'paper';
+    d.armed = false;
+    if (!this.deployed.some((x) => x.mode === 'live' && x.armed)) this.armed = false;
+    if (d.trial) d.trial.state = 'paused';
+    const token = randomBytes(6).toString('hex');
+    this.offers[token] = { id: d.id, name: d.name, kind: 'paused', at: this.now() };
+    this.say(`${d.name}: live paused — ${why}`, 'warn');
+    void Promise.resolve(this.onTrial({ kind: 'paused', d, why, live, paper, n, riskUsd: this.trialRisk(), keyboard: this.keyboard(token, 'paused') })).catch(() => undefined);
   }
 
   liveClosed(tr) {
@@ -2017,15 +2105,10 @@ export class ForgeDesk {
     if (sum <= TRIAL.lossR) why = `live lost ${sum.toFixed(1)} R over ${n} trades`;
     else if (Number.isFinite(paper) && live < paper - TRIAL.worseR) why = `live ${live.toFixed(2)} R a trade against its paper twin's ${paper.toFixed(2)}`;
     if (why) {
-      d.mode = 'paper';
-      t.state = 'paused';
-      const token = randomBytes(6).toString('hex');
-      this.offers[token] = { id: d.id, name: d.name, kind: 'paused', at: this.now() };
-      this.say(`${d.name}: live trial paused — ${why}`, 'warn');
-      void Promise.resolve(this.onTrial({ kind: 'paused', d, why, live, paper, n, riskUsd: this.trialRisk(), keyboard: this.keyboard(token, 'paused') })).catch(() => undefined);
+      this.pauseLive(d, why, { live, paper, n });
     } else if (n >= TRIAL.graduate && sum > 0) {
       t.state = 'full';
-      this.say(`${d.name}: live trial passed — full risk now ($${this.cfg.gate.riskUsd} a trade)`);
+      this.say(`${d.name}: live trial passed — $${this.riskFor(d)} risk a trade now, up to $${this.cfg.gate.riskUsd} as its record grows`);
       void Promise.resolve(this.onTrial({ kind: 'graduated', d, live, paper, n, riskUsd: this.cfg.gate.riskUsd })).catch(() => undefined);
     }
   }
@@ -2071,6 +2154,7 @@ export class ForgeDesk {
       num('maxUsd', 11, 100_000);
       num('maxOpen', 1, 12);
       num('dayLossUsd', 0, 100_000);
+      num('sideR', 0, 20);
       if (typeof patch.gate.postOnly === 'boolean') g.postOnly = patch.gate.postOnly;
       next.gate = g;
     }
@@ -2243,6 +2327,8 @@ export class ForgeDesk {
         life,
         live: lrec?.tot ? { ...lifeOf(lrec.tot, lrec.from, now), usd: lrec.tot.usd ?? 0 } : null,
         trial: d.trial ? { state: d.trial.state, n: d.trial.live.length, at: d.trial.at } : null,
+        riskUsd: this.riskFor(d),
+        cost: lrec?.cost ? { ...(costGap(lrec.cost) ?? { n: 0, real: null, assumed: null }), sent: lrec.cost.sent, missed: lrec.cost.missed } : null,
         confirmed: !!d.confirmed,
         gaps: this.gaps(d, this.confirmLife(d, life)),
         cycle: d.cycle && d.cycle.state !== 'ok' ? { state: d.cycle.state, why: d.cycle.why ?? '', how: d.cycle.how ?? '', since: d.cycle.state === 'probation' ? this.tradesSince(d, d.cycle.from).length : 0, need: CYCLE.trades, avgR: d.cycle.state === 'probation' ? rStats(this.tradesSince(d, d.cycle.from)).avgR : null } : null,
@@ -2269,6 +2355,7 @@ export class ForgeDesk {
       feeds: Object.fromEntries([...this.feeds.entries()].map(([c, f]) => [c, { state: f.state, error: f.error, last: f.last, lastT: f.lastT }])),
       history: { busy: this.history.busy, coins: this.history.coins },
       news: this.calendar.status(this.now()),
+      crowd: this.crowd.status(),
       live: { open: liveOpen, day: this.liveDay },
       notes: this.notes.slice(-30),
       stages: STAGES.map((s) => ({ id: s, word: STAGE_WORD[s] })),
@@ -2368,7 +2455,7 @@ const fmtGene = (v) => (v && typeof v === 'object' ? JSON.stringify(v) : String(
 const fmtR = (x) => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFixed(2)}` : '—');
 
 /** what changed between two gene sets, in words */
-const GENE_WORD = { lk: 'profit lock', lkAt: 'lock from R', mo: 'momentum exit (min)', be: 'breakeven at R', rr: 'R:R', minRR: 'min R:R', tgt: 'target', pad: 'stop pad', minStop: 'min stop', hold: 'max hold (min)', ttl: 'entry wait (min)', kz: 'killzone', bias: 'bias', news: 'news filter', wknd: 'weekends' };
+const GENE_WORD = { lk: 'profit lock', lkAt: 'lock from R', mo: 'momentum exit (min)', be: 'breakeven at R', rr: 'R:R', minRR: 'min R:R', tgt: 'target', pad: 'stop pad', minStop: 'min stop', hold: 'max hold (min)', ttl: 'entry wait (min)', kz: 'killzone', bias: 'bias', news: 'news filter', wknd: 'weekends', wait: 'resting entry', wt: 'with the larger trend' };
 export function changes(a, b) {
   const out = [];
   for (const k of Object.keys(b)) if (JSON.stringify(a?.[k]) !== JSON.stringify(b[k])) out.push(`${GENE_WORD[k] ?? k} ${fmtGene(a?.[k])} → ${fmtGene(b[k])}`);

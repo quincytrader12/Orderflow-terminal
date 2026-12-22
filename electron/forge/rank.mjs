@@ -32,6 +32,36 @@ export function paperScore(b, life) {
 }
 
 /**
+ * The share of the live risk a bot has earned, by its record since it started: paper trades and live ones,
+ * a live one counting double. A record two standard errors in profit earns all of the risk you set; none
+ * to speak of, half; a losing one, less. Never more than you set.
+ */
+export const PROOF = { min: 0.4, none: 0.5, full: 2 };
+export function proofShare(paper, live = null) {
+  const zOf = (x) => (x && x.trades >= 3 ? clamp(num(x.t), -4, 4) : 0);
+  const a = paper?.trades ?? 0;
+  const b = 2 * (live?.trades ?? 0);
+  if (!(a + b > 0)) return PROOF.none;
+  const z = (zOf(paper) * Math.sqrt(a) + zOf(live) * Math.sqrt(b)) / Math.sqrt(a + b);
+  return clamp(PROOF.none + ((1 - PROOF.none) * z) / PROOF.full, PROOF.min, 1);
+}
+
+/**
+ * The live trades' real cost against the one the test charged: once `n` trades are measured, a bot that
+ * pays this much more (of the price, and of its risk) is not the bot that was tested.
+ */
+export const COSTGAP = { n: 8, keep: 20, bps: 4, r: 0.03 };
+export function costGap(cost) {
+  const xs = (cost?.last ?? []).slice(-COSTGAP.keep);
+  if (!xs.length) return null;
+  const m = (k) => xs.reduce((a, x) => a + x[k], 0) / xs.length;
+  const real = m('real');
+  const assumed = m('assumed');
+  const gapR = xs.reduce((a, x) => a + (x.riskBps > 0 ? (x.real - x.assumed) / x.riskBps : 0), 0) / xs.length;
+  return { n: xs.length, real, assumed, gapR, over: xs.length >= COSTGAP.n && real - assumed >= COSTGAP.bps && gapR >= COSTGAP.r };
+}
+
+/**
  * When a paper record is already enough to say no. Each rule asks how likely the record would be if the test
  * were true, so a bot is not dropped for an ordinary bad day, nor kept for days on a record its test rules out.
  */

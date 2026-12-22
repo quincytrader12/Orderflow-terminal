@@ -59,6 +59,9 @@ const push = (s, b) => {
   s.v.push(b.v);
 };
 
+const DAY_MIN = 1440;
+const WEEK_5 = (7 * DAY_MIN) / 5;
+
 /**
  * @param o.tf      the bots' timeframe, minutes (1, 3, 5, 15)
  * @param o.htf     the higher timeframe, minutes (15, 60, 240, 1440)
@@ -165,6 +168,7 @@ export class Engine {
   push(t, o, h, l, c, v = 0, pair = null) {
     if (!(h >= l) || !(c > 0)) return false;
     this.n1++;
+    this.trendPush(c, v);
     this.minute(t, o, h, l, c, pair);
     let closed = false;
     const b = bucketOf(t, this.tfMs, this.anchor);
@@ -200,6 +204,43 @@ export class Engine {
     if (bucketOf(t + MIN, this.tfMs, this.anchor) !== b) closed = this.closeBar() || closed;
     this.lastT = t;
     return closed;
+  }
+
+  /** one minute for the larger trend: the day's volume-weighted price and the price a week ago (every fifth minute kept) */
+  trendPush(c, v = 0) {
+    const T = (this.tr ??= { n: 0, c: new Float64Array(DAY_MIN), v: new Float32Array(DAY_MIN), wk: new Float64Array(WEEK_5), pv: 0, sv: 0, last: NaN });
+    const j = T.n % DAY_MIN;
+    T.pv -= T.c[j] * T.v[j];
+    T.sv -= T.v[j];
+    T.c[j] = c;
+    T.v[j] = v;
+    T.pv += c * T.v[j];
+    T.sv += T.v[j];
+    if (T.n % 5 === 0) T.wk[(T.n / 5) % WEEK_5] = c;
+    T.last = c;
+    T.n++;
+    // the running sums, summed afresh once a day: rounding never builds up
+    if (j === DAY_MIN - 1) {
+      T.pv = 0;
+      T.sv = 0;
+      for (let k = 0; k < DAY_MIN; k++) {
+        T.pv += T.c[k] * T.v[k];
+        T.sv += T.v[k];
+      }
+    }
+  }
+
+  /**
+   * The larger trend's side: 1 when price is above both the day's volume-weighted price and the price a week
+   * ago (or the oldest known, from three days), −1 below both, 0 when they disagree, null when not known yet.
+   */
+  trendSide() {
+    const T = this.tr;
+    if (!T || T.n < 3 * DAY_MIN || !(T.sv > 0)) return null;
+    const k = Math.floor((T.n - 1) / 5);
+    const wk = k + 1 >= WEEK_5 ? T.wk[(k + 1) % WEEK_5] : T.wk[0];
+    const a = Math.sign(T.last - T.pv / T.sv);
+    return a !== 0 && a === Math.sign(T.last - wk) ? a : 0;
   }
 
   /** time: the cycles, their ranges and their true opens, minute by minute */

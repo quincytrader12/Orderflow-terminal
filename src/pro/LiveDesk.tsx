@@ -51,6 +51,8 @@ interface LiveBot {
   sumR: number | null;
   usd: number | null;
   position: string;
+  risk: number | null;
+  cost: ForgeBot["cost"];
 }
 
 function forgeBots(s: ForgeView | null): LiveBot[] {
@@ -64,14 +66,32 @@ function forgeBots(s: ForgeView | null): LiveBot[] {
       coins: d.coins,
       on: d.on,
       armed: !!d.armed,
-      trial: d.trial ? (d.trial.state === "trial" ? `trial ${d.trial.n}` : d.trial.state === "paused" ? "paused" : "full size") : "—",
+      trial: d.trial ? (d.trial.state === "trial" ? `trial ${d.trial.n}` : d.trial.state === "paused" ? "paused" : "past trial") : "—",
       trades: d.live?.trades ?? 0,
       winRate: d.live?.winRate ?? NaN,
       pf: d.live?.pf ?? NaN,
       sumR: d.live?.sumR ?? 0,
       usd: d.live?.usd ?? 0,
+      risk: d.riskUsd ?? null,
+      cost: d.cost ?? null,
       position: d.openOn.length ? d.openOn.map((o) => `${o.dir > 0 ? "long" : "short"} ${o.coin}`).join(", ") : d.resting.length ? `resting ${d.resting.join(", ")}` : "flat",
     }));
+}
+
+/** the real cost of a bot's live trades beside the one its test charged */
+function CostCell({ c }: { c: LiveBot["cost"] }) {
+  const filled = c && c.sent > 0 ? `${c.sent - c.missed} of ${c.sent} entries filled` : "no live entries yet";
+  if (!c?.n || c.real === null || c.assumed === null)
+    return (
+      <td className="num muted" title={`Measured from the exchange's own fills once trades close · ${filled}`}>
+        —
+      </td>
+    );
+  return (
+    <td className={`num ${c.real > c.assumed + 1 ? "down" : ""}`} title={`Real cost against the test's, over ${c.n} trades · ${filled} · paused by itself when the gap is too large`}>
+      {c.real.toFixed(1)} / {c.assumed.toFixed(1)}
+    </td>
+  );
 }
 
 /** the live journal: the Forge's closed live trades */
@@ -324,6 +344,8 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
               <th className="num">PF</th>
               <th className="num">R</th>
               <th className="num">P&L</th>
+              <th className="num" title="What it may risk on a trade: it grows with its record, up to your setting">Risk</th>
+              <th className="num" title="Fees and slippage a round trip, bps: real / tested">Cost</th>
               <th>Position</th>
               <th>Real orders</th>
               <th />
@@ -340,6 +362,8 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
                 <td className="num">{pf(b.pf)}</td>
                 <td className={`num ${tone(b.sumR)}`}>{sR(b.sumR, 1)}</td>
                 <td className={`num ${tone(b.usd)}`}>{usd(b.usd)}</td>
+                <td className="num">{b.risk ? `$${b.risk.toFixed(2)}` : "—"}</td>
+                <CostCell c={b.cost} />
                 <td>{b.position}</td>
                 <td>
                   {b.armed ? (

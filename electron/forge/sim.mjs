@@ -13,6 +13,20 @@ export const FORGE_COSTS = { takerBps: 4.5, makerBps: 1.5, slipBps: 1, thrBps: 1
 const MIN = 60_000;
 
 /**
+ * The rules every newly fitted bot trades by. Each one was measured on seven half-years of six coins (about
+ * nine million pattern trades) and kept because it helped in every one of them:
+ *   wait   an entry the model would take at market rests at that price instead, for WAIT_MS (or a bar), and
+ *          is missed if price never comes: +0.04 R a trade, the ones that run away without it counted
+ *   wt     trades only with the larger trend: the side of the day's volume-weighted price and of the price
+ *          a week ago (concepts.mjs Engine.trendSide): a quarter to a half less lost a trade
+ * What did not help there, and so is not here: trading only quiet, wild, trending or ranging days, and trading
+ * only when several models point the same way.
+ * They are fixed, not fitted: a bot carries them in its genes (g.wait, g.wt), so an older bot trades as it was tested.
+ */
+export const HOUSE = { wait: true, wt: true };
+export const WAIT_MS = 10 * MIN;
+
+/**
  * Where trading starts in a history: after `warmDays` of warm-up for the engine (the previous days' ranges,
  * the structure), or after a quarter of a history shorter than four times that (the first days on disk).
  */

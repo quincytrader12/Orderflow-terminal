@@ -643,7 +643,9 @@ describe('Bot Forge live orders', () => {
     const { ccxt, live, closed } = setup();
     const p = await live.enter(bot, 'BTC', { dir: 1, type: 'limit', entry: 100, stop: 99, target: 102, hold: 60, ttl: 2_000_000 }, { riskUsd: 5, maxUsd: 10_000 });
     expect(p.size).toBeCloseTo(5);
-    expect(ccxt.orders[0]).toMatchObject({ type: 'limit', postOnly: true, side: 'buy', price: 100 });
+    expect(ccxt.orders[0]).toMatchObject({ type: 'limit', postOnly: true, side: 'buy' });
+    // just behind the price: a post-only order at it could be refused
+    expect(ccxt.orders[0].price).toBeCloseTo(99.995, 6);
     ccxt.status.set(ccxt.orders[0].id, { status: 'closed', filled: 5, average: 100 });
     await live.tick();
     const stop = ccxt.orders.find((o) => o.type === 'stop-market');

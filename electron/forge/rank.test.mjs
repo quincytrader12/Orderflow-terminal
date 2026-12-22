@@ -276,7 +276,7 @@ describe('wider stops', () => {
     fd.cands = [{ ...cand('ote', 3), id: 'x', g: { ...randomGenes('ote', 'scalp', rng(3)), minStop: 10 } }, { ...cand('turtle', 5), id: 'y' }];
     fd.widenStops();
     expect(a.g.minStop).toBe(6);
-    expect([b.g.minStop, b.retunedAt, b.reoptWhy]).toEqual([30, 0, 'wider stops']);
+    expect([b.g.minStop, b.retunedAt, b.reoptWhy]).toEqual([70, 0, 'wider stops']);
     expect(fd.cands.map((c) => c.id)).toEqual(['y']);
     fd.stop();
   });

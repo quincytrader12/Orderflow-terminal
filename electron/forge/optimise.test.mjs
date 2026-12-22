@@ -73,11 +73,11 @@ describe('optimisation pipeline statistics', () => {
   });
 
   it('the trust region holds a re-fit within two steps of a healthy champion', () => {
-    const champ = { pad: 0, minStop: 30, rr: 1.5, hold: 15, be: 0 };
-    const chall = { pad: 0.5, minStop: 100, rr: 5, hold: 240, be: 1.5 };
+    const champ = { pad: 0, minStop: 70, rr: 1.5, hold: 15, be: 0 };
+    const chall = { pad: 0.5, minStop: 200, rr: 5, hold: 240, be: 1.5 };
     const { g, held } = trustRegion(champ, chall, 'crt', 'scalp', OPT.trust);
     expect(g.pad).toBe(0.25);
-    expect(g.minStop).toBe(70);
+    expect(g.minStop).toBe(150);
     expect(g.rr).toBe(2.5);
     expect(g.hold).toBe(60);
     expect(g.be).toBe(1.5);

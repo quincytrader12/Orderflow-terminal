@@ -9,6 +9,9 @@
 import { managed, MAX_HOLD } from './sim.mjs';
 const DONE = new Set(['closed', 'canceled', 'cancelled', 'expired', 'rejected']);
 
+/** the price the test would have had at the exit: the stop's or the target's own, else the price then */
+const exitPxOf = (p, px, makerOut) => (makerOut ? p.target : p.stopHit ? p.stop : px);
+
 export const hlSymbol = (coin) => `${coin}/USDC:USDC`;
 
 /**
@@ -16,14 +19,20 @@ export const hlSymbol = (coin) => `${coin}/USDC:USDC`;
  * @param o.secretOf  () => the Hyperliquid API-wallet key id ('' when none)
  * @param o.priceOf   (coin) => the last price (the desk's feed)
  * @param o.onClosed  (trade) => void: a live trade finished
+ * @param o.onCost    ({ id, coin, real, assumed, riskBps }) => void: what a finished trade really cost, in bps of its size
+ * @param o.onMissed  ({ id, coin }) => void: an entry that never filled
  * @param o.say       (text, level) => void
  */
 export class ForgeLive {
-  constructor({ ccxt, secretOf = () => '', priceOf = () => NaN, onClosed = () => {}, say = () => {}, now = Date.now, fees = { makerBps: 1.5, takerBps: 4.5 } } = {}) {
+  constructor({ ccxt, secretOf = () => '', priceOf = () => NaN, onClosed = () => {}, onCost = () => {}, onMissed = () => {}, say = () => {}, now = Date.now, fees = { makerBps: 1.5, takerBps: 4.5 }, slipBps = 1, settleMs = 4000 } = {}) {
     this.ccxt = ccxt;
     this.secretOf = secretOf;
     this.priceOf = priceOf;
     this.onClosed = onClosed;
+    this.onCost = onCost;
+    this.onMissed = onMissed;
+    this.slipBps = slipBps;
+    this.settleMs = settleMs;
     this.say = say;
     this.now = now;
     this.fees = fees;
@@ -65,6 +74,8 @@ export class ForgeLive {
     let size = riskUsd / risk;
     if (size * entry > maxUsd) size = maxUsd / entry;
     if (size * entry < 11) throw new Error(`$${(size * entry).toFixed(2)} is below Hyperliquid's $10 order minimum — raise the risk a trade or the position cap`);
+    // what is really at risk: less than asked for when the position cap makes it smaller
+    riskUsd = size * risk;
     const side = ord.dir > 0 ? 'buy' : 'sell';
     const p = {
       id: d.id,
@@ -91,6 +102,7 @@ export class ForgeLive {
       size,
       filled: 0,
       entryPx: NaN,
+      px0: entry,
       entryId: null,
       stopId: null,
       tgtId: null,
@@ -99,11 +111,24 @@ export class ForgeLive {
     };
     this.pos.set(coin, p);
     try {
-      const req =
-        ord.type === 'limit'
-          ? { symbol: hlSymbol(coin), side, type: 'limit', price: ord.entry, size, sizeMode: 'base', postOnly, tif: 'GTC', refPx: px }
-          : { symbol: hlSymbol(coin), side, type: 'market', size, sizeMode: 'base', refPx: px };
-      const r = await this.ccxt.placeOrder(secret, req, { hft: true });
+      // a resting order the price has already passed would be refused: it rests just behind the price (a better one)
+      const rest = (bps) => (postOnly ? (ord.dir > 0 ? Math.min(ord.entry, px * (1 - bps / 1e4)) : Math.max(ord.entry, px * (1 + bps / 1e4))) : ord.entry);
+      const send = (bps) =>
+        this.ccxt.placeOrder(
+          secret,
+          ord.type === 'limit'
+            ? { symbol: hlSymbol(coin), side, type: 'limit', price: rest(bps), size, sizeMode: 'base', postOnly, tif: 'GTC', refPx: px }
+            : { symbol: hlSymbol(coin), side, type: 'market', size, sizeMode: 'base', refPx: px },
+          { hft: true },
+        );
+      let r;
+      try {
+        r = await send(0.5);
+      } catch (err) {
+        // the price moved while the order was on its way: once more, a little further back
+        if (ord.type !== 'limit' || !postOnly || !/post.?only|immediately (have )?match/i.test(String(err?.message ?? err))) throw err;
+        r = await send(3);
+      }
       p.entryId = r.id;
       p.size = r.amount ?? size;
       if (r.filled > 0) {
@@ -153,6 +178,7 @@ export class ForgeLive {
         if (p.filled > 0) return this.protect(p, secret);
         p.state = 'done';
         this.say(`${p.coin}: ${p.name}'s entry was not filled (${st.status})`);
+        this.onMissed({ id: p.id, coin: p.coin });
         return;
       }
       if (now >= p.ttl) {
@@ -163,6 +189,7 @@ export class ForgeLive {
         if (again.average > 0) p.entryPx = again.average;
         if (p.filled > 0) return this.protect(p, secret);
         p.state = 'done';
+        this.onMissed({ id: p.id, coin: p.coin });
       }
       return;
     }
@@ -172,6 +199,7 @@ export class ForgeLive {
     const [s, t] = await Promise.all([p.stopId ? this.ccxt.orderStatus(secret, p.stopId, sym).catch(() => null) : null, p.tgtId ? this.ccxt.orderStatus(secret, p.tgtId, sym).catch(() => null) : null]);
     if (s && s.status === 'closed') {
       if (p.tgtId) await this.ccxt.cancelOrder(secret, p.tgtId, sym).catch(() => undefined);
+      p.stopHit = true;
       return this.finish(p, s.average || p.stop, p.locked ? 'profit lock' : p.beDone && p.stop === p.entryPx ? 'breakeven' : 'stop', false);
     }
     if (t && t.status === 'closed') {
@@ -287,7 +315,34 @@ export class ForgeLive {
     const usd = (net / 1e4) * p.entryPx * p.filled;
     const tr = { id: p.id, name: p.name, coin: p.coin, dir: p.dir, t0: p.at, t1: this.now(), entry: p.entryPx, exit, size: p.filled, gross, net, usd, r: p.riskUsd > 0 ? usd / p.riskUsd : 0, why, live: true, peak: +(p.peak ?? 0).toFixed(2) };
     this.onClosed(tr);
+    void this.measure(p, exitPx, makerOut).catch(() => undefined);
     return tr;
+  }
+
+  /**
+   * What the trade really cost, from the exchange's own fills: the fees paid and the slippage of both ends
+   * against the prices the bot's test would have had — beside what the test charges for the same trade.
+   */
+  async measure(p, exitPx, makerOut) {
+    const secret = this.secretOf();
+    if (!secret || !this.ccxt.myFills || !(p.filled > 0) || !(p.px0 > 0) || !(exitPx > 0)) return null;
+    // the exchange lists a fill a moment after it happens
+    if (this.settleMs > 0) await new Promise((r) => setTimeout(r, this.settleMs));
+    const fills = (await this.ccxt.myFills(secret, hlSymbol(p.coin), p.at - 5000)) ?? [];
+    const inSide = p.dir > 0 ? 'buy' : 'sell';
+    const sum = (side) => fills.filter((f) => f.side === side && f.price > 0 && f.amount > 0).reduce((a, f) => ({ q: a.q + f.amount, usd: a.usd + f.amount * f.price, fee: a.fee + (f.fee?.cost ?? NaN) }), { q: 0, usd: 0, fee: 0 });
+    const a = sum(inSide);
+    const b = sum(inSide === 'buy' ? 'sell' : 'buy');
+    // both ends of this trade and nothing else, with their fees — or no measure at all
+    const near = (q) => Math.abs(q - p.filled) <= p.filled * 0.02;
+    if (!near(a.q) || !near(b.q) || !Number.isFinite(a.fee + b.fee)) return null;
+    const slipIn = ((a.usd / a.q - p.px0) / p.px0) * p.dir * 1e4;
+    const slipOut = ((exitPxOf(p, exitPx, makerOut) - b.usd / b.q) / p.px0) * p.dir * 1e4;
+    const real = ((a.fee + b.fee) / a.usd) * 1e4 + slipIn + slipOut;
+    const leg = (maker) => (maker ? this.fees.makerBps : this.fees.takerBps + this.slipBps);
+    const out = { id: p.id, coin: p.coin, real, assumed: leg(p.maker) + leg(makerOut), riskBps: (Math.abs(p.px0 - p.stop0) / p.px0) * 1e4 };
+    this.onCost(out);
+    return out;
   }
 
   /** the kill switch: every Forge entry cancelled and every Forge position closed */

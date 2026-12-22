@@ -21,17 +21,17 @@
 // The bracket evaluator below fills orders exactly as the bar simulator (sim.mjs) does — the tests check
 // the two agree trade for trade — so the statistics are of trades the bot can really make.
 import { Engine } from './concepts.mjs';
-import { Bot, MODELS, geneSpace, engineKey, blockedBy } from './models.mjs';
+import { Bot, MODELS, geneSpace, engineKey, blockedBy, withTrend } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, managed, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD } from './sim.mjs';
+import { FORGE_COSTS, HOUSE, WAIT_MS, managed, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD } from './sim.mjs';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
 
 /** the genes the lab fits from the pattern's statistics; the breeder breeds only the others (the pattern) */
-export const FIT_KEYS = new Set(['pad', 'minStop', 'tgt', 'rr', 'minRR', 'be', 'lk', 'lkAt', 'mo', 'ttl', 'hold', 'tfix', 'kz', 'bias', 'news', 'nwin', 'wknd']);
+export const FIT_KEYS = new Set(['pad', 'minStop', 'tgt', 'rr', 'minRR', 'be', 'lk', 'lkAt', 'mo', 'ttl', 'hold', 'tfix', 'kz', 'bias', 'news', 'nwin', 'wknd', 'wait', 'wt']);
 export const BIAS_KINDS = ['htf', 'day', 'open', 'trend', 'moDisc', 'toTrend', 'toDisc'];
 const NEWS_WINS = [15, 30, 60];
 const NEWS_OPTS = NEWS_LEVELS.filter((x) => x !== 'off').flatMap((lv) => NEWS_WINS.map((w) => [lv, w]));
@@ -93,6 +93,7 @@ function record(e, o, x) {
     bOk,
     nb,
     wk: e.q?.weekend ? 1 : 0,
+    tr: withTrend(e, dir) ? 1 : 0,
   };
 }
 
@@ -217,18 +218,22 @@ function bracket(oc, p) {
   if (rr < p.minRR) return null;
   if (rr > MAX_RR) target = entry + dir * risk * MAX_RR;
   const hold = Number.isFinite(oc.hold) ? Math.max(5, Math.min(MAX_HOLD, oc.hold)) : Math.min(MAX_HOLD, p.hold);
-  return { stop, target, hold, ttl: oc.t + p.ttl * oc.tfMs };
+  return { stop, target, hold, ttl: ttlOf(oc, p) };
 }
 
+/** an order at market that rests at the price instead (sim.mjs HOUSE.wait) */
+const rests = (oc, p) => oc.type === 'market' && !!p.wait;
+const ttlOf = (oc, p) => oc.t + (rests(oc, p) ? Math.max(WAIT_MS, oc.tfMs) : p.ttl * oc.tfMs);
+
 /** the entry's fill: { y, fill, maker } or { y: -1 } expired at `end`, or null when the data ends first */
-function fillOf(data, oc, ttl, C) {
+function fillOf(data, oc, ttl, C, mkt = oc.type === 'market') {
   const { t, o, h, l } = data;
   const n = t.length;
   const dir = oc.dir;
   const thr = C.thrBps / 1e4;
   for (let y = oc.x + 1; y < n; y++) {
     if (t[y] >= ttl) return { y: -1, end: y };
-    if (oc.type === 'market') return { y, fill: o[y] * (1 + (dir * C.slipBps) / 1e4), maker: false };
+    if (mkt) return { y, fill: o[y] * (1 + (dir * C.slipBps) / 1e4), maker: false };
     if (dir > 0 ? l[y] <= oc.entry * (1 - thr) : h[y] >= oc.entry * (1 + thr)) return { y, fill: oc.entry, maker: true };
   }
   return null;
@@ -244,7 +249,8 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   const b = bracket(oc, p);
   if (!b) return OUT;
   const dir = oc.dir;
-  const f = fillOf(data, oc, b.ttl, C);
+  const mkt = oc.type === 'market' && !p.wait;
+  const f = fillOf(data, oc, b.ttl, C, mkt);
   if (!f) {
     OUT.kind = 3;
     return OUT;
@@ -273,7 +279,7 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   const until = t[y] + Math.min(b.hold, MAX_HOLD) * MIN;
   const riskF = Math.abs(fill - stop);
   if (dir > 0 ? l[y] <= stop : h[y] >= stop) return close(data, y, stop, 'stop', false, o[y], dir, C);
-  if (oc.type === 'market' && (dir > 0 ? h[y] >= target * (1 + thr) : l[y] <= target * (1 - thr))) return close(data, y, target, 'target', true, NaN, dir, C);
+  if (mkt && (dir > 0 ? h[y] >= target * (1 + thr) : l[y] <= target * (1 - thr))) return close(data, y, target, 'target', true, NaN, dir, C);
   // position management: the same rule as the paper simulator (sim.mjs manageStep), written out here because
   // this walk is most of the breeder's work — one object a minute was a sixth of its time
   const M = managed(p, fill, stop, target);
@@ -379,7 +385,8 @@ export function playMany(data, oc, ps, C = FORGE_COSTS) {
   });
   if (tg.every((x) => Number.isNaN(x))) return out;
   const hold = Number.isFinite(oc.hold) ? Math.max(5, Math.min(1440, oc.hold)) : p0.hold;
-  const f = fillOf(data, oc, oc.t + p0.ttl * oc.tfMs, C);
+  const mkt = oc.type === 'market' && !p0.wait;
+  const f = fillOf(data, oc, ttlOf(oc, p0), C, mkt);
   if (!f || f.y < 0) return out;
   const { y, fill, maker } = f;
   if ((fill - stop) * dir <= 0) return out;
@@ -401,7 +408,7 @@ export function playMany(data, oc, ps, C = FORGE_COSTS) {
     end = y;
     endR = rOf(stop, 'stop', false, o[y], fill, maker, stop, dir, C);
   } else {
-    if (oc.type === 'market') reach(y);
+    if (mkt) reach(y);
     for (let z = y + 1; z < n && next < order.length; z++) {
       if (dir > 0 ? l[z] <= stop : h[z] >= stop) {
         end = z;
@@ -430,7 +437,7 @@ export function playMany(data, oc, ps, C = FORGE_COSTS) {
 function pathOf(data, oc, p, C) {
   const b = bracket(oc, p);
   if (!b) return null;
-  const f = fillOf(data, oc, b.ttl, C);
+  const f = fillOf(data, oc, b.ttl, C, oc.type === 'market' && !p.wait);
   if (!f || f.y < 0) return { filled: false };
   const { t, h, l } = data;
   const dir = oc.dir;
@@ -465,18 +472,18 @@ function pathOf(data, oc, p, C) {
 
 /** a bot's execution genes as a bracket */
 export function paramsOf(g) {
-  return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4, lk: g.lk ?? 0, lkAt: g.lkAt ?? 2, mo: g.mo ?? 0 };
+  return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4, lk: g.lk ?? 0, lkAt: g.lkAt ?? 2, mo: g.mo ?? 0, wait: !!g.wait };
 }
-const pkey = (p) => `${p.raw ? 'raw|' : ''}${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}`;
+const pkey = (p) => `${p.raw ? 'raw|' : ''}${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}|${p.wait ? 1 : 0}`;
 
 /** a bot's gates as bit positions in an occurrence's masks */
 export function gateOf(g, model) {
   const kzK = MODELS[model]?.ownTime || !g.kz || g.kz === 'any' ? -1 : KZ_IDS.indexOf(g.kz);
   const bK = !g.bias || g.bias === 'none' ? -1 : BIAS_KINDS.indexOf(g.bias);
   const nK = !g.news || g.news === 'off' ? -1 : NEWS_OPTS.findIndex(([lv, w]) => lv === g.news && w === (g.nwin ?? 30));
-  return { kzK, bK, nK, wk: !!g.wknd, no: g.no ?? null };
+  return { kzK, bK, nK, wk: !!g.wknd, no: g.no ?? null, wt: !!g.wt };
 }
-const passes = (oc, G) => (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
+const passes = (oc, G) => (!G.wt || oc.tr !== 0) && (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
 
 /**
  * The pattern's independent instances in [t0, t1): occurrences that pass the gates, one per run — a
@@ -571,7 +578,7 @@ export class Lab {
     const groups = new Map();
     for (const p of ps) {
       if (p.mo || (!p.raw && (p.be || p.lk))) continue;
-      const k = `${p.pad}|${p.minStop}|${p.hold}|${p.ttl}`;
+      const k = `${p.pad}|${p.minStop}|${p.hold}|${p.ttl}|${p.wait ? 1 : 0}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(p);
     }
@@ -694,13 +701,13 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   // every configuration the fit looks at: what the deflated Sharpe and the haircut count as tries
   let tried = 0;
   const cool = 3 * (spec.tf ?? 1);
-  let gates = { kz: 'any', bias: 'none', news: 'off', nwin: 30, wknd: true };
+  let gates = { kz: 'any', bias: 'none', news: 'off', nwin: 30, wknd: true, wt: HOUSE.wt };
   let ins = instances(occ, gateOf(gates, model), t0, t1, cool);
   if (ins.length < minN) return null;
   const hasOwn = ins.filter((it) => it.oc.far || (it.oc.tgt > 0 && (it.oc.tgt - it.oc.entry) * it.oc.dir > 0)).length >= 0.3 * ins.length;
   const T = targets(sp, hasOwn);
   const anyLimit = ins.some((it) => it.oc.type === 'limit');
-  let ex = { be: 1, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: 0.5, lkAt: 1.5, mo: 0 };
+  let ex = { be: 1, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: 0.5, lkAt: 1.5, mo: 0, wait: HOUSE.wait };
   // the first pick of the stop and the target reads the raw pattern (no management: one walk prices every
   // target); the second, after the hold and the management are fitted, reads it as it will trade
   const stopTarget = (raw) =>
@@ -727,7 +734,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   // what the best of hundreds of tries gives on noise) — its hold, conditions and management are not worth fitting
   const rough = cell.t;
   if (quick !== null && !(rough > quick)) return null;
-  let p = { ...cell.p, raw: false, be: ex.be, lk: ex.lk, lkAt: ex.lkAt, mo: ex.mo };
+  let p = { ...cell.p, raw: false, be: ex.be, lk: ex.lk, lkAt: ex.lkAt, mo: ex.mo, wait: ex.wait };
   // the conditions: a session, a bias, a news filter or no weekends is kept only when the pattern
   // resolves clearly better under it, on enough of its instances
   const n0 = ins.length;
@@ -799,7 +806,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   cell = pickST();
   if (!cell) return null;
   p = cell.p;
-  const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ...gates };
+  const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, wait: !!p.wait, ...gates };
   return { g, tried, rough, card: card ? cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) : null };
 }
 

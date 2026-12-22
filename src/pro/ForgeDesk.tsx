@@ -135,6 +135,7 @@ export function ForgeDesk() {
       )}
       <MemGauge />
       <NewsLine n={s.news} />
+      <CrowdLine c={s.crowd} />
       <h4 className="hft-h">The gauntlet</h4>
       <Funnel s={s} stageIdx={stageIdx} />
       <Islands s={s} />
@@ -192,7 +193,7 @@ export function ForgeDesk() {
 }
 
 function gateWords(g: ForgeGate) {
-  return [`$${g.riskUsd} risk a trade (1 R)`, `at most $${g.maxUsd} a position`, `${g.maxOpen} open at once`, g.dayLossUsd > 0 ? `stop for the day at −$${g.dayLossUsd}` : "no day-loss stop", g.postOnly ? "limit entries rest as maker (post-only)" : "limit entries may cross"].join(" · ");
+  return [`$${g.riskUsd} risk a trade (1 R)`, `at most $${g.maxUsd} a position`, `${g.maxOpen} open at once`, ...(g.sideR > 0 ? [`${g.sideR} R at most one way`] : []), g.dayLossUsd > 0 ? `stop for the day at −$${g.dayLossUsd}` : "no day-loss stop", g.postOnly ? "limit entries rest as maker (post-only)" : "limit entries may cross"].join(" · ");
 }
 
 /** how far the bots got: tested → each stage */
@@ -831,7 +832,7 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
   const [gate, setGate] = useState({ ...c.gate });
   const [daily, setDaily] = useState(c.daily);
   const [dailyHour, setDailyHour] = useState(String(c.dailyHour));
-  const G = (k: "riskUsd" | "maxUsd" | "maxOpen" | "dayLossUsd", label: string) => (
+  const G = (k: "riskUsd" | "maxUsd" | "maxOpen" | "dayLossUsd" | "sideR", label: string) => (
     <label>
       <span>{label}</span>
       <input className="ctl mono" value={String(gate[k])} onChange={(e) => setGate({ ...gate, [k]: Number(e.target.value) })} style={{ width: 80 }} />
@@ -875,9 +876,10 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
           <span>Charts shown (the strongest on paper)</span>
           <input className="ctl mono" value={chartsN} onChange={(e) => setChartsN(e.target.value)} style={{ width: 80 }} />
         </label>
-        {G("riskUsd", "Live: risk a trade, $ (1 R; a trial uses half)")}
+        {G("riskUsd", "Live: most risk a trade, $ (1 R; a bot earns it with its record)")}
         {G("maxUsd", "Live: largest position, $")}
         {G("maxOpen", "Live: positions open at once")}
+        {G("sideR", "Live: most risk one way (all longs, or all shorts), R (0: off)")}
         {G("dayLossUsd", "Live: stop for the day at a loss of, $ (0: off)")}
         <label className="check">
           <input type="checkbox" checked={gate.postOnly} onChange={(e) => setGate({ ...gate, postOnly: e.target.checked })} /> Limit entries rest as maker (post-only)
@@ -913,6 +915,18 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
         </button>
       </div>
     </Popover>
+  );
+}
+
+/** the crowd filter: which side is fuller than usual, a coin at a time (bots skip that side) */
+function CrowdLine({ c }: { c?: ForgeView["crowd"] }) {
+  if (!c) return null;
+  const coins = Object.entries(c.coins);
+  return (
+    <div className="muted hft-explain" title="Accounts long against short on Binance perpetuals, compared with their own 30 days. A trade on the fuller side is skipped. Without fresh numbers nothing is skipped." data-forge-crowd>
+      <b>Crowd</b>{" "}
+      {c.on ? coins.map(([coin, x]) => `· ${coin} ${x.lean > 0 ? "long" : "short"}-heavy`).join(" ") : c.error ? "· not reachable, filter off" : "· loading"}
+    </div>
   );
 }
 

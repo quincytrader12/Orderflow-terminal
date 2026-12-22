@@ -41,7 +41,7 @@ import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES, 
 import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
 import { MORE3_MODELS, MORE3_DECIDE, more3Words, MORE3_OWN_TARGET, MORE3_SOURCES } from './schools3.mjs';
 import { NEWS_LEVELS, NEWS_WORD, currentNews } from './news.mjs';
-import { MAX_RR, MAX_HOLD } from './sim.mjs';
+import { MAX_RR, MAX_HOLD, WAIT_MS } from './sim.mjs';
 
 const MIN = 60_000;
 
@@ -65,10 +65,11 @@ const COMMON = {
   lkAt: [1, 1.5, 2],
   mo: [0, 10, 30],
   ttl: [2, 4, 8, 12],
-  // the smallest stop, in basis points. Fees and slippage are ~9 bps a round trip: on a 25 bps stop that is a
-  // third of the risk gone on every trade. On unseen months, stops from 30 up lost half as much a trade as
-  // the tight ones the desk used before (scalp −0.11 R against −0.27, intraday −0.13 against −0.24)
-  minStop: [30, 45, 70, 100],
+  // the smallest stop, in basis points: what keeps the fees a small share of the risk (a round trip is 3 to 7
+  // bps, so at most a tenth of a 70 bps stop). On 192 windows of 21 unseen days, bots fitted with these stops,
+  // resting entries and the larger trend (sim.mjs HOUSE) lost about half as much a trade as with the 30 to 100 bps
+  // stops alone: scalp -0.07 R against -0.13, intraday -0.06 against -0.12. Less lost, not yet a profit.
+  minStop: [70, 100, 150, 200],
   wknd: [true, false],
   // the economic calendar (news.mjs): no new entries within nwin minutes of an event of that level
   news: NEWS_LEVELS,
@@ -229,10 +230,17 @@ export class Bot {
     // models with their own clock (the Silver Bullet hours, the opening ranges, the CRT candles) skip the killzone gene
     if (g.kz !== 'any' && !MODELS[this.model]?.ownTime && !e.inKz(g.kz)) return null;
     if (g.bias !== 'none' && e.bias(g.bias) !== o.dir) return null;
+    if (g.wt && !withTrend(e, o.dir)) return null;
     // bots bred before the news genes have none: off
     if (g.news && g.news !== 'off' && (e.news ?? currentNews()).blocks(ev.t, g.news, g.nwin ?? 30)) return null;
     return finish(e, g, o);
   }
+}
+
+/** the larger trend agrees with the trade (or is not known yet) */
+export function withTrend(e, dir) {
+  const s = e.trendSide();
+  return s === null || s === dir;
 }
 
 /** stop padding, minimum stop, the target, the reward the target must offer, the order's life */
@@ -264,14 +272,16 @@ function finish(e, g, o) {
   const rr = ((target - entry) * dir) / risk;
   if (rr < g.minRR) return null;
   if (rr > MAX_RR) target = entry + dir * risk * MAX_RR;
+  // an entry at market rests at the price instead (HOUSE.wait): the maker fee and no slippage, or no trade
+  const rest = type === 'market' && !!g.wait;
   return {
     dir,
-    type,
+    type: rest ? 'limit' : type,
     entry,
     stop,
     target,
     hold: Number.isFinite(o.hold) ? Math.max(5, Math.min(MAX_HOLD, o.hold)) : Math.min(MAX_HOLD, g.hold),
-    ttl: e.ev.t + g.ttl * e.tfMs,
+    ttl: e.ev.t + (rest ? Math.max(WAIT_MS, e.tfMs) : g.ttl * e.tfMs),
     be: g.be,
     lk: g.lk ?? 0,
     lkAt: g.lkAt ?? 2,
@@ -609,6 +619,7 @@ export function describe(model, g) {
   }
   if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
+  if (g.wt) out.push('only with the larger trend');
   if (NEWS_WORD[g.news]) out.push(`${NEWS_WORD[g.news]} (±${g.nwin ?? 30}m)`);
   if (g.tfix || (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model))) out.push(`${g.tfix ? 'target (fitted, not the model’s) ' : ''}${g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`}`);
   if (g.pad) out.push(`stop ${g.pad} ATR past the pattern`);

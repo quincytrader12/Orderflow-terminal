@@ -866,6 +866,10 @@ export interface ForgeBot {
   life: ForgeLife;
   live: (ForgeLife & { usd: number }) | null;
   trial: { state: 'trial' | 'full' | 'paused'; n: number; at: number } | null;
+  /** what it may risk on a live trade, $: your 1 R times the share its record has earned */
+  riskUsd?: number;
+  /** its live trades' real cost against the test's, bps of the price (n: trades measured) */
+  cost?: { n: number; real: number | null; assumed: number | null; sent: number; missed: number } | null;
   confirmed: boolean;
   gaps: string[];
   params: { at: number; why: string; from: string }[];
@@ -903,6 +907,8 @@ export interface ForgeGate {
   maxOpen: number;
   dayLossUsd: number;
   postOnly: boolean;
+  /** the most risk open one way (all longs, or all shorts), in R; 0: off */
+  sideR: number;
 }
 export interface ForgeCfg {
   on: boolean;
@@ -945,6 +951,8 @@ export interface ForgeView {
   history: { busy: boolean; coins: Record<string, { state: string; rows: number; error: string | null; at: number; first?: number; last?: number }> };
   /** the economic calendar behind the news filter (electron/forge/news.mjs) */
   news?: { events: number; fomc: number; since: number | null; weeks: number; ffEvents: number; next: { t: number; title: string; ccy: string } | null; ffAt: number | null; fomcAt: number | null; error: string | null };
+  /** how the accounts on Binance's perpetuals lean, against their own thirty days (crowd.mjs) */
+  crowd?: { on: boolean; coins: Record<string, { ratio: number; lean: number }>; error: string };
   live: { open: { id: string; name: string; coin: string; dir: number; state: string; entry: number; stop: number; target: number; size: number; riskUsd: number; at: number; error: string | null }[]; day: { day: string; lossUsd: number; trades: number; usd: number } };
   notes: { at: number; text: string; level: string }[];
   stages: { id: string; word: string }[];
