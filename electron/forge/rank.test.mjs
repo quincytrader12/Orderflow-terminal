@@ -281,3 +281,73 @@ describe('wider stops', () => {
     fd.stop();
   });
 });
+
+describe('the charts follow the price', () => {
+  const T = Date.UTC(2026, 6, 14, 12, 0);
+  const setup = (ccxt) => {
+    const D = desk(ccxt);
+    D.fd.addCand(cand('turtle', 5), ['ETH']);
+    D.fd.roster();
+    const d = D.fd.deployed[0];
+    const send = (ev) => D.subs.get('ETH')(ev);
+    const print = (t, p) => send({ kind: 'trades', trades: [{ t, p, q: 1 }] });
+    return { ...D, d, send, print, last: (tf = 5) => D.fd.chart(d.id, 0, 'ETH', tf).bars.at(-1) };
+  };
+
+  it('between trades the forming candle follows the middle of the book; the bots\' minutes do not', () => {
+    const { fd, send, print, set, last } = setup();
+    set(T + 1000);
+    print(T + 1000, 100);
+    set(T + 3000);
+    send({ kind: 'mid', p: 101 });
+    expect(last()).toEqual([T, 100, 101, 100, 101]);
+    expect(fd.prices().ETH).toBe(101);
+    expect(fd.feeds.get('ETH').cur).toMatchObject({ h: 100, l: 100, c: 100 });
+    // a trade after it is the newer price; an old middle is not trusted
+    set(T + 9000);
+    print(T + 9000, 99);
+    expect(last()[4]).toBe(99);
+    set(T + 40_000);
+    expect(fd.prices().ETH).toBe(99);
+    fd.stop();
+  });
+
+  it('a new candle opens on time, before its first trade', () => {
+    const { fd, send, print, set, last } = setup();
+    set(T + 1000);
+    print(T + 1000, 100);
+    set(T + 5 * MIN + 500);
+    expect(last()).toEqual([T + 5 * MIN, 100, 100, 100, 100]);
+    send({ kind: 'mid', p: 100.5 });
+    expect(last()).toEqual([T + 5 * MIN, 100, 100.5, 100, 100.5]);
+    fd.stop();
+  });
+
+  it('the minutes missed while closed are asked for on the first trade, not a minute later', async () => {
+    const asked = [];
+    const rows = Array.from({ length: 30 }, (_, i) => ({ time: T + i * MIN, open: 1, high: 2, low: 1, close: 1.5, volume: 1 }));
+    const { fd, print, set } = setup({ ohlcv: async (...a) => (asked.push(a), rows) });
+    fd.feeds.get('ETH').lastT = T;
+    set(T + 20 * MIN + 1000);
+    print(T + 20 * MIN + 1000, 1.6);
+    expect(asked.length).toBe(1);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(fd.feeds.get('ETH').lastT).toBe(T + 19 * MIN);
+    expect(fd.feeds.get('ETH').cur.t).toBe(T + 20 * MIN);
+    fd.stop();
+  });
+
+  it('a silent feed: the charts follow the exchange\'s price list', async () => {
+    let n = 0;
+    const { fd, set, print } = setup({ tickers: async () => (n++, [{ symbol: 'ETH/USDC:USDC', last: 123 }]) });
+    set(T + 1000);
+    print(T + 1000, 100);
+    for (const f of fd.feeds.values()) f.tickAt = T + 1000;
+    await fd.followSilent();
+    expect(n).toBe(0);
+    set(T + 15_000);
+    await fd.followSilent();
+    expect([n, fd.prices().ETH]).toEqual([1, 123]);
+    fd.stop();
+  });
+});

@@ -353,3 +353,27 @@ describe('a feed that goes quiet without closing', () => {
     expect(seen.lastIndexOf('open')).toBeGreaterThan(seen.indexOf('error'));
   });
 });
+
+describe('the price between trades', () => {
+  it('Hyperliquid\'s own message gives the middle of the book, passed on when it moves', async () => {
+    const ccxt = (await import('ccxt')).default;
+    const real = new ccxt.pro.hyperliquid();
+    real.setMarkets([{ id: '0', symbol: 'ETH/USDC:USDC', base: 'ETH', quote: 'USDC', settle: 'USDC', baseName: 'ETH', type: 'swap', swap: true, spot: false, contract: true, active: true, precision: {}, limits: {} }]);
+    const mids = ['3000.5', '3000.5', '3001.5'];
+    let i = 0;
+    let got;
+    const ctx = (midPx) => ({ channel: 'activeAssetCtx', data: { coin: 'ETH', ctx: { funding: '0.00001', openInterest: '1', prevDayPx: '2900', dayNtlVlm: '1', premium: '0', oraclePx: '2999', markPx: '2998', midPx, impactPxs: ['3000', '3001'], dayBaseVlm: '1' } } });
+    real.watchTicker = async () => {
+      if (i >= mids.length) return never();
+      real.handleActiveAssetCtx({ resolve: (t) => (got = t) }, ctx(mids[i++]));
+      return got;
+    };
+    const svc = new CcxtService({ list: () => [] }, { lib: ccxt });
+    const seen = [];
+    const state = { stop: false };
+    void svc.midLoop(state, real, 'ETH/USDC:USDC', (e) => seen.push(e));
+    await new Promise((r) => setTimeout(r, 20));
+    state.stop = true;
+    expect(seen).toEqual([{ kind: 'mid', p: 3000.5 }, { kind: 'mid', p: 3001.5 }]);
+  });
+});

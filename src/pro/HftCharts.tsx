@@ -4,9 +4,10 @@
 // drawn on the candles; and underneath, the full width of the chart, the open position with its profit
 // and R:R, then the bot's record. Every colour is a variable of the terminal's theme: changing the theme
 // repaints the windows. Plain SVG, fed by the desk every second while the window is on screen.
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { HftChart } from "../desktop/bridge";
 import { useChartWidth } from "./charts";
+import { useLivePrice } from "./livePrices";
 
 const f = (x: number | null | undefined, d = 2) => (x === null || x === undefined || !Number.isFinite(x) ? "—" : x.toFixed(d));
 /** a t-statistic: past 99 it says nothing more (a near-constant result) */
@@ -22,6 +23,8 @@ const money = (v: number) => `${v < 0 ? "−" : v > 0 ? "+" : ""}$${Math.abs(v).
 const signed = (v: number | null | undefined, d = 1) => (v !== null && v !== undefined && Number.isFinite(v) ? `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(d)}` : "—");
 const tone = (v: number | null | undefined) => (v === null || v === undefined || !Number.isFinite(v) || v === 0 ? "" : v > 0 ? "up" : "down");
 const priceFmt = (v: number) => (v >= 10000 ? v.toFixed(0) : v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toFixed(2) : v.toPrecision(5));
+/** the live price: a digit more than the scale, so that each move of it shows */
+const liveFmt = (v: number) => (v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toFixed(3) : v.toPrecision(5));
 /** a level's label: just right of the entry, or against the price scale when the entry is near it */
 const labelAt = (xa: number, PW: number) => (xa > PW - 130 ? { x: PW - 4, textAnchor: "end" as const } : { x: Math.max(4, xa + 4) });
 
@@ -120,6 +123,55 @@ function barsOf(ch: HftChart): { bars: Bar[]; ms: number } {
   return { bars, ms };
 }
 
+/**
+ * The candle still being made, the price line and its tag: drawn apart from the rest, so that they can follow the
+ * price several times a second while the closed candles are left alone.
+ */
+function FormingCandle({ ch, bar, cx, bw, y, PW, R, H, T, B }: { ch: HftChart; bar: Bar; cx: number; bw: number; y: (v: number) => number; PW: number; R: number; H: number; T: number; B: number }) {
+  const live = useLivePrice(ch.unit === "R" ? ch.coin : undefined);
+  const [t, o, h0, l0, c0] = bar;
+  const c = live ?? c0;
+  // the furthest it has been since the last full read
+  const far = useRef({ t: 0, h: -Infinity, l: Infinity });
+  if (far.current.t !== t) far.current = { t, h: -Infinity, l: Infinity };
+  far.current.h = Math.max(far.current.h, h0, c);
+  far.current.l = Math.min(far.current.l, l0, c);
+  const inside = (v: number) => Math.max(T, Math.min(H - B, y(v)));
+  const up = c >= o;
+  const top = inside(Math.max(o, c));
+  const bh = Math.max(1.5, inside(Math.min(o, c)) - top);
+  const hy = inside(far.current.h);
+  const lyy = inside(far.current.l);
+  const ly = Math.min(H - B - 20, Math.max(T + 9, y(c)));
+  // the way of the last move: the tag takes its colour
+  const was = useRef({ v: c, up });
+  if (was.current.v !== c) was.current = { v: c, up: c > was.current.v };
+  const dir = was.current.up ? "up" : "down";
+  return (
+    <>
+      <g key={t} className={`hft-forming ${up ? "hft-c-up" : "hft-c-dn"}`} data-hft-forming>
+        <rect className="wick" x={cx - 0.5} width={1} style={{ y: `${hy}px`, height: `${Math.max(0, top - hy)}px` } as CSSProperties} />
+        <rect className="wick" x={cx - 0.5} width={1} style={{ y: `${top + bh}px`, height: `${Math.max(0, lyy - top - bh)}px` } as CSSProperties} />
+        <rect x={cx - bw / 2} width={bw} style={{ y: `${top}px`, height: `${bh}px` } as CSSProperties} />
+      </g>
+      <g style={{ transform: `translateY(${inside(c)}px)` }}>
+        <line x1={0} x2={PW} y1={0} y2={0} className={`hft-lastline ${up ? "up" : "down"}`} />
+      </g>
+      <g className={`hft-last ${dir}`} style={{ transform: `translateY(${ly}px)` }} data-hft-last>
+        <rect x={PW + 1} y={-9} width={R - 2} height={ch.left !== undefined ? 30 : 18} rx={2} />
+        <text x={PW + 5} y={4} className="px">
+          {liveFmt(c)}
+        </text>
+        {ch.left !== undefined && (
+          <text x={PW + 5} y={16} className="left">
+            {countdown(ch.left)}
+          </text>
+        )}
+      </g>
+    </>
+  );
+}
+
 /** the candles with the strategy's trades: ▲ a long entry, ▼ a short entry, ● the exit; a crosshair reads out each candle */
 export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const [ref, W0] = useChartWidth(420);
@@ -131,7 +183,18 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const B = 20; // the time scale underneath
   const PW = W - R;
   const { bars, ms } = barsOf(ch);
-  const ys = [...bars.flatMap((b) => [b[2], b[3]]), ...ch.trades.flatMap((t) => [t.entry, t.exit]), ...(ch.pos ? [ch.pos.entry, ch.pos.stop ?? NaN, ch.pos.target ?? NaN] : []), ...ch.rest.map((r) => r.px)].filter(Number.isFinite);
+  // the scale is the candles': a level far from them is marked at the edge, not allowed to squash them flat
+  const bodies = bars.flatMap((b) => [b[1], b[4]]).filter(Number.isFinite);
+  const bTop = Math.max(...bodies);
+  const bBot = Math.min(...bodies);
+  const wick = Math.max((bTop - bBot) * 0.25, bTop * 5e-5);
+  const ys = bars.flatMap((b) => [Math.min(b[2], bTop + wick), Math.max(b[3], bBot - wick)]).filter(Number.isFinite);
+  if (ys.length) {
+    const top = Math.max(...ys);
+    const bot = Math.min(...ys);
+    const room = Math.max((top - bot) * 0.3, top * 5e-5);
+    for (const v of [...(ch.pos ? [ch.pos.entry, ch.pos.stop ?? NaN, ch.pos.target ?? NaN] : []), ...ch.rest.map((x) => x.px)]) if (v <= top + room && v >= bot - room) ys.push(v);
+  }
   const inR = ch.unit === "R";
   if (!bars.length || !ys.length)
     return (
@@ -149,6 +212,10 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   lo -= pad;
   hi += pad;
   const y = (v: number) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  /** a level that is off the scale: at its edge, with an arrow */
+  const yIn = (v: number) => Math.max(T + 4, Math.min(H - B - 4, y(v)));
+  const off = (v: number) => (v > hi ? " ↑" : v < lo ? " ↓" : "");
+  const labelY = (v: number, under: boolean) => (yIn(v) < T + 14 ? yIn(v) + 11 : yIn(v) > H - B - 14 ? yIn(v) - 4 : yIn(v) + (under ? 11 : -3));
   const yInv = (py: number) => lo + (1 - (py - T) / (H - T - B)) * (hi - lo);
   const t0 = ch.from;
   const span = Math.max(1, ch.now - t0);
@@ -166,7 +233,6 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const lastBar = bars[bars.length - 1];
   const last = lastBar[4];
   const ly = Math.min(H - B - 20, Math.max(T + 9, y(last)));
-  const lastUp = lastBar[4] >= lastBar[1];
   const tri = (cx: number, cy: number, dir: number) => (dir > 0 ? `M${cx},${cy + 3}l-5,8h10z` : `M${cx},${cy - 3}l-5,-8h10z`);
   const openBps = ch.pos ? ((last - ch.pos.entry) / ch.pos.entry) * ch.pos.dir * 1e4 : 0;
   // the crosshair's candle, or the last one
@@ -227,44 +293,48 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
         ))}
         <line x1={0} x2={PW} y1={H - B} y2={H - B} className="hft-axis" />
         <line x1={PW} x2={PW} y1={0} y2={H - B} className="hft-axis" />
-        {bars.map(([t, o, h, l, c]) => {
+        {bars.slice(0, -1).map(([t, o, h, l, c]) => {
           const cx = x(t + ms / 2);
           const up = c >= o;
           const top = y(Math.max(o, c));
           const bh = Math.max(1, Math.abs(y(o) - y(c)));
           return (
             <g key={t} className={up ? "hft-c-up" : "hft-c-dn"}>
-              <line x1={cx} x2={cx} y1={y(h)} y2={top} />
-              <line x1={cx} x2={cx} y1={top + bh} y2={y(l)} />
+              <line x1={cx} x2={cx} y1={yIn(h)} y2={top} />
+              <line x1={cx} x2={cx} y1={top + bh} y2={yIn(l)} />
               <rect x={cx - bw / 2} y={top} width={bw} height={bh} />
             </g>
           );
         })}
+        <FormingCandle ch={ch} bar={lastBar} cx={x(lastBar[0] + ms / 2)} bw={bw} y={y} PW={PW} R={R} H={H} T={T} B={B} />
         {ch.rest.map((r, i) => (
           <g key={`r${i}`}>
-            <line x1={0} x2={PW} y1={y(r.px)} y2={y(r.px)} className={r.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeDasharray="4 3" />
-            <text x={4} y={y(r.px) - 3} className={`hft-tick ${r.dir > 0 ? "hft-f-long" : "hft-f-short"}`}>
+            <line x1={0} x2={PW} y1={yIn(r.px)} y2={yIn(r.px)} className={r.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeDasharray="4 3" />
+            <text x={4} y={labelY(r.px, false)} className={`hft-tick ${r.dir > 0 ? "hft-f-long" : "hft-f-short"}`}>
               {r.dir > 0 ? "BUY LIMIT" : "SELL LIMIT"}
+              {off(r.px)}
             </text>
           </g>
         ))}
         {ch.pos && (
           <g data-hft-open>
-            <rect x={Math.max(0, x(ch.pos.at))} y={Math.min(y(ch.pos.entry), y(last))} width={Math.max(1, PW - Math.max(0, x(ch.pos.at)))} height={Math.max(1, Math.abs(y(last) - y(ch.pos.entry)))} className={openBps >= 0 ? "hft-f-win" : "hft-f-loss"} opacity={0.12} />
-            <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.entry)} y2={y(ch.pos.entry)} className={ch.pos.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeWidth={1.3} />
+            <rect x={Math.max(0, x(ch.pos.at))} y={Math.min(yIn(ch.pos.entry), y(last))} width={Math.max(1, PW - Math.max(0, x(ch.pos.at)))} height={Math.max(1, Math.abs(y(last) - yIn(ch.pos.entry)))} className={openBps >= 0 ? "hft-f-win" : "hft-f-loss"} opacity={0.12} />
+            <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.entry)} y2={yIn(ch.pos.entry)} className={ch.pos.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeWidth={1.3} />
             {ch.pos.stop !== undefined && Number.isFinite(ch.pos.stop) && (
               <g data-hft-stop>
-                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.stop)} y2={y(ch.pos.stop)} className={ch.pos.locked || ch.pos.be ? "hft-s-win" : "hft-s-loss"} strokeDasharray="5 3" />
-                <text {...labelAt(x(ch.pos.at), PW)} y={y(ch.pos.stop) + (ch.pos.dir > 0 ? 11 : -3)} className={`hft-tick ${ch.pos.locked || ch.pos.be ? "hft-f-win" : "hft-f-loss"}`}>
+                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.stop)} y2={yIn(ch.pos.stop)} className={ch.pos.locked || ch.pos.be ? "hft-s-win" : "hft-s-loss"} strokeDasharray="5 3" />
+                <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.stop, ch.pos.dir > 0)} className={`hft-tick ${ch.pos.locked || ch.pos.be ? "hft-f-win" : "hft-f-loss"}`}>
                   {stopWord(ch.pos)} {priceFmt(ch.pos.stop)}
+                  {off(ch.pos.stop)}
                 </text>
               </g>
             )}
             {ch.pos.target !== undefined && Number.isFinite(ch.pos.target) && (
               <g data-hft-target>
-                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.target)} y2={y(ch.pos.target)} className="hft-s-win" strokeDasharray="5 3" />
-                <text {...labelAt(x(ch.pos.at), PW)} y={y(ch.pos.target) + (ch.pos.dir > 0 ? -3 : 11)} className="hft-tick hft-f-win">
+                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.target)} y2={yIn(ch.pos.target)} className="hft-s-win" strokeDasharray="5 3" />
+                <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.target, ch.pos.dir < 0)} className="hft-tick hft-f-win">
                   TARGET {priceFmt(ch.pos.target)}
+                  {off(ch.pos.target)}
                 </text>
               </g>
             )}
@@ -282,20 +352,7 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
             </g>
           );
         })}
-        {ch.pos && <path d={tri(Math.max(0, x(ch.pos.at)), y(ch.pos.entry), ch.pos.dir)} className={ch.pos.dir > 0 ? "hft-f-long" : "hft-f-short"} />}
-        {/* the last price across, and its tag on the scale */}
-        <line x1={0} x2={PW} y1={y(last)} y2={y(last)} className={`hft-lastline ${lastUp ? "up" : "down"}`} />
-        <g key={`${last}`} className={`hft-last ${lastUp ? "up" : "down"}`} data-hft-last>
-          <rect x={PW + 1} y={ly - 9} width={R - 2} height={ch.left !== undefined ? 30 : 18} rx={2} />
-          <text x={PW + 6} y={ly + 4} className="px">
-            {priceFmt(last)}
-          </text>
-          {ch.left !== undefined && (
-            <text x={PW + 6} y={ly + 16} className="left">
-              {countdown(ch.left)}
-            </text>
-          )}
-        </g>
+        {ch.pos && <path d={tri(Math.max(0, x(ch.pos.at)), yIn(ch.pos.entry), ch.pos.dir)} className={ch.pos.dir > 0 ? "hft-f-long" : "hft-f-short"} />}
         {hover && (
           <g className="hft-cross" pointerEvents="none">
             <line x1={hover.x} x2={hover.x} y1={0} y2={H - B} />
@@ -371,7 +428,8 @@ function EquityPane({ ch }: { ch: HftChart }) {
 }
 
 /** the open position under the chart: its profit and its R:R large, and where price is between the stop and the target */
-function PositionStrip({ ch, last }: { ch: HftChart; last: number | null }) {
+function PositionStrip({ ch, last: read }: { ch: HftChart; last: number | null }) {
+  const last = useLivePrice(ch.unit === "R" ? ch.coin : undefined) ?? read;
   const p = ch.pos;
   if (!p || last === null) {
     const rest = ch.rest[0];
@@ -508,7 +566,7 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
   const tfNow = tfs ? (tfPick ?? ownTf) : undefined;
   // a bot trading several coins: the coin to show (none chosen: the one with a position, else its latest)
   const [coin, setCoin] = useState<string | undefined>(undefined);
-  const ch = useHftChart(id, tfNow ? tfNow * 100 : minutes, on, source, coin, tfNow);
+  const ch = useHftChart(id, tfNow ? tfNow * 60 : minutes, on, source, coin, tfNow);
   const last = ch?.bars?.length ? ch.bars[ch.bars.length - 1][4] : ch?.prices.length ? ch.prices[ch.prices.length - 1][1] : null;
   // the feed's pulse: alive while prints keep coming, else how long it has been quiet
   const quiet = ch?.tickAge ?? null;

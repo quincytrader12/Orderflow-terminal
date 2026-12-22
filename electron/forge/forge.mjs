@@ -161,7 +161,9 @@ const firstRowTime = (file) => {
 
 /** the chart's timeframes (minutes) and how many candles it shows */
 const CHART_TFS = [1, 3, 5, 15, 30, 60];
-const CHART_BARS = 100;
+const CHART_BARS = 60;
+/** a price between trades is trusted this long */
+const MID_MS = 20_000;
 
 const lastRowTime = (file) => {
   try {
@@ -370,6 +372,7 @@ export class ForgeDesk {
     };
     // minutes close on the clock even when no trade comes
     every(1000, () => this.closeMinutes());
+    every(10_000, () => void this.followSilent());
     // the live minutes corrected to Hyperliquid's own 1-minute candles (a missed print leaves a wrong high or low)
     every(2 * MIN, () => this.reconcile());
     // the live positions
@@ -1157,8 +1160,9 @@ export class ForgeDesk {
             f.state = ev.state;
             f.error = ev.error ?? null;
           } else if (ev.kind === 'trades') for (const x of ev.trades) this.onTick(f, x.t, x.p, x.q);
+          else if (ev.kind === 'mid') this.onMid(f, ev.p);
         },
-        { share: 'hft', tradesOnly: true },
+        { share: 'hft', tradesOnly: true, mid: true },
       );
     } catch (err) {
       f.state = 'error';
@@ -1174,11 +1178,58 @@ export class ForgeDesk {
     const m = Math.floor(t / MIN) * MIN;
     if (f.cur && m > f.cur.t) this.closeMinute(f);
     if (m <= f.lastT) return;
-    if (!f.cur) f.cur = { t: m, o: p, h: p, l: p, c: p, v: 0 };
+    if (!f.cur) {
+      f.cur = { t: m, o: p, h: p, l: p, c: p, v: 0 };
+      // the minutes missed while the app was closed or the line was down: asked for now, not when this minute ends
+      if (!f.hold && f.lastT > 0 && m - f.lastT > 3 * MIN && typeof this.ccxt.ohlcv === 'function') {
+        f.hold = [];
+        void this.fillGap(f, f.lastT, m);
+      }
+    }
     if (p > f.cur.h) f.cur.h = p;
     if (p < f.cur.l) f.cur.l = p;
     f.cur.c = p;
     f.cur.v += q ?? 0;
+  }
+
+  /** the price between trades — for the charts only: the bots' minutes are built from trades alone, as in their tests */
+  onMid(f, p) {
+    if (!(p > 0)) return;
+    f.mid = p;
+    f.midAt = this.now();
+  }
+
+  /** what a chart shows as the price now */
+  priceNow(f) {
+    if (!f) return NaN;
+    return f.mid > 0 && this.now() - f.midAt < MID_MS && f.midAt >= (f.tickAt ?? 0) - 1000 ? f.mid : f.last;
+  }
+
+  /** every fed coin's price now, for the charts (asked several times a second: it stays this small) */
+  prices() {
+    const out = {};
+    for (const [c, f] of this.feeds) {
+      const p = this.priceNow(f);
+      if (p > 0) out[c] = p;
+    }
+    return out;
+  }
+
+  /** a feed that has gone silent (reconnecting, blocked): the charts follow the exchange's price list meanwhile */
+  async followSilent() {
+    const now = this.now();
+    if (this.following || typeof this.ccxt?.tickers !== 'function') return;
+    const silent = [...this.feeds.values()].filter((f) => now - Math.max(f.tickAt ?? 0, f.midAt ?? 0) > MID_MS / 2);
+    if (!silent.length) return;
+    this.following = true;
+    try {
+      const by = new Map((await this.ccxt.tickers('hyperliquid')).map((x) => [x.symbol, x.last]));
+      for (const f of silent) this.onMid(f, by.get(hlSymbol(f.coin)));
+    } catch {
+      // still down: the chart says so
+    } finally {
+      this.following = false;
+    }
   }
 
   /**
@@ -2096,6 +2147,8 @@ export class ForgeDesk {
     const c = coin ?? open?.[0] ?? rec?.trades?.[rec.trades.length - 1]?.coin ?? d.coins[0];
     const f = this.feeds.get(c);
     const m1 = (f?.done ?? []).filter((b) => b.t >= from);
+    // (minutes waiting behind a gap being filled are on the chart already)
+    for (const b of f?.hold ?? []) if (b.t >= from) m1.push(b);
     if (f?.cur) m1.push(f.cur);
     // before the live minutes: the stored ones
     const firstLive = m1.length ? m1[0].t : clock;
@@ -2110,6 +2163,15 @@ export class ForgeDesk {
         if (b.l < last[3]) last[3] = b.l;
         last[4] = b.c;
       } else if (!last || k > last[0]) bars.push([k, b.o, b.h, b.l, b.c]);
+    }
+    // the forming candle opens on time and follows the price, trade or no trade
+    const px = this.priceNow(f);
+    if (tfMin && px > 0 && bars.length) {
+      let last = bars[bars.length - 1];
+      if (last[0] < cur0) bars.push((last = [cur0, last[4], last[4], last[4], last[4]]));
+      last[4] = px;
+      if (px > last[2]) last[2] = px;
+      if (px < last[3]) last[3] = px;
     }
     const sim = r?.sims.get(c);
     const P = sim?.pos;
@@ -2133,7 +2195,7 @@ export class ForgeDesk {
       barMs,
       feed: f ? { state: f.state, error: f.error } : { state: 'off', error: null },
       ...(tfMin ? { left: now - clock } : {}),
-      tickAge: f?.tickAt ? this.now() - f.tickAt : null,
+      tickAge: f?.tickAt || f?.midAt ? this.now() - Math.max(f.tickAt ?? 0, f.midAt ?? 0) : null,
       prices: m1.map((b) => [b.t + MIN, b.c]),
       trades,
       pos,

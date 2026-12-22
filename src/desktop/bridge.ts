@@ -1236,6 +1236,8 @@ export interface NovusApi {
     armBot?(id: string, on: boolean): Promise<void>;
     kill(): Promise<number>;
     chart(id: string, minutes?: number, coin?: string, tf?: number): Promise<HftChart>;
+    /** every fed coin's price now */
+    prices?(): Promise<Record<string, number>>;
     /** the Optimisation desk: rejected — off the desk, not loaded again unless bred again */
     reject?(id: string): Promise<ForgeView>;
     /** the Optimisation desk: re-fit this bot next */

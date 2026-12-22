@@ -475,6 +475,7 @@ export class CcxtService {
       if (opts.topOnly) return void (await Promise.allSettled([this.topLoop(state, ex, symbol, emit, status)]));
       // the HFT desk: trades and the book, a book every `bookMs` (default 200) and `depth` levels deep — no price polling
       const loops = [this.tradeLoop(state, ex, symbol, emit, status)];
+      if (opts.mid && ex.has.watchTicker) loops.push(this.midLoop(state, ex, symbol, emit));
       if (!opts.tradesOnly) loops.push(this.bookLoop(state, ex, symbol, emit, opts));
       if (!opts.tradesOnly && !opts.noStats) loops.push(this.statsLoop(state, ex, symbol, emit));
       if (opts.liquidations && ex.markets[symbol].contract && ex.has.watchLiquidations) loops.push(this.liquidationLoop(state, ex, symbol, emit));
@@ -559,6 +560,27 @@ export class CcxtService {
         throw e;
       },
     );
+  }
+
+  /** the middle of the book as the exchange sends it: {kind:'mid', p}. A price between trades, for a chart to follow. */
+  async midLoop(state, ex, symbol, emit) {
+    let last = 0;
+    let at = 0;
+    while (!state.stop) {
+      try {
+        const x = await ex.watchTicker(symbol);
+        const p = Number(x?.info?.midPx) || (x?.bid > 0 && x?.ask > 0 ? (x.bid + x.ask) / 2 : x?.last ?? x?.close);
+        // (the same price again now and then: it is still the price)
+        if (p > 0 && !state.stop && (p !== last || Date.now() - at > 2000)) {
+          last = p;
+          at = Date.now();
+          emit({ kind: 'mid', p });
+        }
+      } catch {
+        if (state.stop) return;
+        await sleep(this.retryMs ?? 3000);
+      }
+    }
   }
 
   async bookLoop(state, ex, symbol, emit, opts = {}) {

@@ -281,13 +281,13 @@ describe('Bot Forge desk', () => {
     for (let i = 1; i < f.done.length; i++) expect(f.done[i].t - f.done[i - 1].t).toBe(MIN);
     const ch = fd.chart(d.id, 240);
     expect(ch.coin).toBe('BTC');
-    expect(ch.bars.length).toBeGreaterThan(50);
+    expect(ch.bars.length).toBeGreaterThan(70);
     expect(ch.unit).toBe('R');
     // a timeframe: candles on its boundaries, one every 5 minutes, the newest the forming one
     const c5 = fd.chart(d.id, 500, null, 5);
     expect(c5.tf).toBe(5);
     expect(c5.barMs).toBe(5 * MIN);
-    expect(c5.bars.length).toBeGreaterThan(70);
+    expect(c5.bars.length).toBeGreaterThan(50);
     expect(c5.bars.length).toBeLessThanOrEqual(100);
     for (let i = 0; i < c5.bars.length; i++) {
       expect(c5.bars[i][0] % (5 * MIN)).toBe(0);
