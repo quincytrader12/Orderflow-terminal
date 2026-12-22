@@ -254,7 +254,7 @@ export class ForgeDesk {
       new ForgeLive({
         ccxt,
         secretOf: () => this.secretOf(),
-        priceOf: (c) => this.feeds.get(c)?.last ?? NaN,
+        priceOf: (c) => this.tradePrice(this.feeds.get(c)),
         onClosed: (tr) => this.liveClosed(tr),
         onCost: (x) => this.liveCost(x),
         onMissed: (x) => this.liveFill(x.id, 'missed'),
@@ -1207,6 +1207,9 @@ export class ForgeDesk {
           if (ev.kind === 'status') {
             f.state = ev.state;
             f.error = ev.error ?? null;
+            // the minutes a break touched are not built from the trades seen: their high or low may be missing
+            if (ev.state !== 'open' && f.downAt == null) Object.assign(f, { roughFrom: Math.floor((this.exNow() - MIN / 2) / MIN) * MIN, roughTo: Infinity });
+            if (ev.state === 'open' && f.downAt != null) Object.assign(f, { roughFrom: f.roughFrom ?? 0, roughTo: Math.floor(this.exNow() / MIN) * MIN });
             f.downAt = ev.state === 'open' ? null : (f.downAt ?? this.now());
           } else if (ev.kind === 'trades') for (const x of ev.trades) this.onTick(f, x.t, x.p, x.q);
           else if (ev.kind === 'mid') this.onMid(f, ev.p);
@@ -1252,6 +1255,13 @@ export class ForgeDesk {
   priceNow(f) {
     if (!f) return NaN;
     return f.mid > 0 && this.now() - f.midAt < MID_MS && f.midAt >= (f.tickAt ?? 0) - 1000 ? f.mid : f.last;
+  }
+
+  /** the price a live position is managed on: the last trade, or a newer price while no trades come */
+  tradePrice(f) {
+    if (!f) return NaN;
+    const now = this.now();
+    return now - (f.tickAt ?? 0) > 3000 && f.mid > 0 && now - f.midAt < MID_MS && f.midAt > (f.tickAt ?? 0) ? f.mid : f.last;
   }
 
   /** every fed coin's price now, for the charts (asked several times a second: it stays this small) */
@@ -1340,9 +1350,9 @@ export class ForgeDesk {
   }
 
   /** the finished minutes up to `to` from Hyperliquid's candles: the bots keep trading while the stream is down */
-  async askMinutes(f, to) {
+  async askMinutes(f, to, seen = null) {
     f.askAt = this.now() + 10_000;
-    f.hold = [];
+    f.hold = seen ? [seen] : [];
     try {
       const rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(f.coin), '1m', Math.min(5000, Math.ceil((to - f.lastT) / MIN) + 3));
       if (this.feeds.get(f.coin) !== f) return;
@@ -1369,6 +1379,10 @@ export class ForgeDesk {
     if (!b || b.t <= f.lastT) return;
     // waiting for the minutes before it
     if (f.hold) return void f.hold.push(b);
+    // a minute the stream broke in, or went silent in: the exchange's own candle decides, not the part seen here
+    const heard = Math.max(f.tickAt ?? 0, f.midAt ?? 0);
+    const rough = (b.t >= (f.roughFrom ?? Infinity) && b.t <= f.roughTo) || (f.midAt > 0 && this.now() - heard > 10_000);
+    if (rough && f.lastT > 0 && typeof this.ccxt.ohlcv === 'function') return void this.askMinutes(f, b.t + MIN, b);
     // a gap of more than a couple of minutes (the line was down, the computer slept): filled from Hyperliquid's own
     // candles first, in order, and only then this minute — not invented, and not left as a hole in the engines
     if (f.lastT > 0 && b.t - f.lastT > 3 * MIN && typeof this.ccxt.ohlcv === 'function') {

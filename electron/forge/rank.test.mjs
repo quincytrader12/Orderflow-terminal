@@ -400,4 +400,44 @@ describe('the charts follow the price', () => {
     expect(f.cur).toBe(null);
     fd.stop();
   });
+
+  it('a minute the stream broke in is read from the exchange before a bot sees it, else from what was seen', async () => {
+    let rows = [{ time: T, open: 100, high: 109, low: 95, close: 101, volume: 9 }];
+    const { fd, set, print, send } = setup({ ohlcv: async () => rows });
+    const got = [];
+    fd.onMinute = (coin, b) => coin === 'ETH' && got.push([(b.t - T) / MIN, b.h, b.l]);
+    const f = fd.feeds.get('ETH');
+    f.lastT = T - MIN;
+    const at = async (ms, p) => (set(T + ms), print(T + ms, p), fd.closeMinutes(), await new Promise((r) => setTimeout(r, 5)), fd.drain());
+    set(T + 1000);
+    send({ kind: 'status', state: 'open' });
+    await at(2000, 100);
+    await at(MIN + 2000, 101); // joined during the first minute
+    expect(got).toEqual([[0, 109, 95]]);
+    await at(2 * MIN + 2000, 102); // a whole minute seen: its own trades
+    expect(got.at(-1)).toEqual([1, 101, 101]);
+    set(T + 2 * MIN + 40_000);
+    send({ kind: 'status', state: 'error' });
+    set(T + 2 * MIN + 44_000);
+    send({ kind: 'status', state: 'open' });
+    rows = [];
+    await at(3 * MIN + 2000, 103);
+    expect(got.at(-1)).toEqual([2, 102, 102]); // no candle to be had
+    fd.stop();
+  });
+
+  it('a live position is managed on the newest price while the stream is down', () => {
+    const { fd, set, print, send } = setup();
+    set(T + 1000);
+    print(T + 1000, 100);
+    set(T + 2000);
+    send({ kind: 'mid', p: 105 });
+    expect(fd.live.priceOf('ETH')).toBe(100);
+    set(T + 30_000);
+    send({ kind: 'mid', p: 106 });
+    expect(fd.live.priceOf('ETH')).toBe(106);
+    set(T + 55_000);
+    expect(fd.live.priceOf('ETH')).toBe(100);
+    fd.stop();
+  });
 });
