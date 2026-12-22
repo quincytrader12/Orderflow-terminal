@@ -17,8 +17,9 @@ export interface ManagedSocketOptions {
   rawText?: boolean;
 }
 
-/** how long a connection may take to open, and how long it must last for the pauses to start short again */
+/** how long a connection may take to open (longer after each one that did not: a slow line), and how long it must last for the pauses to start short again */
 const OPEN_MS = 15_000;
+const OPEN_MAX = 45_000;
 const STEADY_MS = 10_000;
 
 /** WebSocket with exponential-backoff reconnect, keepalive and stale detection. */
@@ -31,6 +32,7 @@ export class ManagedSocket {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMsg = 0;
   private openedAt = 0;
+  private openMs = OPEN_MS;
   private openTimer: ReturnType<typeof setTimeout> | null = null;
   private online = () => this.retryNow();
   state: ConnState = 'idle';
@@ -64,7 +66,10 @@ export class ManagedSocket {
     if (this.opts.binaryType) ws.binaryType = this.opts.binaryType;
     this.ws = ws;
     // a connection that neither opens nor fails is given up on
-    this.openTimer = setTimeout(() => this.drop(ws, 'no answer, trying again'), OPEN_MS);
+    this.openTimer = setTimeout(() => {
+      this.openMs = Math.min(OPEN_MAX, this.openMs * 2);
+      this.drop(ws, 'no answer, trying again');
+    }, this.openMs);
     ws.onopen = () => {
       if (this.openTimer) clearTimeout(this.openTimer);
       this.openTimer = null;

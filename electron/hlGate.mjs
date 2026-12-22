@@ -43,7 +43,7 @@ export function candleCount(req) {
 const PER_ITEMS = { recentTrades: 20, historicalOrders: 20, userFills: 20, userFillsByTime: 20, fundingHistory: 20, userFunding: 20, userNonFundingLedgerUpdates: 20, twapHistory: 20 };
 
 /** public answers that are the same for everyone, shared for this long (ms) */
-const SHARE_MS = { metaAndAssetCtxs: 4000, spotMetaAndAssetCtxs: 4000, allMids: 2000, meta: 600_000, spotMeta: 600_000, perpDexs: 600_000 };
+const SHARE_MS = { metaAndAssetCtxs: 4000, spotMetaAndAssetCtxs: 4000, allMids: 900, meta: 600_000, spotMeta: 600_000, perpDexs: 600_000 };
 
 export class HlGate {
   /**

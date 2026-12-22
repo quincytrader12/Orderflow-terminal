@@ -560,10 +560,10 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
   // the feed's pulse: alive while prints keep coming, else how long it has been quiet
   const quiet = ch?.tickAge ?? null;
   const down = !!ch?.feed && ch.feed.state !== "open";
-  // the stream is down but prices still come, from the exchange's price list
+  // the stream is down: prices once a second from the exchange's price list, its minutes from its candles
   const behind = down && quiet !== null && quiet < 20_000;
-  const pulse = !ch ? "" : behind ? "wait" : quiet === null ? (down ? "off" : "on") : quiet < 20_000 ? "live" : quiet < 90_000 && !down ? "on" : "off";
-  const pulseWord = pulse === "live" ? "LIVE" : behind ? "DELAYED" : down ? (ch?.feed?.state === "connecting" ? "CONNECTING" : ch?.feed?.state === "off" ? "OFF" : "NO FEED") : quiet !== null && quiet >= 90_000 ? `QUIET ${Math.round(quiet / 60_000)}M` : "OPEN";
+  const pulse = !ch ? "" : behind ? "live" : quiet === null ? (down ? "off" : "on") : quiet < 20_000 ? "live" : quiet < 90_000 && !down ? "on" : "off";
+  const pulseWord = behind ? "LIVE 1S" : pulse === "live" ? "LIVE" : down ? (ch?.feed?.state === "connecting" ? "CONNECTING" : ch?.feed?.state === "off" ? "OFF" : "NO FEED") : quiet !== null && quiet >= 90_000 ? `QUIET ${Math.round(quiet / 60_000)}M` : "OPEN";
   const coinList = coins ?? ch?.coins ?? [];
   return (
     <div className="hft-win-body stacked" ref={ref} data-hft-charts>
@@ -597,7 +597,7 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
           )}
           <span className="grow" />
           {ch && (
-            <span className={`hft-pulse ${pulse}`} title={down ? `${behind ? "Hyperliquid's trade stream is down: the price comes from its price list, every two seconds" : "No answer from Hyperliquid: the price shown is the last one known"}${ch.feed?.error ? ` (${ch.feed.error.slice(0, 160)})` : ""}` : "Hyperliquid's live trades"} data-hft-pulse>
+            <span className={`hft-pulse ${pulse}`} title={down ? `${behind ? "Prices once a second and finished minutes from Hyperliquid's own candles, until its live stream connects" : "No answer from Hyperliquid: the price shown is the last one known"}${ch.feed?.error ? ` (${ch.feed.error.slice(0, 160)})` : ""}` : "Hyperliquid's live trades"} data-hft-pulse>
               <i />
               <em>{pulseWord}</em>
             </span>

@@ -383,7 +383,7 @@ export class ForgeDesk {
     };
     // minutes close on the clock even when no trade comes
     every(1000, () => this.closeMinutes());
-    every(2000, () => void this.followSilent());
+    every(1000, () => void this.followSilent());
     // the live minutes corrected to Hyperliquid's own 1-minute candles (a missed print leaves a wrong high or low)
     every(2 * MIN, () => this.reconcile());
     // the live positions
@@ -1196,7 +1196,7 @@ export class ForgeDesk {
   }
 
   openFeed(coin) {
-    const f = { coin, cur: null, last: NaN, lastT: lastRowTime(barsFile(this.barsDir, coin)), done: [], byT: new Map(), wait: [], hold: null, state: 'connecting', error: null, unsaved: [] };
+    const f = { coin, cur: null, last: NaN, lastT: lastRowTime(barsFile(this.barsDir, coin)), done: [], byT: new Map(), wait: [], hold: null, state: 'connecting', error: null, unsaved: [], downAt: this.now() };
     this.feeds.set(coin, f);
     try {
       this.ccxt.subscribe(
@@ -1207,6 +1207,7 @@ export class ForgeDesk {
           if (ev.kind === 'status') {
             f.state = ev.state;
             f.error = ev.error ?? null;
+            f.downAt = ev.state === 'open' ? null : (f.downAt ?? this.now());
           } else if (ev.kind === 'trades') for (const x of ev.trades) this.onTick(f, x.t, x.p, x.q);
           else if (ev.kind === 'mid') this.onMid(f, ev.p);
         },
@@ -1269,7 +1270,7 @@ export class ForgeDesk {
     const quick = typeof this.ccxt?.mids === 'function';
     if (this.following || (!quick && typeof this.ccxt?.tickers !== 'function')) return;
     // a stream known to be down is followed from the start; one that only went quiet, after a while
-    const silent = [...this.feeds.values()].filter((f) => now - (f.tickAt ?? 0) > 5000 && (f.state === 'open' ? now - Math.max(f.tickAt ?? 0, f.midAt ?? 0) > MID_MS / 2 : now - (f.midAt ?? 0) > 1500));
+    const silent = [...this.feeds.values()].filter((f) => now - (f.tickAt ?? 0) > 5000 && (f.state === 'open' ? now - Math.max(f.tickAt ?? 0, f.midAt ?? 0) > 4000 : now - (f.midAt ?? 0) > 800));
     if (!silent.length) return;
     // still no answer: asked again after a while, not every time
     if (now < (this.followAt ?? 0)) return;
@@ -1283,7 +1284,7 @@ export class ForgeDesk {
       const by = new Map((await this.ccxt.tickers('hyperliquid')).map((x) => [x.symbol, x.last]));
       for (const f of silent) this.onMid(f, by.get(hlSymbol(f.coin)));
     } catch {
-      this.followAt = this.now() + 10_000; // still down: the chart says so
+      this.followAt = this.now() + 4000; // still down: the chart says so
     } finally {
       this.following = false;
     }
@@ -1316,6 +1317,13 @@ export class ForgeDesk {
   closeMinutes() {
     const now = this.exNow();
     for (const f of this.feeds.values()) {
+      if (this.streamDown(f)) {
+        // no live trades: every finished minute straight from Hyperliquid's own candles
+        if (!f.hold && f.lastT > 0 && now >= f.lastT + 2 * MIN + 1500 && this.now() >= (f.askAt ?? 0)) void this.askMinutes(f, Math.floor((now - 1500) / MIN) * MIN);
+        // (what was seen of a minute before the stream went, if they cannot be had)
+        if (f.cur && !f.hold && now >= f.cur.t + 2 * MIN) this.closeMinute(f);
+        continue;
+      }
       if (f.cur && now >= f.cur.t + MIN + 1500) this.closeMinute(f);
       // quiet: no trade in a whole minute while the feed is open — a flat minute
       else if (!f.cur && !f.hold && f.state === 'open' && f.lastT > 0 && f.last > 0 && now >= f.lastT + 2 * MIN + 1500 && now - f.lastT < 10 * MIN) {
@@ -1324,6 +1332,35 @@ export class ForgeDesk {
       }
     }
     this.drain();
+  }
+
+  /** its trade stream has been down for a few seconds (a blink is left to the reconnect) */
+  streamDown(f) {
+    return f.state !== 'open' && this.now() - (f.downAt ?? this.now()) > 8000 && typeof this.ccxt?.ohlcv === 'function';
+  }
+
+  /** the finished minutes up to `to` from Hyperliquid's candles: the bots keep trading while the stream is down */
+  async askMinutes(f, to) {
+    f.askAt = this.now() + 10_000;
+    f.hold = [];
+    try {
+      const rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(f.coin), '1m', Math.min(5000, Math.ceil((to - f.lastT) / MIN) + 3));
+      if (this.feeds.get(f.coin) !== f) return;
+      for (const r of rows ?? []) {
+        if (r.time <= f.lastT || r.time >= to || !(r.high >= r.low) || !(r.close > 0)) continue;
+        // a minute nobody traded in has no candle: a flat one
+        for (let t = f.lastT + MIN; t < r.time && r.time - f.lastT < 10 * MIN; t += MIN) this.pushDone(f, { t, o: r.open, h: r.open, l: r.open, c: r.open, v: 0 });
+        this.pushDone(f, { t: r.time, o: r.open, h: r.high, l: r.low, c: r.close, v: r.volume });
+      }
+      if (f.cur && f.cur.t <= f.lastT) f.cur = null;
+      f.restAt = this.now();
+    } catch {
+      /* asked again in ten seconds */
+    } finally {
+      const held = f.hold ?? [];
+      f.hold = null;
+      for (const b of held) this.pushDone(f, b);
+    }
   }
 
   closeMinute(f) {
@@ -1400,7 +1437,7 @@ export class ForgeDesk {
   /** the correlated coin's minute has arrived, or is not coming */
   pairReady(f, { b, at }) {
     const p = this.feeds.get(pairOf(f.coin));
-    if (!p || p === f || p.lastT >= b.t || p.state !== 'open') return true;
+    if (!p || p === f || p.lastT >= b.t || (p.state !== 'open' && !(this.now() - (p.restAt ?? 0) < 2 * MIN))) return true;
     const old = this.exNow() - b.t > 4 * MIN;
     return this.now() - at >= (old ? MIN : PAIR_WAIT);
   }

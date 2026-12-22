@@ -368,11 +368,36 @@ describe('the charts follow the price', () => {
     // the bots' own minute is made of trades only
     expect(fd.feeds.get('ETH').cur?.c).toBe(100);
     dead = true;
-    for (const at of [12_000, 14_000, 16_000]) {
+    for (const at of [12_000, 14_000, 15_000]) {
       set(T + at);
       await fd.followSilent();
     }
     expect(n).toBe(3);
+    fd.stop();
+  });
+
+  it('the stream down: every finished minute comes from the exchange\'s candles, in order, and the bots get it', async () => {
+    let asks = 0;
+    const row = (time, c) => ({ time, open: c, high: c + 1, low: c - 1, close: c, volume: 3 });
+    const { fd, set, print } = setup({ ohlcv: async () => (asks++, [row(T, 100), row(T + MIN, 101), row(T + 3 * MIN, 103), row(T + 4 * MIN, 104)]) });
+    const got = [];
+    fd.onMinute = (coin, b) => coin === 'ETH' && got.push([(b.t - T) / MIN, b.c]);
+    print(T + 1000, 100);
+    const f = fd.feeds.get('ETH');
+    f.lastT = T - MIN;
+    Object.assign(f, { state: 'error', downAt: T });
+    // a blink: left to the reconnect
+    set(T + 5000);
+    fd.closeMinutes();
+    expect(asks).toBe(0);
+    set(T + 4 * MIN + 5000);
+    fd.closeMinutes();
+    fd.closeMinutes(); // (one question at a time)
+    await new Promise((r) => setTimeout(r, 5));
+    fd.drain();
+    // the minute nobody traded in is a flat one, the forming one is left out
+    expect(got).toEqual([[0, 100], [1, 101], [2, 103], [3, 103]]);
+    expect(f.cur).toBe(null);
     fd.stop();
   });
 });

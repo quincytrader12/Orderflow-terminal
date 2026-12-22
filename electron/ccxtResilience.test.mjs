@@ -377,3 +377,75 @@ describe('the price between trades', () => {
     expect(seen).toEqual([{ kind: 'mid', p: 3000.5 }, { kind: 'mid', p: 3001.5 }]);
   });
 });
+
+describe('a slow line to Hyperliquid', () => {
+  /** a connection that times out twice before it opens; one busy coin, one that never trades */
+  const lib = () => {
+    const made = [];
+    class Hl {
+      constructor() {
+        this.has = { watchTrades: true, watchTicker: true };
+        this.options = {};
+        this.tries = 0;
+        made.push(this);
+      }
+      handleMessage() {}
+      setMarkets(m) {
+        this.markets = m;
+      }
+      async loadMarkets() {
+        return (this.markets = { 'BTC/USDT': { symbol: 'BTC/USDT' }, 'ETH/USDT': { symbol: 'ETH/USDT' } });
+      }
+      async up() {
+        await new Promise((r) => setTimeout(r, 5));
+        if (this.options.ws.connectionTimeout < 45_000 || this.tries++ < 3) throw new Error('Connection to wss://x failed due to a connection timeout');
+      }
+      async watchTrades(sym) {
+        await this.up();
+        if (sym === 'ETH/USDT') return never();
+        return [{ id: String(Math.random()), timestamp: Date.now(), price: 1, amount: 1, side: 'buy' }];
+      }
+      async watchTicker() {
+        await this.up();
+        return { info: { midPx: String(1 + Math.random()) } };
+      }
+    }
+    return { made, lib: { fakex: Hl, pro: { fakex: Hl } } };
+  };
+
+  it('gets longer to connect after a timeout, and a coin nobody trades is live from its price', async () => {
+    const { made, lib: L } = lib();
+    const svc = new CcxtService({ list: () => [] }, { lib: L });
+    svc.retryMs = 5;
+    const seen = { BTC: [], ETH: [] };
+    for (const c of ['BTC', 'ETH']) svc.subscribe(c, 'fakex', `${c}/USDT`, (e) => e.kind === 'status' && seen[c].push(e.state), { share: 'hft', tradesOnly: true, mid: true });
+    await new Promise((r) => setTimeout(r, 400));
+    for (const c of ['BTC', 'ETH']) svc.unsubscribe(c);
+    expect(made.length).toBe(1);
+    expect(made[0].options.ws.connectionTimeout).toBe(45_000);
+    for (const c of ['BTC', 'ETH']) {
+      // never called live before something came over the connection
+      expect(seen[c].slice(0, 2)).toEqual(['connecting', 'error']);
+      expect(seen[c].at(-1)).toBe('open');
+    }
+  });
+
+  it('anything heard counts as a sign of life, and a connection still opening is not cut off', async () => {
+    const { lib: L } = lib();
+    const svc = new CcxtService({ list: () => [] }, { lib: L });
+    const ex = new L.fakex();
+    svc.patient(ex);
+    ex.handleMessage({}, { channel: 'pong' });
+    expect(Date.now() - ex.novusHeard).toBeLessThan(1000);
+    let closed = 0;
+    ex.close = async () => closed++;
+    ex.clients = { a: { isConnected: false } };
+    svc.stallMs = 40;
+    svc.unstalled(ex, { stop: false }, never()).catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(closed).toBe(0);
+    ex.clients.a.isConnected = true;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(closed).toBeGreaterThan(0);
+  });
+});

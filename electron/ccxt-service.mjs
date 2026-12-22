@@ -458,6 +458,7 @@ export class CcxtService {
             // a slow line gets longer to open a connection (the default 10 s was timing out)
             ex = guardHyperliquid(new Cls({ enableRateLimit: true, newUpdates: true, timeout: 30_000 }), this.hl);
             ex.novusShared = true;
+            this.patient(ex);
             // testnet bots must read testnet prices, not the live market
             if (opts.sandbox) ex.setSandboxMode(true);
             if (opts.share) this.sharedStreams.set(`${exchangeId}|${opts.share}|${opts.sandbox ? 'test' : 'live'}`, { ex, refs: new Set([sid]) });
@@ -479,12 +480,13 @@ export class CcxtService {
         }
       }
       if (state.stop) return;
-      status('open');
+      // (with `mid`: open once something has really come over the connection — it may still be opening, or refused)
+      if (!opts.mid) status('open');
       // trades only (the order-flow recorder): no order book, no price polling — the lightest feed there is
       // best bid and ask only (the HFT desk's leader market): the exchange's fastest stream, nothing else
       if (opts.topOnly) return void (await Promise.allSettled([this.topLoop(state, ex, symbol, emit, status)]));
       // the HFT desk: trades and the book, a book every `bookMs` (default 200) and `depth` levels deep — no price polling
-      const loops = [this.tradeLoop(state, ex, symbol, emit, status)];
+      const loops = [this.tradeLoop(state, ex, symbol, emit, status, Boolean(opts.mid))];
       if (opts.mid && ex.has.watchTicker) loops.push(this.midLoop(state, ex, symbol, emit));
       if (!opts.tradesOnly) loops.push(this.bookLoop(state, ex, symbol, emit, opts));
       if (!opts.tradesOnly && !opts.noStats) loops.push(this.statsLoop(state, ex, symbol, emit));
@@ -493,7 +495,7 @@ export class CcxtService {
     })();
   }
 
-  async tradeLoop(state, ex, symbol, emit, status) {
+  async tradeLoop(state, ex, symbol, emit, status, failing = false) {
     const seen = new Set();
     let lastT = 0;
     const push = (trades) => {
@@ -508,30 +510,65 @@ export class CcxtService {
       if (seen.size > 5000) seen.clear();
       if (out.length) emit({ kind: 'trades', trades: out });
     };
-    let failing = false;
     let wait = this.retryMs ?? 3000;
+    // open again once its trades arrive, or the middle of its book on the same connection (a quiet coin: midLoop)
+    state.back = () => {
+      if (!failing || !state.asked) return;
+      failing = false;
+      wait = this.retryMs ?? 3000;
+      status('open');
+    };
     while (!state.stop) {
       try {
+        state.asked = true;
         if (ex.has.watchTrades) push(await this.unstalled(ex, state, ex.watchTrades(symbol)));
         else {
           push(await ex.fetchTrades(symbol, lastT ? lastT : undefined));
           await sleep(1500);
         }
-        // report the feed as open again only once trades actually arrive
-        if (failing) {
-          failing = false;
-          wait = this.retryMs ?? 3000;
-          status('open');
-        }
+        state.back();
       } catch (e) {
         if (state.stop) return;
         failing = true;
+        state.asked = false;
+        this.slower(ex, e);
         status('error', String(e?.message ?? e));
-        await sleep(wait);
+        await this.pause(ex, wait);
         // longer each time: Hyperliquid refuses an address that opens more than thirty connections a minute
         wait = Math.min(wait * 2, 15_000);
       }
     }
+  }
+
+  /**
+   * How long a live connection may take to open. The library gives up after 10 seconds and starts over, so on a line
+   * that needs 11 it never opened at all: 20 seconds now, and 45 once that was not enough. Everything that comes over
+   * the connection counts as a sign of life (a pong, another coin's price), not this coin's trades alone.
+   */
+  patient(ex) {
+    if (!ex.options || typeof ex.handleMessage !== 'function') return;
+    const ws = (ex.options.ws ??= {});
+    ws.connectionTimeout = 20_000;
+    ws.maxPingPongMisses = 3;
+    // the loops wait between tries themselves: the library's own pauses on top grew to a minute
+    ws.backoff = { ...ws.backoff, max: 4000 };
+    const handle = ex.handleMessage;
+    ex.handleMessage = function (client, message) {
+      ex.novusHeard = Date.now();
+      return handle.call(ex, client, message);
+    };
+  }
+
+  slower(ex, e) {
+    const ws = ex.options?.ws;
+    if (ws?.connectionTimeout && /connection timeout/i.test(String(e?.message ?? e))) ws.connectionTimeout = 45_000;
+  }
+
+  /** a wait before the next try, cut short once the shared connection is up again */
+  async pause(ex, ms) {
+    const t0 = Date.now();
+    await sleep(Math.min(ms, 3000));
+    while (Date.now() - t0 < ms && !((ex.novusHeard ?? 0) > t0)) await sleep(Math.min(500, ms));
   }
 
   /**
@@ -540,13 +577,15 @@ export class CcxtService {
    * closed, and its feeds open a fresh one. A market that is simply quiet is given longer each time.
    */
   unstalled(ex, state, p) {
-    const base = this.stallMs ?? (state.shareKey ? 45_000 : 180_000);
+    const base = this.stallMs ?? (state.shareKey ? 30_000 : 180_000);
     ex.novusHeard ??= Date.now();
     let t;
     const quiet = new Promise((_, reject) => {
       const look = () => {
         const limit = Math.min(15 * 60_000, base * 2 ** (ex.novusStalls ?? 0));
         if (state.stop) return;
+        // still opening: that has its own time limit
+        if (Object.values(ex.clients ?? {}).some((c) => c && !c.isConnected)) ex.novusHeard = Date.now();
         if (Date.now() - ex.novusHeard < limit) {
           t = setTimeout(look, Math.min(15_000, limit / 3));
           return void t.unref?.();
@@ -591,10 +630,11 @@ export class CcxtService {
           at = Date.now();
           emit({ kind: 'mid', p });
         }
+        if (p > 0 && !state.stop) state.back?.();
         wait = this.retryMs ?? 3000;
       } catch {
         if (state.stop) return;
-        await sleep(wait);
+        await this.pause(ex, wait);
         wait = Math.min(wait * 2, 15_000);
       }
     }

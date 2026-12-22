@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { writeFile } from 'node:fs/promises';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { enableCompileCache } from 'node:module';
+import { setDefaultAutoSelectFamilyAttemptTimeout } from 'node:net';
 import { basename, dirname, join, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -24,6 +25,9 @@ import { DEFAULT_RPC, recentActivity, SOL_MINT, tokenInfo, walletBalances } from
 import { TelegramCommands, tgDetectChat, tgMe, tgSendKeyboard as rawKeyboard, tgSendLong as rawLong, tgSendPhoto as rawPhoto } from '../src/shared/telegram.ts';
 import { Delivery } from './care/delivery.mjs';
 import { Outbox } from './care/outbox.mjs';
+
+// a distant or slow line needs more than Node's quarter of a second per address to connect at all
+setDefaultAutoSelectFamilyAttemptTimeout(2500);
 
 /** every Telegram message, recorded: did it arrive? (care/delivery.mjs) */
 const delivery = new Delivery();
