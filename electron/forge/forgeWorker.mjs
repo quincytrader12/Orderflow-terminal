@@ -61,9 +61,17 @@ function basket(style) {
   return b;
 }
 
+/** what paper taught, when the desk has sent something new */
+function givePaper(br) {
+  if (!cfg.paper || br.paperSeen === cfg.paper) return;
+  br.paperSeen = cfg.paper;
+  br.setPaper(cfg.paper);
+}
+
 function breederFor(style, b) {
   if (b.breeder) {
     b.breeder.costs = cfg.costs ?? b.breeder.costs;
+    givePaper(b.breeder);
     return b.breeder;
   }
   const br = new Breeder({ datas: b.datas, style, costs: cfg.costs, seed: (Date.now() ^ 0x5bd1e995) >>> 0, perGen: cfg.perGen ?? 72 });
@@ -82,6 +90,9 @@ function breederFor(style, b) {
     br.gen = st.gen ?? 0;
     br.tested = st.tested ?? 0;
   }
+  // the saved parents were scored on the candles of their day: they are scored again on today's
+  for (const I of br.islands.values()) for (const e of I.elite) e.v = 0;
+  givePaper(br);
   b.breeder = br;
   return br;
 }

@@ -989,6 +989,7 @@ function registerIpc() {
   handle('ccxt:tickers', (_e, id) => ccxtSvc.tickers(id));
   handle('ccxt:ticker', (_e, id, symbol) => ccxtSvc.ticker(id, symbol));
   handle('ccxt:account', (_e, secretId, symbol) => ccxtSvc.account(secretId, symbol));
+  handle('ccxt:accountNow', (_e, secretId, symbol) => ccxtSvc.accountNow(secretId, symbol));
   // trading: every rule (trading switch, value cap, rate limit) is enforced here, not in the UI
   handle('trade:marketInfo', (_e, secretId, symbol) => ccxtSvc.marketInfo(secretId, symbol));
   handle('trade:place', (_e, secretId, req) => ccxtSvc.placeOrder(secretId, req));
@@ -2260,6 +2261,14 @@ app.whenReady().then(async () => {
         }
       }, 15_000);
       gov.unref?.();
+      // the live account kept warm: its connection is open and its last balance is at hand when the Live desk
+      // opens, however long the desk was closed (two or three light reads every five minutes)
+      const warm = () => {
+        const id = liveKey();
+        if (id) void ccxtSvc.account(id).catch(() => undefined);
+      };
+      setTimeout(warm, 20_000).unref?.();
+      setInterval(warm, 5 * 60_000).unref?.();
       log('info', 'exchange services ready');
     })
     .catch((e) => {

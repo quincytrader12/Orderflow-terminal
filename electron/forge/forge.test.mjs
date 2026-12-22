@@ -157,7 +157,7 @@ describe('Bot Forge desk', () => {
     fd.roster();
     expect(fd.deployed.length).toBe(1);
     // different patterns but the same paper trades
-    fd.addCand(cand('qt', 11, 'trained'), ['BTC']);
+    fd.addCand(cand('qt', 11, 'holdout'), ['BTC']);
     fd.roster();
     const [x, y] = fd.deployed;
     expect(y).toBeTruthy();
@@ -171,13 +171,13 @@ describe('Bot Forge desk', () => {
 
   it('a losing paper record brings re-optimisation forward instead of retiring the bot', () => {
     const { fd, tick } = desk();
-    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+    fd.addCand(cand('crt', 1, 'trained', { all: { trades: 80, avgR: 0.08, pf: 1.2, t: 1.1, winRate: 0.4 } }), ['BTC']);
     fd.roster();
     const d = fd.deployed[0];
     d.retunedAt = fd.now();
     tick(2 * HOUR);
     const rec = fd.records[d.id];
-    for (let i = 0; i < 30; i++) rec.trades.push({ t0: fd.now() - (40 - i) * MIN, t1: fd.now() - (39 - i) * MIN, coin: 'BTC', dir: 1, r: i % 4 === 0 ? 1 : -0.9, net: 0 });
+    for (let i = 0; i < 13; i++) rec.trades.push({ t0: fd.now() - (40 - i) * MIN, t1: fd.now() - (39 - i) * MIN, coin: 'BTC', dir: 1, r: i % 4 === 0 ? 0.9 : -0.9, net: 0 });
     fd.lifeOf = () => ({ trades: 30, wins: 8, losses: 22, avgR: -0.4, t: -3, sumR: -12, pf: 0.4, winRate: 0.27 });
     fd.minuteChores();
     expect(fd.deployed.some((x) => x.id === d.id)).toBe(true);
@@ -217,7 +217,7 @@ describe('Bot Forge desk', () => {
     tick(2 * HOUR);
     const rec = fd.records[d.id];
     // the shorts lose, the longs make money
-    for (let i = 0; i < 30; i++) rec.trades.push({ t0: fd.now() - (60 - i) * MIN, t1: fd.now() - (59 - i) * MIN, coin: 'BTC', dir: i % 3 === 0 ? 1 : -1, r: i % 3 === 0 ? (i % 2 ? 0.8 : 1.1) : -1, net: 0 });
+    for (let i = 0; i < 30; i++) rec.trades.push({ t0: fd.now() - (60 - i) * MIN, t1: fd.now() - (59 - i) * MIN, coin: 'BTC', dir: i % 3 === 0 ? 1 : -1, r: i % 3 === 0 ? (i % 2 ? 1.2 : 1.5) : -1, net: 0 });
     fd.minuteChores();
     const q = asked.find((m) => m.type === 'learn');
     expect(q?.lesson?.no?.dir).toBe(-1);

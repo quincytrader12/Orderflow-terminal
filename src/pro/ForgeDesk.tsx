@@ -158,7 +158,7 @@ export function ForgeDesk() {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades} trades / ${s.confirm.scalp.hours} h, PF ${s.confirm.pf}, t ${s.confirm.t}`
+          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · best on paper first · losers swapped every minute · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades} trades / ${s.confirm.scalp.hours} h, PF ${s.confirm.pf}, t ${s.confirm.t}`
           : "Auto-paper off"}
       </div>
       {!s.deployed.length ? (
@@ -201,7 +201,7 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
   const counts = s.stages.map((_st, i) => (i === 0 ? tested : s.cands.filter((c) => stageIdx(c.stage) >= i).length));
   const plain: Record<string, string> = {
     bred: "every bot the breeder ran over the history",
-    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold, breakeven) and conditions (sessions, bias, news) fitted from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — passing it puts the bot on paper",
+    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold, breakeven) and conditions (sessions, bias, news) fitted from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — it fills an empty chart until a bot that also held up on unseen data takes the place",
     holdout: "still in profit on the last 30% it never saw",
     steady: "every third of the history positive; still positive without its best day",
     costs: "still positive at three times the slippage and a dearer taker fee",
@@ -419,7 +419,7 @@ function CandTable({ s, sel, onSel, stageIdx, stageName }: { s: ForgeView; sel: 
                   <td className="mono">{pc(t?.pbo)}</td>
                   <td className="mono">{pc(t?.dsr)}</td>
                   <td className="mono">{f(t?.mcDD, 1)}</td>
-                  <td className="c">{c.onPaper ? <span className="hft-tag paper">ON PAPER</span> : c.dropped ? <span className="hft-tag faded" title="it failed re-optimisation on the newest data; it returns if the breeder finds it again">DROPPED</span> : <span className="hft-tag idle">WAITING</span>}</td>
+                  <td className="c">{c.onPaper ? <span className="hft-tag paper">ON PAPER</span> : c.dropped ? <span className="hft-tag faded" title="it failed on paper or on the newest data; its pattern is benched">DROPPED</span> : <span className="hft-tag idle">WAITING</span>}</td>
                 </tr>
               );
             })}

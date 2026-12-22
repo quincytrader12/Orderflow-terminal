@@ -65,7 +65,10 @@ const COMMON = {
   lkAt: [1, 1.5, 2],
   mo: [0, 10, 30],
   ttl: [2, 4, 8, 12],
-  minStop: [6, 10, 15, 25],
+  // the smallest stop, in basis points. Fees and slippage are ~9 bps a round trip: on a 25 bps stop that is a
+  // third of the risk gone on every trade. On unseen months, stops from 30 up lost half as much a trade as
+  // the tight ones the desk used before (scalp −0.11 R against −0.27, intraday −0.13 against −0.24)
+  minStop: [30, 45, 70, 100],
   wknd: [true, false],
   // the economic calendar (news.mjs): no new entries within nwin minutes of an event of that level
   news: NEWS_LEVELS,
@@ -99,6 +102,8 @@ export const MODELS = {
 export const MODEL_IDS = Object.keys(MODELS);
 
 /** every gene of a model in a style, as choice lists */
+export const MIN_STOP = Math.min(...COMMON.minStop);
+
 export function geneSpace(model, style) {
   return { ...STRUCT[style], ...COMMON, hold: HOLD[style], ...MODELS[model].genes };
 }

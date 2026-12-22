@@ -14,6 +14,8 @@ import { scanMany, fitPattern, replay, cardOf, FIT_KEYS, patternKey } from './pa
 import { optimise } from './optimise.mjs';
 
 const ELITE = 6;
+/** parents scored again on newer candles, a generation */
+const RETEST = 12;
 
 /** the fitted execution holds up on the part of the training window it was not fitted on */
 export function validates(val, style) {
@@ -26,7 +28,8 @@ export class Breeder {
    * @param o.style  'scalp' | 'intraday'
    * @param o.models the models to breed (all by default)
    */
-  constructor({ datas, style = 'scalp', models = modelsFor(style), costs = FORGE_COSTS, seed = Date.now(), perGen = 72 } = {}) {
+  constructor({ datas, style = 'scalp', models = modelsFor(style), costs = FORGE_COSTS, seed = Date.now(), perGen = 72, quick = null } = {}) {
+    this.quick = quick;
     this.datas = datas;
     this.style = style;
     this.costs = costs;
@@ -44,18 +47,43 @@ export class Breeder {
     /** the latest bots past training, whatever became of them (what the desk shows as near misses) */
     this.near = [];
     this.nextId = 1;
+    /** what paper taught (forge.mjs paperNews): patterns that failed there, and each model's record */
+    this.paper = { bench: new Set(), models: {} };
+    /** when the data was last read: a parent scored before it is scored again */
+    this.dataAt = 1;
+  }
+
+  /**
+   * Paper is the only test nobody chose. A pattern that failed there is no parent any more and is not bred
+   * again; a model whose bots make money there gets more of each generation, one whose bots lose gets less.
+   */
+  setPaper({ bench = [], models = {} } = {}) {
+    this.paper = { bench: new Set(bench), models };
+    if (!this.paper.bench.size) return;
+    for (const [m, I] of this.islands) {
+      I.elite = I.elite.filter((e) => !this.paper.bench.has(patternKey(m, e.g)));
+      I.best = I.elite.length ? I.elite[0].score : -Infinity;
+    }
+  }
+
+  /** how much paper favours a model: about 0.4 (losing) to 2.5 (winning), 1 while it has shown little */
+  paperWeight(model) {
+    const m = this.paper.models[model];
+    if (!m?.n) return 1;
+    return Math.exp(Math.max(-0.9, Math.min(0.9, (m.r / (m.n + 25)) * 4)));
   }
 
   /** newer candles: the same parents, the windows of the new data */
   setData(datas) {
     this.datas = datas;
     this.w = windows(datas);
+    this.dataAt++;
   }
 
   /** a share of the generation for each island: better islands get more, none gets fewer than two */
   shares() {
     const isl = [...this.islands.entries()];
-    const w = isl.map(([, x]) => Math.exp(Math.max(-2, Math.min(3, Number.isFinite(x.best) ? x.best : 0)) / 1.5));
+    const w = isl.map(([m, x]) => Math.exp(Math.max(-2, Math.min(3, Number.isFinite(x.best) ? x.best : 0)) / 1.5) * this.paperWeight(m));
     const tot = w.reduce((a, b) => a + b, 0);
     return isl.map(([m], k) => [m, Math.max(2, Math.round((this.perGen * w[k]) / tot))]);
   }
@@ -97,6 +125,12 @@ export class Breeder {
     const r = this.rnd;
     const structs = this.structs();
     const keys = new Set(structs.map(engineKey));
+    // parents scored on older candles are scored again on the newest ones (those whose engine runs this
+    // generation anyway): a pattern that has stopped working must not go on fathering bots
+    const old = [];
+    for (const [model, I] of this.islands) for (const e of I.elite) if ((e.v ?? 0) < this.dataAt && keys.has(engineKey(e.g))) old.push([model, e]);
+    old.sort((a, b) => (a[1].v ?? 0) - (b[1].v ?? 0) || b[1].score - a[1].score);
+    for (const [model, e] of old.slice(0, RETEST)) out.push({ id: `f${this.nextId++}`, model, style: this.style, g: { ...e.g }, again: e });
     for (const [model, n] of this.shares()) {
       const I = this.islands.get(model);
       for (let k = 0, tries = 0; k < n && tries < n * 6; tries++) {
@@ -112,7 +146,7 @@ export class Breeder {
         if (!keys.has(engineKey(g))) Object.assign(g, structs[Math.floor(r() * structs.length)]);
         // the same pattern is the same bot: its execution is fitted, not drawn
         const key = patternKey(model, g);
-        if (I.seen.has(key)) continue;
+        if (I.seen.has(key) || this.paper.bench.has(key)) continue;
         I.seen.add(key);
         if (I.seen.size > 20_000) I.seen.clear();
         out.push({ id: `f${this.nextId++}`, model, style: this.style, g });
@@ -150,15 +184,19 @@ export class Breeder {
       if (!got) return null;
       for (const b of group) {
         const I = this.islands.get(b.model);
-        I.tried++;
+        if (b.again) {
+          I.elite = I.elite.filter((e) => e !== b.again);
+          I.best = I.elite.length ? I.elite[0].score : -Infinity;
+        } else I.tried++;
         const o = got.get(b.id);
-        const fit = o ? fitPattern(this.datas, o, b.g, b.model, this.style, { costs: this.costs, t0: w.tFrom, t1: tFit, minN: Math.max(5, Math.round(minN * (2 / 3))) }) : null;
+        const fit = o ? fitPattern(this.datas, o, b.g, b.model, this.style, { costs: this.costs, t0: w.tFrom, t1: tFit, minN: Math.max(5, Math.round(minN * (2 / 3))), quick: this.quick }) : null;
         if (!fit) {
           b.score = -Infinity;
           continue;
         }
         b.g = fit.g;
         b.card = fit.card;
+        b.rough = fit.rough;
         const trades = replay(this.datas, o, b.g, b.model, { costs: this.costs, t0: w.tFrom, t1: w.tSplit });
         const is = statsOf(trades, days);
         const val = statsOf(slice(trades, tFit, w.tSplit));
@@ -169,11 +207,13 @@ export class Breeder {
         b.score = sc;
         b.is = is;
         if (Number.isFinite(sc)) {
-          I.elite.push({ g: b.g, score: sc });
+          const pk = patternKey(b.model, b.g);
+          I.elite = I.elite.filter((e) => patternKey(b.model, e.g) !== pk);
+          I.elite.push({ g: b.g, score: sc, v: this.dataAt });
           I.elite.sort((x, y) => y.score - x.score);
           if (I.elite.length > ELITE) I.elite.length = ELITE;
-          I.best = I.elite[0].score;
         }
+        I.best = I.elite.length ? I.elite[0].score : -Infinity;
         if (passesTrained(is, this.style) && valid) {
           ready.push(b);
           occ.set(b.id, o);

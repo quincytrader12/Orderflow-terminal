@@ -24,7 +24,7 @@ import { Engine } from './concepts.mjs';
 import { Bot, MODELS, geneSpace, engineKey, blockedBy } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, manageStep, managed, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD } from './sim.mjs';
+import { FORGE_COSTS, managed, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD } from './sim.mjs';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -274,27 +274,60 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   const riskF = Math.abs(fill - stop);
   if (dir > 0 ? l[y] <= stop : h[y] >= stop) return close(data, y, stop, 'stop', false, o[y], dir, C);
   if (oc.type === 'market' && (dir > 0 ? h[y] >= target * (1 + thr) : l[y] <= target * (1 - thr))) return close(data, y, target, 'target', true, NaN, dir, C);
-  // position management: the same rule as the paper simulator (manageStep)
-  const P = { dir, stop, ...managed(p, fill, stop, target), beDone: false, mo: p.mo ?? 0, ema: fill, peak: 0, locked: false };
+  // position management: the same rule as the paper simulator (sim.mjs manageStep), written out here because
+  // this walk is most of the breeder's work — one object a minute was a sixth of its time
+  const M = managed(p, fill, stop, target);
+  const be = M.be;
+  const lk = M.lk;
+  const lkAt = M.lkAt;
+  const mo = p.mo ?? 0;
+  const moK = 2 / (mo + 1);
+  const long = dir > 0;
+  const tgtPx = long ? target * (1 + thr) : target * (1 - thr);
+  let cur = stop;
+  let peak = 0;
+  let ema = fill;
+  let beDone = false;
+  let locked = false;
   for (let z = y + 1; z < n; z++) {
-    if (dir > 0 ? l[z] <= P.stop : h[z] >= P.stop) {
-      OUT.peak = P.peak;
-      return close(data, z, P.stop, P.locked ? 'profit lock' : P.beDone && P.stop === fill ? 'breakeven' : 'stop', false, o[z], dir, C);
+    const hz = h[z];
+    const lz = l[z];
+    if (long ? lz <= cur : hz >= cur) {
+      OUT.peak = peak;
+      return close(data, z, cur, locked ? 'profit lock' : beDone && cur === fill ? 'breakeven' : 'stop', false, o[z], dir, C);
     }
-    if (dir > 0 ? h[z] >= target * (1 + thr) : l[z] <= target * (1 - thr)) {
-      OUT.peak = Math.max(P.peak, Math.abs(target - fill) / riskF);
+    if (long ? hz >= tgtPx : lz <= tgtPx) {
+      OUT.peak = Math.max(peak, Math.abs(target - fill) / riskF);
       return close(data, z, target, 'target', true, NaN, dir, C);
     }
     if (t[z] + MIN >= until) {
-      OUT.peak = P.peak;
+      OUT.peak = peak;
       return close(data, z, c[z], 'time', false, NaN, dir, C);
     }
-    const m = manageStep(P, fill, riskF, h[z], l[z], c[z]);
-    if (m.exit) {
-      OUT.peak = P.peak;
-      return close(data, z, c[z], 'momentum', false, NaN, dir, C);
+    const fav = (long ? hz - fill : fill - lz) / riskF;
+    const newPeak = fav > peak;
+    if (newPeak) peak = fav;
+    if (mo > 0) {
+      const cz = c[z];
+      ema += moK * (cz - ema);
+      if (peak >= 1 && (cz - ema) * dir < 0 && (cz - fill) * dir > 0) {
+        OUT.peak = peak;
+        return close(data, z, cz, 'momentum', false, NaN, dir, C);
+      }
     }
-    P.stop = m.stop;
+    // the stop only moves when the trade makes a new best
+    if (!newPeak) continue;
+    if (be && !beDone && peak >= be) {
+      beDone = true;
+      if ((fill - cur) * dir > 0) cur = fill;
+    }
+    if (lk > 0 && peak >= lkAt) {
+      const lvl = fill + dir * riskF * peak * (1 - lk);
+      if ((lvl - cur) * dir > 0) {
+        cur = lvl;
+        locked = true;
+      }
+    }
   }
   OUT.kind = 3;
   return OUT;
@@ -653,7 +686,7 @@ function plateauPick(lab, ins, base, axes, minN) {
  * @param spec  the pattern's genes (its execution genes are ignored and replaced)
  * @returns { g, card } or null when the pattern occurred too rarely to judge
  */
-export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS, t0 = -Infinity, t1 = Infinity, minN = 15, lab: shared = null, card = true } = {}) {
+export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS, t0 = -Infinity, t1 = Infinity, minN = 15, lab: shared = null, card = true, quick = null } = {}) {
   if (!occ) return null;
   const sp = geneSpace(model, style);
   // a lab shared between fits (the walk-forward's folds) reuses every trade it already worked out
@@ -690,6 +723,10 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   // A: the stop and the target, on every instance
   let cell = pickST(true);
   if (!cell) return null;
+  // the breeder's quick look: not one of the few hundred brackets makes this pattern pay (or only barely, which is
+  // what the best of hundreds of tries gives on noise) — its hold, conditions and management are not worth fitting
+  const rough = cell.t;
+  if (quick !== null && !(rough > quick)) return null;
   let p = { ...cell.p, raw: false, be: ex.be, lk: ex.lk, lkAt: ex.lkAt, mo: ex.mo };
   // the conditions: a session, a bias, a news filter or no weekends is kept only when the pattern
   // resolves clearly better under it, on enough of its instances
@@ -763,7 +800,7 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   if (!cell) return null;
   p = cell.p;
   const g = { ...spec, pad: p.pad, minStop: p.minStop, tfix: p.tfix, tgt: p.tgt, rr: p.rr, minRR: p.minRR, be: p.be, hold: p.hold, ttl: p.ttl, lk: p.lk ?? 0, lkAt: p.lkAt ?? 2, mo: p.mo ?? 0, ...gates };
-  return { g, tried, card: card ? cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) : null };
+  return { g, tried, rough, card: card ? cardOf(datas, occ, g, model, style, { costs, t0, t1, lab }) : null };
 }
 
 /**

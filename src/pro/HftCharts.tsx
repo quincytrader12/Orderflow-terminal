@@ -1,10 +1,9 @@
 // A deployed bot as a chart window, as a trading terminal lays out eight charts at once:
 // candles on a classic grid with the price scale on the right and the time underneath, a crosshair
 // that reads out each candle, the last price on the scale, every entry, exit and the open position
-// drawn on the candles; an equity pane underneath like an indicator window; and a data panel beside
-// the chart — profit factor, win rate, trades, wins and losses, net, the average trade, t.
-// Every colour is a variable of the terminal's theme: changing the theme repaints the windows.
-// Plain SVG, fed by the desk every three seconds while the window is on screen.
+// drawn on the candles; and underneath, the full width of the chart, the open position with its profit
+// and R:R, then the bot's record. Every colour is a variable of the terminal's theme: changing the theme
+// repaints the windows. Plain SVG, fed by the desk every second while the window is on screen.
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { HftChart } from "../desktop/bridge";
 import { useChartWidth } from "./charts";
@@ -35,6 +34,12 @@ function stopWord(p: NonNullable<HftChart["pos"]>) {
   return "STOP";
 }
 const barName = (ms: number) => (ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000}h` : ms >= 60_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 1000)}s`);
+
+/** the time to the candle's close, as a clock */
+const countdown = (ms: number) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor((s % 3600) / 60))}:${two(s % 60)}` : `${two(Math.floor(s / 60))}:${two(s % 60)}`;
+};
 
 /** a round step for a scale: 1, 2 or 5 × a power of ten */
 function niceStep(range: number, n: number) {
@@ -72,20 +77,25 @@ export function useHftChart(id: string, minutes: number, on: boolean, source?: C
     const get = source;
     if (!get || !on) return;
     let live = true;
-    let busy = false;
+    let asked = 0; // when the request under way went out (0: none)
     const pull = () => {
-      if (busy || (typeof document !== "undefined" && document.hidden)) return;
-      busy = true;
+      // one at a time — but an answer that never comes must not stop the chart for good
+      if ((asked && Date.now() - asked < 8000) || (typeof document !== "undefined" && document.hidden)) return;
+      const mine = (asked = Date.now());
       void get(id, minutes, coin, tf)
         .then((v) => live && setCh(v))
         .catch(() => undefined)
-        .finally(() => (busy = false));
+        .finally(() => {
+          if (asked === mine) asked = 0;
+        });
     };
     pull();
     const t = setInterval(pull, tf ? 1000 : 5000);
+    document.addEventListener("visibilitychange", pull);
     return () => {
       live = false;
       clearInterval(t);
+      document.removeEventListener("visibilitychange", pull);
     };
   }, [id, minutes, on, source, coin, tf]);
   return ch;
@@ -115,10 +125,10 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const [ref, W0] = useChartWidth(420);
   const [hover, setHover] = useState<{ x: number; y: number } | null>(null);
   const W = Math.max(200, W0);
-  const H = height ?? Math.round(Math.min(340, Math.max(150, W * 0.62)));
-  const R = 60; // the price scale on the right
-  const T = 22; // room for the legend
-  const B = 18; // the time scale underneath
+  const H = height ?? Math.round(Math.min(460, Math.max(230, W * 0.62)));
+  const R = 64; // the price scale on the right
+  const T = 26; // room for the legend
+  const B = 20; // the time scale underneath
   const PW = W - R;
   const { bars, ms } = barsOf(ch);
   const ys = [...bars.flatMap((b) => [b[2], b[3]]), ...ch.trades.flatMap((t) => [t.entry, t.exit]), ...(ch.pos ? [ch.pos.entry, ch.pos.stop ?? NaN, ch.pos.target ?? NaN] : []), ...ch.rest.map((r) => r.px)].filter(Number.isFinite);
@@ -155,7 +165,8 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   const tLabel = tStep < 60_000 ? hms : hm;
   const lastBar = bars[bars.length - 1];
   const last = lastBar[4];
-  const ly = Math.min(H - B - 8, Math.max(T + 7, y(last)));
+  const ly = Math.min(H - B - 20, Math.max(T + 9, y(last)));
+  const lastUp = lastBar[4] >= lastBar[1];
   const tri = (cx: number, cy: number, dir: number) => (dir > 0 ? `M${cx},${cy + 3}l-5,8h10z` : `M${cx},${cy - 3}l-5,-8h10z`);
   const openBps = ch.pos ? ((last - ch.pos.entry) / ch.pos.entry) * ch.pos.dir * 1e4 : 0;
   // the crosshair's candle, or the last one
@@ -173,7 +184,10 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
     <div className="hft-chart" ref={ref}>
       <div className="hft-legend">
         <b>{ch.coin}</b>
-        <span className="muted">{barName(ms)}{ch.botTf && ch.tf === ch.botTf ? " · bot TF" : ""}</span>
+        <span className="muted">
+          {barName(ms)}
+          {ch.botTf && ch.tf === ch.botTf ? <em> · bot TF</em> : ""}
+        </span>
         <span>
           O <i>{priceFmt(shown[1])}</i>
         </span>
@@ -194,7 +208,7 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
         {pLines.map((v) => (
           <g key={`p${v}`}>
             <line x1={0} x2={PW} y1={y(v)} y2={y(v)} className="hft-grid" />
-            {Math.abs(y(v) - ly) > 12 && (
+            {(y(v) < ly - 16 || y(v) > ly + 30) && (
               <text x={PW + 6} y={y(v) + 3} className="hft-tick">
                 {priceFmt(v)}
               </text>
@@ -270,11 +284,18 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
         })}
         {ch.pos && <path d={tri(Math.max(0, x(ch.pos.at)), y(ch.pos.entry), ch.pos.dir)} className={ch.pos.dir > 0 ? "hft-f-long" : "hft-f-short"} />}
         {/* the last price across, and its tag on the scale */}
-        <line x1={0} x2={PW} y1={y(last)} y2={y(last)} className="hft-lastline" />
-        <rect x={PW + 1} y={ly - 7.5} width={R - 2} height={15} rx={2} className="hft-tag-bg" />
-        <text x={PW + 6} y={ly + 3.5} className="hft-tag-fg">
-          {priceFmt(last)}
-        </text>
+        <line x1={0} x2={PW} y1={y(last)} y2={y(last)} className={`hft-lastline ${lastUp ? "up" : "down"}`} />
+        <g key={`${last}`} className={`hft-last ${lastUp ? "up" : "down"}`} data-hft-last>
+          <rect x={PW + 1} y={ly - 9} width={R - 2} height={ch.left !== undefined ? 30 : 18} rx={2} />
+          <text x={PW + 6} y={ly + 4} className="px">
+            {priceFmt(last)}
+          </text>
+          {ch.left !== undefined && (
+            <text x={PW + 6} y={ly + 16} className="left">
+              {countdown(ch.left)}
+            </text>
+          )}
+        </g>
         {hover && (
           <g className="hft-cross" pointerEvents="none">
             <line x1={hover.x} x2={hover.x} y1={0} y2={H - B} />
@@ -349,58 +370,134 @@ function EquityPane({ ch }: { ch: HftChart }) {
   );
 }
 
-/** the data panel: profit factor, win rate, trades, wins and losses, net (dollars at the order size), the average trade, t */
+/** the open position under the chart: its profit and its R:R large, and where price is between the stop and the target */
+function PositionStrip({ ch, last }: { ch: HftChart; last: number | null }) {
+  const p = ch.pos;
+  if (!p || last === null) {
+    const rest = ch.rest[0];
+    // between trades: how the last one on this chart ended, in the same place (the window keeps its shape)
+    const t = ch.trades[ch.trades.length - 1];
+    const inR = ch.unit === "R";
+    const won = tone(t ? (inR ? t.r : t.net) : null);
+    return (
+      <div className="hft-now flat" data-hft-position>
+        <div className="hft-now-top">
+          <span className={`hft-now-side ${rest ? "rest" : ""}`}>{rest ? (rest.dir > 0 ? "BUY LIMIT" : "SELL LIMIT") : "FLAT"}</span>
+          <span className="hft-now-at">{rest ? `resting at ${priceFmt(rest.px)}` : "waiting for a setup"}</span>
+        </div>
+        <div className="hft-now-main">
+          <div>
+            <span>Last trade</span>
+            <b className={won}>{!t ? "—" : inR && t.r !== undefined ? money(t.r * (ch.riskUsd ?? 0)) : `${signed(t.net, 1)} bps`}</b>
+          </div>
+          <div>
+            <span>Result</span>
+            <b className={won}>{t && inR && t.r !== undefined ? `${signed(t.r, 2)} R` : "—"}</b>
+          </div>
+          <div>
+            <span>R:R</span>
+            <b>{t?.rr ? `1 : ${f(t.rr, 1)}` : "—"}</b>
+          </div>
+        </div>
+      </div>
+    );
+  }
+  const move = (last - p.entry) * p.dir;
+  // R is measured against the stop the trade opened with (not the moved one)
+  const r0 = Math.abs(p.entry - (p.stop0 ?? p.stop ?? p.entry));
+  const openR = r0 > 0 ? move / r0 : null;
+  const rr = r0 > 0 && p.target !== undefined && Number.isFinite(p.target) ? Math.abs(p.target - p.entry) / r0 : null;
+  const inR = ch.unit === "R" && openR !== null;
+  const cls = tone(move);
+  // the rail: −1 R (or the first stop) on the left, the target on the right
+  const at = (v: number) => `${Math.max(0, Math.min(100, ((v + 1) / ((rr ?? 2) + 1)) * 100))}%`;
+  const kept = r0 > 0 && p.stop !== undefined ? ((p.stop - p.entry) * p.dir) / r0 : -1;
+  return (
+    <div className={`hft-now ${cls}`} data-hft-position>
+      <div className="hft-now-top">
+        <span className={`hft-now-side ${p.dir > 0 ? "long" : "short"}`}>{p.dir > 0 ? "LONG" : "SHORT"}</span>
+        <span className="hft-now-at">at {priceFmt(p.entry)}</span>
+        <span className="grow" />
+        <span className={`hft-now-stop ${p.locked || p.be ? "safe" : ""}`}>{stopWord(p)}</span>
+      </div>
+      <div className="hft-now-main">
+        <div>
+          <span>Open profit</span>
+          <b className={cls}>{inR ? money(openR! * (ch.riskUsd ?? 0)) : `${signed((move / p.entry) * 1e4, 1)} bps`}</b>
+        </div>
+        {inR && (
+          <div>
+            <span>Now</span>
+            <b className={cls}>{signed(openR, 2)} R</b>
+          </div>
+        )}
+        {rr !== null && (
+          <div>
+            <span>R:R</span>
+            <b>1 : {f(rr, 1)}</b>
+          </div>
+        )}
+      </div>
+      {openR !== null && (
+        <div className="hft-rail" title="the first stop · the entry · price now · the target">
+          <i className="hft-rail-zero" style={{ left: at(0) }} />
+          <i className={`hft-rail-fill ${cls}`} style={openR >= 0 ? { left: at(0), right: `calc(100% - ${at(openR)})` } : { left: at(openR), right: `calc(100% - ${at(0)})` }} />
+          {kept > -0.99 && <i className="hft-rail-stop" style={{ left: at(kept) }} />}
+          <i className={`hft-rail-now ${cls}`} style={{ left: at(openR) }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** the bot's record under the chart: the profit and the R:R large, the rest beside them */
 export function RecordPanel({ ch, note }: { ch: HftChart; note?: ReactNode }) {
   const L = ch.life;
-  const usd = (bps: number) => (bps / 1e4) * ch.orderUsd;
   const winW = L.trades ? (L.wins / L.trades) * 100 : 0;
   const inR = ch.unit === "R";
   const sumR = L.sumR ?? 0;
-  const rows: [string, ReactNode, string][] = inR
+  const none = !L.trades;
+  const big: [string, ReactNode, string][] = inR
     ? [
-        ["Profit", money(sumR * (ch.riskUsd ?? 0)), tone(sumR)],
-        ["Net R", signed(sumR, 1), tone(sumR)],
+        ["Profit", none ? "—" : money(sumR * (ch.riskUsd ?? 0)), tone(sumR)],
+        ["Net R", none ? "—" : signed(sumR, 1), tone(sumR)],
         ["Avg R:R", L.avgRR ? `1 : ${f(L.avgRR, 1)}` : "—", ""],
-        ["Avg R", signed(L.avgR, 2), tone(L.avgR)],
-        ["Win rate", pc(L.winRate), L.trades ? (L.winRate >= 0.5 ? "up" : "down") : ""],
-        ["Profit factor", L.pf === Infinity ? "∞" : f(L.pf, 2), L.trades ? (L.pf >= 1 ? "up" : "down") : ""],
-        ["Trades", L.trades.toLocaleString("en-US"), ""],
       ]
     : [
-    ["Profit factor", L.pf === Infinity ? "∞" : f(L.pf, 2), L.trades ? (L.pf >= 1 ? "up" : "down") : ""],
-    ["Win rate", pc(L.winRate), L.trades ? (L.winRate >= 0.5 ? "up" : "down") : ""],
+        ["Net", none ? "—" : money((L.netBps / 1e4) * ch.orderUsd), tone(L.netBps)],
+        ["Avg bps", signed(L.avgNet, 2), tone(L.avgNet)],
+        ["t-stat", tf(L.t), ""],
+      ];
+  const small: [string, ReactNode, string][] = [
+    ["Win rate", pc(L.winRate, 0), none ? "" : L.winRate >= 0.5 ? "up" : "down"],
+    ["Profit factor", L.pf === Infinity ? "∞" : f(L.pf, 2), none ? "" : L.pf >= 1 ? "up" : "down"],
+    ...(inR ? ([["Avg R", signed(L.avgR, 2), tone(L.avgR)]] as [string, ReactNode, string][]) : []),
     ["Trades", L.trades.toLocaleString("en-US"), ""],
-    ["Net", money(usd(L.netBps)), tone(L.netBps)],
-    ["Avg bps", signed(L.avgNet, 2), tone(L.avgNet)],
-    ["t-stat", tf(L.t), ""],
   ];
+  const cell = ([k, v, c]: [string, ReactNode, string]) => (
+    <div key={k}>
+      <span>{k}</span>
+      <b className={c}>{v}</b>
+    </div>
+  );
   return (
-    <div className="hft-side" data-hft-record>
-      <div className="hft-side-rows">
-        {rows.map(([k, v, c]) => (
-          <div key={k}>
-            <span>{k}</span>
-            <b className={c}>{v}</b>
-          </div>
-        ))}
-      </div>
+    <div className="hft-rec" data-hft-record title={inR ? `$${ch.riskUsd ?? 0} risk a trade (1 R), after fees` : `$${ch.orderUsd} a trade, after fees`}>
+      <div className="hft-rec-big">{big.map(cell)}</div>
+      <div className="hft-rec-small">{small.map(cell)}</div>
       <div className="hft-wl" title={`${L.wins} won, ${L.losses} lost`}>
+        <b className="up">{L.wins.toLocaleString("en-US")} won</b>
         <span className="hft-wl-bar">
           <span className="win" style={{ width: `${winW}%` }} />
           <span className="loss" style={{ width: `${L.trades ? 100 - winW : 0}%` }} />
         </span>
-        <span className="hft-wl-n">
-          <b className="up">{L.wins.toLocaleString("en-US")} won</b>
-          <b className="down">{L.losses.toLocaleString("en-US")} lost</b>
-        </span>
+        <b className="down">{L.losses.toLocaleString("en-US")} lost</b>
       </div>
-      <div className="hft-side-foot">{inR ? `$${ch.riskUsd ?? 0} risk a trade (1 R) · after fees` : `$${ch.orderUsd} a trade · after fees`}</div>
       {note}
     </div>
   );
 }
 
-/** the window's body: its toolbar, the candles, the equity pane and the data panel; `overlay` covers the chart (the strategy's details) */
+/** the window's body: its toolbar, the candles the full width, and under them the position and the record; `overlay` covers the chart (the strategy's details) */
 const winName = (m: number) => (m < 60 ? `${m}m` : m < 1440 ? `${m / 60}h` : `${m / 1440}d`);
 
 export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30, 60], start = 15, coins, equity = true, tfs, tf0 }: { id: string; note?: ReactNode; overlay?: ReactNode; source?: ChartSource; windows?: number[]; start?: number; coins?: string[]; /** the equity pane under the candles (off where a bot gets one chart only) */ equity?: boolean; /** candle timeframes (minutes) instead of windows; `tf0` the bot's own, shown first */ tfs?: number[]; tf0?: number | null }) {
@@ -413,14 +510,12 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
   const [coin, setCoin] = useState<string | undefined>(undefined);
   const ch = useHftChart(id, tfNow ? tfNow * 100 : minutes, on, source, coin, tfNow);
   const last = ch?.bars?.length ? ch.bars[ch.bars.length - 1][4] : ch?.prices.length ? ch.prices[ch.prices.length - 1][1] : null;
-  const openBps = ch?.pos && last !== null ? ((last - ch.pos.entry) / ch.pos.entry) * ch.pos.dir * 1e4 : 0;
-  // R is measured against the stop the trade opened with (not the moved one)
-  const r0 = ch?.pos ? Math.abs(ch.pos.entry - (ch.pos.stop0 ?? ch.pos.stop ?? ch.pos.entry)) : 0;
-  const openR = ch?.pos && last !== null && r0 > 0 ? ((last - ch.pos.entry) * ch.pos.dir) / r0 : null;
-  const posRR = ch?.pos && r0 > 0 && ch.pos.target !== undefined && Number.isFinite(ch.pos.target) ? Math.abs(ch.pos.target - ch.pos.entry) / r0 : null;
+  // the feed's pulse: alive while prints keep coming, else how long it has been quiet
+  const quiet = ch?.tickAge ?? null;
+  const pulse = !ch ? "" : quiet === null ? (ch.feed?.state === "open" ? "on" : "off") : quiet < 20_000 ? "live" : quiet < 90_000 ? "on" : "off";
   const coinList = coins ?? ch?.coins ?? [];
   return (
-    <div className="hft-win-body" ref={ref} data-hft-charts>
+    <div className="hft-win-body stacked" ref={ref} data-hft-charts>
       <div className="hft-win-main">
         <div className={`hft-win-tool ${windows.length > 5 ? "many" : ""}`}>
           {tfs
@@ -450,21 +545,25 @@ export function StrategyCharts({ id, note, overlay, source, windows = [5, 15, 30
             </span>
           )}
           <span className="grow" />
-          {ch?.pos ? (
-            <span className={`hft-pos-pill ${openBps >= 0 ? "up" : "down"}`}>
-              {ch.pos.dir > 0 ? "LONG" : "SHORT"} {ch.unit === "R" && openR !== null ? `${money(openR * (ch.riskUsd ?? 0))} · ${signed(openR, 2)} R${posRR ? ` of 1:${f(posRR, 1)}` : ""}` : `${signed(openBps, 1)} bps`}
+          {ch && (
+            <span className={`hft-pulse ${pulse}`} title={ch.feed?.error ?? "Hyperliquid's live trades"} data-hft-pulse>
+              <i />
+              {pulse === "live" ? "LIVE" : quiet !== null && quiet >= 90_000 ? `quiet ${Math.round(quiet / 60_000)}m` : pulse === "on" ? "OPEN" : (ch.feed?.state ?? "off").toUpperCase()}
             </span>
-          ) : ch?.rest.length ? (
-            <span className="hft-pos-pill rest">{ch.rest.length} RESTING</span>
-          ) : (
-            <span className="hft-pos-pill flat">FLAT</span>
           )}
         </div>
-        {ch ? <CandleChart ch={ch} /> : <div className="hft-chart-empty" style={{ height: 160 }}>Loading…</div>}
+        {ch ? <CandleChart ch={ch} /> : <div className="hft-chart-empty" style={{ height: 260 }}>Loading…</div>}
         {ch && equity && <EquityPane ch={ch} />}
         {overlay && <div className="hft-overlay">{overlay}</div>}
       </div>
-      {ch ? <RecordPanel ch={ch} note={note} /> : <div className="hft-side">{note}</div>}
+      {ch ? (
+        <div className="hft-foot">
+          <PositionStrip ch={ch} last={last} />
+          <RecordPanel ch={ch} note={note} />
+        </div>
+      ) : (
+        <div className="hft-foot">{note}</div>
+      )}
     </div>
   );
 }

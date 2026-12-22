@@ -19,7 +19,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendF
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Engine } from './concepts.mjs';
-import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES } from './models.mjs';
+import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES, MIN_STOP } from './models.mjs';
 import { BotSim, lifeOf, statsOf, FORGE_COSTS } from './sim.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
 import { mergeBars, readRows, tailRows, barsFile, pairOf } from './bars.mjs';
@@ -27,6 +27,7 @@ import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
 import { Calendar, refreshCalendar, setNews } from './news.mjs';
 import { patternKey } from './patterns.mjs';
+import { failing, paperScore } from './rank.mjs';
 
 const MIN = 60_000;
 const HOUR = 3_600_000;
@@ -60,8 +61,8 @@ export const FORGE_DEFAULTS = {
   /** charts shown at the top of the desk: the strongest on paper */
   chartsN: 12,
   autoPaper: true,
-  /** at most this many of one model on paper */
-  perModel: 16,
+  /** at most this many of one model on paper (a desk of one idea wins or loses all at once) */
+  perModel: 6,
   costs: { ...FORGE_COSTS },
   /** the live gate */
   gate: { riskUsd: 5, maxUsd: 250, maxOpen: 3, dayLossUsd: 25, postOnly: true },
@@ -91,15 +92,27 @@ export const CONFIRM = {
  * and a paper record that is plainly losing brings that forward.
  */
 export const PAPER_FROM = 'trained';
+/** …but the desk is for bots that also held up on the data they never saw; the others only fill it up to the charts */
+export const PAPER_WANT = 'holdout';
+/** a pattern dropped for its paper record is not tried again, in any variant, for this long */
+export const BENCH_MS = 14 * DAY;
+/** a full desk: a losing bot gives way to a waiting one, at most this many an hour */
+export const SWAP = { trades: 5, perHour: 6 };
+/** a bot waiting this long was tested on data that has gone stale: the breeder has to find it again */
+const CAND_TTL = 7 * DAY;
+/** the correlated coin's minute is waited for this long before a coin's own minute is read without it */
+const PAIR_WAIT = 4000;
+/** a live entry is only sent on a minute that closed this recently (never while catching up on missed ones) */
+const FRESH_MS = 90_000;
 /** a paper record this poor asks for a re-optimisation now rather than at the next 6-hour round */
-export const LOSING = { trades: 25, avgR: -0.1, t: -1.5 };
+export const LOSING = { trades: 12, avgR: -0.08, t: -1 };
 /**
  * The cycle a losing bot goes through: its losing trades are reviewed for where they cluster (a direction,
  * a session, a coin); the lesson is tested on history and held-out data and taken only if it holds there;
  * with no lesson that holds, it is re-optimised. Then it is on probation: `trades` more paper trades (or
  * `days`), and if it is still losing it is dropped and the strongest bot waiting takes its place.
  */
-export const CYCLE = { trades: 15, days: 5, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
+export const CYCLE = { trades: 8, days: 2, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
 /** training while running: a closed trade that had run `peak` R and kept under `keep` of it re-fits the exits (at most once per `gapMs`) */
 /** two bots whose last this many paper trades are the same (coin, time, side) are one bot twice */
 export const DUP_TRADES = 5;
@@ -205,11 +218,21 @@ export class ForgeDesk {
     }
     // v3: the Forge comes first — a whole core unless you chose a slower pace yourself
     if ((s.cfgV ?? 1) < 3 && s.cfg && this.cfg.pace === 'balanced') this.cfg.pace = 'full';
+    // v4: no more than a few bots a model (your own number stays)
+    if ((s.cfgV ?? 1) < 4 && s.cfg && this.cfg.perModel === 16) this.cfg.perModel = FORGE_DEFAULTS.perModel;
     this.dropped = s.dropped ?? {};
+    /** patterns that failed on paper: key → { until, why } */
+    this.bench = s.bench ?? {};
+    this.swaps = [];
+    /** every model's paper trades so far (kept when its bots go): what the breeder weighs its islands by */
+    this.modelLife = s.modelLife ?? this.countModels(s);
+    /** the exchange's clock against this computer's: the newest prints say what time it is there */
+    this.skew = { now: NaN, prev: NaN, at: 0 };
     this.cands = s.cands ?? [];
     this.deployed = s.deployed ?? [];
     this.records = s.records ?? {};
     this.states = s.states ?? {};
+    if ((s.cfgV ?? 1) < 5) this.widenStops();
     this.offers = s.offers ?? {};
     this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
     this.dailySent = s.dailySent ?? '';
@@ -253,6 +276,19 @@ export class ForgeDesk {
     this.bootAt = this.now();
   }
 
+  /** the models' paper record from the saved bots' records (the first start after the update) */
+  countModels(s) {
+    const out = {};
+    for (const d of s.deployed ?? []) {
+      const T = s.records?.[d.id]?.tot;
+      if (!T?.n) continue;
+      const m = (out[d.model] ??= { n: 0, r: 0 });
+      m.n += T.n;
+      m.r += T.r;
+    }
+    return out;
+  }
+
   // ----- state on disk
 
   load() {
@@ -277,9 +313,11 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 3,
+        cfgV: 5,
         cfg: this.cfg,
         dropped: this.dropped,
+        bench: this.bench,
+        modelLife: this.modelLife,
         cands: this.cands,
         deployed: this.deployed,
         records: this.records,
@@ -331,7 +369,7 @@ export class ForgeDesk {
       this.timers.push(t);
     };
     // minutes close on the clock even when no trade comes
-    every(2000, () => this.closeMinutes());
+    every(1000, () => this.closeMinutes());
     // the live minutes corrected to Hyperliquid's own 1-minute candles (a missed print leaves a wrong high or low)
     every(2 * MIN, () => this.reconcile());
     // the live positions
@@ -355,6 +393,9 @@ export class ForgeDesk {
     this.stopped = true;
     clearTimeout(this.attachTimer);
     this.attachTimer = null;
+    clearTimeout(this.drainTimer);
+    this.drainTimer = null;
+    clearTimeout(this.tellTimer);
     for (const t of this.timers) clearInterval(t);
     this.timers = [];
     for (const coin of this.feeds.keys()) this.ccxt.unsubscribe?.(`forge:${coin}`);
@@ -386,8 +427,22 @@ export class ForgeDesk {
 
   // ----- the breeder thread
 
+  /** what paper taught, for the breeder: the patterns that failed, and how each model's bots did there */
+  paperNews() {
+    const models = {};
+    for (const [id, m] of Object.entries(this.modelLife)) if (m.n) models[id] = { n: m.n, r: +m.r.toFixed(2) };
+    return { bench: Object.keys(this.bench), models };
+  }
+
+  tellBreeder() {
+    clearTimeout(this.tellTimer);
+    this.tellTimer = setTimeout(() => this.worker?.postMessage({ type: 'config', cfg: { paper: this.paperNews() } }), 2000);
+    this.tellTimer.unref?.();
+  }
+
   workerCfg() {
     return {
+      paper: this.paperNews(),
       dir: this.barsDir,
       calendar: this.calFile,
       basket: Object.fromEntries((this.cfg.styles ?? []).map((s) => [s, this.cfg.basket[s] ?? []])),
@@ -576,6 +631,25 @@ export class ForgeDesk {
     return entry;
   }
 
+  /**
+   * v5: bots fitted before the wider stops. On paper: their smallest stop goes up to today's and they are
+   * re-fitted next; found but not on paper: dropped (their test was of the tight stop — the breeder re-fits
+   * their patterns). A live bot keeps its rules until its own re-fit.
+   */
+  widenStops() {
+    const tight = (g) => (g?.minStop ?? MIN_STOP) < MIN_STOP;
+    this.cands = this.cands.filter((c) => !tight(c.g));
+    for (const d of this.deployed) {
+      if (d.mode === 'live' || !tight(d.g)) continue;
+      const old = d.g;
+      d.g = { ...old, minStop: MIN_STOP };
+      d.key = this.keyOf(d.model, d.g);
+      (d.params ??= []).push({ at: this.now(), g: d.g, why: 'wider stops: fees were too large a share of the risk', from: changes(old, d.g) });
+      d.retunedAt = 0;
+      d.reoptWhy = 'wider stops';
+    }
+  }
+
   /** the queue the Optimisation desk shows: the bots due a re-fit, in the order they will be served */
   optQueue() {
     const now = this.now();
@@ -602,7 +676,9 @@ export class ForgeDesk {
     if (!d) throw new Error('not on paper');
     if (d.mode === 'live') throw new Error('it is live — put it back on paper first');
     this.dropped[d.key] = this.now();
+    this.bench[patternKey(d.model, d.g)] = { until: this.now() + BENCH_MS, why: 'rejected by you' };
     this.undeploy(id, 'rejected by you on the Optimisation desk');
+    this.tellBreeder();
   }
 
   // ----- candidates and the roster on paper
@@ -644,26 +720,101 @@ export class ForgeDesk {
     if (this.cands.length > 300) this.cands.length = 300;
   }
 
-  /** the paper desk: every bot that passed parameter optimisation, strongest first, until the desk is full */
+  /** the bots waiting that may go on paper now, strongest first */
+  waitingBots() {
+    const now = this.now();
+    for (const [k, at] of Object.entries(this.dropped)) if (now - at > DROP_MS) delete this.dropped[k];
+    for (const [k, x] of Object.entries(this.bench)) if (now > x.until) delete this.bench[k];
+    this.cands = this.cands.filter((c) => !(now - c.at >= CAND_TTL));
+    const on = new Set(this.deployed.map((d) => d.key));
+    const pats = new Set(this.deployed.map((d) => patternKey(d.model, d.g)));
+    const ok = [];
+    for (const c of this.cands) {
+      const pk = patternKey(c.model, c.g);
+      if (stageAt(c.stage) < stageAt(PAPER_FROM) || on.has(c.key) || pats.has(pk) || this.bench[pk]) continue;
+      // dropped for failing re-optimisation: back only if the breeder found it again since
+      if (this.dropped[c.key] && !(c.at > this.dropped[c.key])) continue;
+      ok.push(c);
+    }
+    return ok;
+  }
+
+  /**
+   * The paper desk: the strongest bots waiting, until it is full. Those that held up on data they never saw
+   * come first; one that did not only takes a place while the desk has fewer bots than charts.
+   */
   roster() {
     this.dedupe();
     if (!this.cfg.autoPaper) return;
-    const N = this.cfg.paperN;
-    const on = new Set(this.deployed.map((d) => d.key));
-    const pats = new Set(this.deployed.map((d) => patternKey(d.model, d.g)));
     const per = (m) => this.deployed.filter((d) => d.model === m).length;
-    const now = this.now();
-    for (const [k, at] of Object.entries(this.dropped)) if (now - at > DROP_MS) delete this.dropped[k];
-    for (const c of this.cands) {
-      if (this.deployed.length >= N) break;
-      if (stageAt(c.stage) < stageAt(PAPER_FROM) || on.has(c.key) || pats.has(patternKey(c.model, c.g))) continue;
-      // dropped for failing re-optimisation: back only if the breeder found it again since
-      if (this.dropped[c.key] && !(c.at > this.dropped[c.key])) continue;
-      if (per(c.model) >= this.cfg.perModel) continue;
-      this.deploy(c, 'auto');
-      on.add(c.key);
-      pats.add(patternKey(c.model, c.g));
+    const wait = this.waitingBots();
+    for (const want of [PAPER_WANT, PAPER_FROM]) {
+      const N = want === PAPER_WANT ? this.cfg.paperN : Math.min(this.cfg.paperN, this.cfg.chartsN);
+      const pats = new Set(this.deployed.map((d) => patternKey(d.model, d.g)));
+      for (const c of wait) {
+        if (this.deployed.length >= N) break;
+        const pk = patternKey(c.model, c.g);
+        if (stageAt(c.stage) < stageAt(want) || pats.has(pk) || per(c.model) >= this.cfg.perModel) continue;
+        this.deploy(c, 'auto');
+        pats.add(pk);
+      }
     }
+  }
+
+  /** the desk's own choice to let a bot go: never a pinned or a live one, nor one with a real position */
+  mayDrop(d) {
+    return !d.pinned && d.mode !== 'live' && d.on !== false && ![...this.live.pos.values()].some((p) => p.id === d.id && p.state !== 'done');
+  }
+
+  /**
+   * The rotation, every minute: a bot whose paper record already says no (rank.mjs) goes at once, and on a full
+   * desk a bot that is losing gives way to a waiting one that held up on unseen data. What goes is benched as a
+   * pattern, so it does not come straight back in another variant.
+   */
+  rotate(now = this.now()) {
+    if (!this.cfg.autoPaper) return;
+    let out = 0;
+    for (const d of [...this.deployed]) {
+      if (out >= 12) break;
+      if (!this.mayDrop(d)) continue;
+      const from = Math.max(d.at ?? 0, d.lessonAt ?? 0);
+      const tr = this.tradesSince(d, from);
+      const why = failing(tr, d.report, (d.mins ?? 0) / 1440);
+      if (!why || d.cycle?.state === 'learning') continue;
+      // one chance to learn, when its losses clearly come from one direction, session or coin (cycle() asks)
+      if (!d.lessonTried && this.worker && isLosing(rStats(tr)) && lessonFrom(tr, d)) continue;
+      this.benchBot(d, why);
+      out++;
+    }
+    if (out) return this.roster();
+    if (this.deployed.length < this.cfg.paperN) return;
+    this.swaps = this.swaps.filter((t) => now - t < HOUR);
+    if (this.swaps.length >= SWAP.perHour) return;
+    const wait = this.waitingBots().filter((c) => stageAt(c.stage) >= stageAt(PAPER_WANT));
+    if (!wait.length) return;
+    const weak = this.deployed
+      .filter((d) => this.mayDrop(d) && !d.confirmed && !['probation', 'learning', 'reopt'].includes(d.cycle?.state))
+      .filter((d) => {
+        const life = this.lifeOf(d);
+        return life.trades >= SWAP.trades && !(life.sumR > 0);
+      })
+      .sort((a, b) => this.strength(a) - this.strength(b))[0];
+    if (!weak) return;
+    const per = (m) => this.deployed.filter((d) => d !== weak && d.model === m).length;
+    const next = wait.find((c) => per(c.model) < this.cfg.perModel);
+    if (!next) return;
+    this.swaps.push(now);
+    const life = this.lifeOf(weak);
+    this.benchBot(weak, `${fmtR(life.sumR)} R after ${life.trades} trades`, next.name);
+    this.roster();
+  }
+
+  /** off the desk for its paper record, its pattern benched; the breeder is told */
+  benchBot(d, why, next = null) {
+    this.dropped[d.key] = this.now();
+    this.bench[patternKey(d.model, d.g)] = { until: this.now() + BENCH_MS, why };
+    this.undeploy(d.id, `dropped — ${why}${next ? `; ${next} takes its place` : ''}`);
+    this.tellBreeder();
   }
 
   /**
@@ -689,12 +840,9 @@ export class ForgeDesk {
     }
   }
 
-  /** a deployed bot's strength: its test, adjusted by what its paper record has shown */
+  /** a deployed bot's place on the desk: its paper record first (rank.mjs) */
   strength(d) {
-    const base = rankScore(d);
-    const life = this.lifeOf(d);
-    if (life.trades < 10) return base;
-    return base + Math.max(-6, Math.min(6, (Number.isFinite(life.t) ? life.t : 0) * 1.5));
+    return paperScore(d, this.lifeOf(d));
   }
 
   deploy(c, by = 'you') {
@@ -899,7 +1047,7 @@ export class ForgeDesk {
   /** a closed minute of a coin: every bot's paper fills, then the engines, then the bots' decisions */
   onMinute(coin, b) {
     // a live position's momentum exit reads closed minutes
-    this.live.minute?.(coin, b.c);
+    if (this.exNow() - (b.t + MIN) < FRESH_MS) this.live.minute?.(coin, b.c);
     for (const d of this.deployed) {
       if (d.on === false) continue;
       const r = this.run.get(d.id);
@@ -925,7 +1073,7 @@ export class ForgeDesk {
         const ord = r.bots.get(coin).decide(E.e);
         if (!ord) continue;
         sim.place(ord, b.t);
-        if (d.mode === 'live') void this.liveEntry(d, coin, ord);
+        if (d.mode === 'live' && this.exNow() - (b.t + MIN) < FRESH_MS) void this.liveEntry(d, coin, ord);
       }
     }
   }
@@ -936,6 +1084,10 @@ export class ForgeDesk {
     rec.trades.push(t);
     if (rec.trades.length > TRADES_KEEP) rec.trades.splice(0, rec.trades.length - TRADES_KEEP);
     const T = (rec.tot ??= { n: 0, wins: 0, net: 0, r: 0, rss: 0, up: 0, dn: 0 });
+    // a model's record fades with every new trade (about the last 200 count)
+    const M = (this.modelLife[d.model] ??= { n: 0, r: 0 });
+    M.n = M.n * 0.995 + 1;
+    M.r = M.r * 0.995 + tr.r;
     T.n++;
     if (tr.net > 0) T.wins++;
     T.net += tr.net;
@@ -993,7 +1145,7 @@ export class ForgeDesk {
   }
 
   openFeed(coin) {
-    const f = { coin, cur: null, last: NaN, lastT: lastRowTime(barsFile(this.barsDir, coin)), done: [], byT: new Map(), state: 'connecting', error: null, unsaved: [] };
+    const f = { coin, cur: null, last: NaN, lastT: lastRowTime(barsFile(this.barsDir, coin)), done: [], byT: new Map(), wait: [], hold: null, state: 'connecting', error: null, unsaved: [] };
     this.feeds.set(coin, f);
     try {
       this.ccxt.subscribe(
@@ -1016,6 +1168,9 @@ export class ForgeDesk {
 
   onTick(f, t, p, q) {
     if (!(p > 0) || !(t > 0)) return;
+    this.seeClock(t);
+    f.last = p;
+    f.tickAt = this.now();
     const m = Math.floor(t / MIN) * MIN;
     if (f.cur && m > f.cur.t) this.closeMinute(f);
     if (m <= f.lastT) return;
@@ -1024,49 +1179,122 @@ export class ForgeDesk {
     if (p < f.cur.l) f.cur.l = p;
     f.cur.c = p;
     f.cur.v += q ?? 0;
-    f.last = p;
   }
 
-  /** minutes close on the clock (a quiet minute is a flat one at the last price) */
-  closeMinutes() {
+  /**
+   * Minutes are the exchange's: with this computer's clock a few seconds ahead they closed early (their last
+   * prints lost, every bot's entry off its test), behind and they closed late. The prints carry the exchange's
+   * time, so the furthest ahead of them over the last minute or two is its clock (less the line's delay).
+   */
+  seeClock(t) {
     const now = this.now();
+    const k = this.skew;
+    const d = t - now;
+    if (now - k.at > MIN || now < k.at) {
+      k.prev = now - k.at < 3 * MIN ? k.now : NaN;
+      k.now = d;
+      k.at = now;
+    } else if (!(k.now >= d)) k.now = d;
+  }
+
+  /** the exchange's time now */
+  exNow() {
+    const { now, prev } = this.skew;
+    const d = Number.isFinite(prev) ? Math.max(now, prev) : now;
+    return this.now() + (Number.isFinite(d) && Math.abs(d) < 10 * MIN ? d : 0);
+  }
+
+  /** minutes close on the exchange's clock (a quiet minute is a flat one at the last price) */
+  closeMinutes() {
+    const now = this.exNow();
     for (const f of this.feeds.values()) {
       if (f.cur && now >= f.cur.t + MIN + 1500) this.closeMinute(f);
       // quiet: no trade in a whole minute while the feed is open — a flat minute
-      else if (!f.cur && f.state === 'open' && f.lastT > 0 && f.last > 0 && now >= f.lastT + 2 * MIN + 1500 && now - f.lastT < 10 * MIN) {
+      else if (!f.cur && !f.hold && f.state === 'open' && f.lastT > 0 && f.last > 0 && now >= f.lastT + 2 * MIN + 1500 && now - f.lastT < 10 * MIN) {
         const t = f.lastT + MIN;
         this.pushDone(f, { t, o: f.last, h: f.last, l: f.last, c: f.last, v: 0 });
       }
     }
+    this.drain();
   }
 
   closeMinute(f) {
     const b = f.cur;
     f.cur = null;
     if (!b || b.t <= f.lastT) return;
-    // a gap of more than a couple of minutes: filled from Hyperliquid's candles (topUp), not invented
-    if (f.lastT > 0 && b.t - f.lastT > 3 * MIN && b.t - f.lastT < 3 * HOUR) void this.fillGap(f.coin, f.lastT, b.t);
-    else if (f.lastT > 0) for (let t = f.lastT + MIN; t < b.t; t += MIN) this.pushDone(f, { t, o: b.o, h: b.o, l: b.o, c: b.o, v: 0 });
+    // waiting for the minutes before it
+    if (f.hold) return void f.hold.push(b);
+    // a gap of more than a couple of minutes (the line was down, the computer slept): filled from Hyperliquid's own
+    // candles first, in order, and only then this minute — not invented, and not left as a hole in the engines
+    if (f.lastT > 0 && b.t - f.lastT > 3 * MIN && typeof this.ccxt.ohlcv === 'function') {
+      f.hold = [b];
+      void this.fillGap(f, f.lastT, b.t);
+      return;
+    }
+    if (f.lastT > 0) for (let t = f.lastT + MIN; t < b.t; t += MIN) this.pushDone(f, { t, o: b.o, h: b.o, l: b.o, c: b.o, v: 0 });
     this.pushDone(f, b);
   }
 
   pushDone(f, b) {
     if (b.t <= f.lastT) return;
     f.lastT = b.t;
-    f.last = b.c;
+    if (!f.cur) f.last = b.c;
     f.done.push(b);
     f.byT.set(b.t, b);
     f.unsaved.push(b);
-    if (f.done.length > 3000) {
+    if (f.done.length > 6000) {
       const x = f.done.shift();
       f.byT.delete(x.t);
     }
-    // the pair's minute first, so a coin's SMT read sees it: pairs are fed before the coins that need them
+    f.wait.push({ b, at: this.now() });
+    this.drain();
+  }
+
+  /**
+   * The closed minutes handed to the bots, in order. A coin's minute waits a moment for the same minute of its
+   * correlated coin: the SMT bots compare the two, and read without it they missed a third of the trades their
+   * test took. A long catch-up runs in short slices, so the app stays responsive.
+   */
+  drain() {
+    if (this.draining || this.drainTimer) return;
+    this.draining = true;
+    const until = performance.now() + 12;
+    let left = 0;
+    for (const f of this.feeds.values()) left += f.wait.length;
+    const sliced = left > 240;
     try {
-      this.onMinute(f.coin, b);
-    } catch (err) {
-      this.log('warn', `Forge minute on ${f.coin} failed`, err);
+      for (let moved = true; moved; ) {
+        moved = false;
+        for (const f of this.feeds.values()) {
+          if (!f.wait.length || !this.pairReady(f, f.wait[0])) continue;
+          const { b } = f.wait.shift();
+          moved = true;
+          try {
+            this.onMinute(f.coin, b);
+          } catch (err) {
+            this.log('warn', `Forge minute on ${f.coin} failed`, err);
+          }
+        }
+        if (moved && sliced && performance.now() >= until) {
+          this.drainTimer = setTimeout(() => {
+            this.drainTimer = null;
+            this.drain();
+          }, 8);
+          this.drainTimer.unref?.();
+          return;
+        }
+      }
+    } finally {
+      this.draining = false;
     }
+  }
+
+  /** the correlated coin's minute has arrived, or is not coming */
+  pairReady(f, { b, at }) {
+    const p = this.feeds.get(pairOf(f.coin));
+    if (!p || p === f || p.lastT >= b.t || p.state !== 'open') return true;
+    const old = this.exNow() - b.t > 4 * MIN;
+    return this.now() - at >= (old ? MIN : PAIR_WAIT);
   }
 
   /**
@@ -1120,14 +1348,18 @@ export class ForgeDesk {
     return out;
   }
 
-  async fillGap(coin, from, to) {
+  /** the minutes between `from` and `to` from Hyperliquid, then the ones held back behind them */
+  async fillGap(f, from, to) {
     try {
-      const rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(coin), '1m', Math.min(5000, Math.ceil((to - from) / MIN) + 5));
-      const f = this.feeds.get(coin);
-      if (!f) return;
-      for (const r of rows) if (r.time > f.lastT && r.time < to) this.pushDone(f, { t: r.time, o: r.open, h: r.high, l: r.low, c: r.close, v: r.volume });
+      const rows = await this.ccxt.ohlcv('hyperliquid', hlSymbol(f.coin), '1m', Math.min(5000, Math.ceil((to - from) / MIN) + 5));
+      if (this.feeds.get(f.coin) !== f) return;
+      for (const r of rows ?? []) if (r.time > f.lastT && r.time < to && r.high >= r.low && r.close > 0) this.pushDone(f, { t: r.time, o: r.open, h: r.high, l: r.low, c: r.close, v: r.volume });
     } catch (err) {
-      this.say(`${coin}: a gap in the live minutes could not be filled (${err?.message ?? err})`, 'warn');
+      this.say(`${f.coin}: a gap in the live minutes could not be filled (${err?.message ?? err})`, 'warn');
+    } finally {
+      const held = f.hold ?? [];
+      f.hold = null;
+      for (const b of held) this.pushDone(f, b);
     }
   }
 
@@ -1301,6 +1533,9 @@ export class ForgeDesk {
       }
     }
     this.finalChores(now);
+    // the minutes each bot was really running here: the app's time off is not held against it
+    for (const d of this.deployed) if (d.on !== false && d.coins.some((c) => this.feeds.get(c)?.state === 'open')) d.mins = (d.mins ?? 0) + 1;
+    this.rotate(now);
     for (const d of [...this.deployed]) {
       const life = this.lifeOf(d);
       this.cycle(d, now);
@@ -1418,7 +1653,7 @@ export class ForgeDesk {
     if (c?.state === 'probation') {
       const tr = this.tradesSince(d, c.from);
       const s = rStats(tr);
-      const days = (now - c.from) / DAY;
+      const days = Number.isFinite(c.mins) ? ((d.mins ?? 0) - c.mins) / 1440 : (now - c.from) / DAY;
       if (tr.length >= CYCLE.trades || (days >= CYCLE.days && tr.length >= 5)) {
         if (s.avgR < 0) return this.cull(d, `still losing after it ${c.how} (${tr.length} trades at ${fmtR(s.avgR)} R a trade since)`);
         d.cycle = { state: 'ok', from: now, passed: c.how };
@@ -1432,11 +1667,12 @@ export class ForgeDesk {
     // losing since its last cycle (or since it went on paper)
     const tr = this.tradesSince(d, c?.from ?? 0);
     const s = rStats(tr);
-    if (!(tr.length >= LOSING.trades && s.avgR < LOSING.avgR && s.t < LOSING.t)) return;
+    if (!isLosing(s)) return;
     const why = `its paper record is losing (${tr.length} trades at ${fmtR(s.avgR)} R a trade)`;
     const lesson = lessonFrom(tr, d);
     if (lesson && this.ask('learn', d, { lesson })) {
       d.cycle = { state: 'learning', at: now, why, lesson };
+      d.lessonTried = now;
       this.say(`${d.name} is losing — reviewing its losses: ${lesson.words}`);
       return;
     }
@@ -1447,15 +1683,14 @@ export class ForgeDesk {
 
   /** on paper with a fresh record to prove itself */
   probation(d, why, how) {
-    d.cycle = { state: 'probation', from: this.now(), why, how };
+    d.cycle = { state: 'probation', from: this.now(), mins: d.mins ?? 0, why, how };
     this.save();
   }
 
   /** dropped for good from this cycle: its slot goes to the strongest bot waiting */
   cull(d, why) {
-    if ([...this.live.pos.values()].some((p) => p.id === d.id && p.state !== 'done')) return;
-    this.dropped[d.key] = this.now();
-    this.undeploy(d.id, `dropped — ${why}; the strongest bot waiting takes its place`);
+    if (!this.mayDrop(d)) return;
+    this.benchBot(d, why, 'the strongest bot waiting');
     this.roster();
   }
 
@@ -1847,7 +2082,7 @@ export class ForgeDesk {
   chart(id, minutes = 240, coin = null, tf = 0) {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) throw new Error('not on paper');
-    const clock = this.now();
+    const clock = this.exNow();
     const tfMin = CHART_TFS.includes(tf) ? tf : 0;
     const barMs = tfMin ? tfMin * MIN : Math.max(MIN, Math.ceil((Math.max(5, Math.min(2880, minutes)) * MIN) / 90 / MIN) * MIN);
     const cur0 = Math.floor(clock / barMs) * barMs;
@@ -1897,6 +2132,8 @@ export class ForgeDesk {
       bars,
       barMs,
       feed: f ? { state: f.state, error: f.error } : { state: 'off', error: null },
+      ...(tfMin ? { left: now - clock } : {}),
+      tickAge: f?.tickAt ? this.now() - f.tickAt : null,
       prices: m1.map((b) => [b.t + MIN, b.c]),
       trades,
       pos,
@@ -1965,7 +2202,7 @@ export class ForgeDesk {
       armed: this.armed,
       hasKey: !!this.secretOf(),
       deployed: deployed.sort((a, b) => b.score - a.score),
-      cands: this.cands.slice(0, 120).map((c) => ({ id: c.id, name: c.name, model: c.model, modelName: MODELS[c.model]?.title ?? c.model, style: c.style, stage: c.stage, test: c.report, found: c.found, words: describe(c.model, c.g).words, score: c.score, onPaper: this.deployed.some((d) => d.key === c.key), dropped: this.dropped[c.key] && !(c.at > this.dropped[c.key]) ? this.dropped[c.key] : null, coins: c.coins })),
+      cands: this.cands.slice(0, 120).map((c) => ({ id: c.id, name: c.name, model: c.model, modelName: MODELS[c.model]?.title ?? c.model, style: c.style, stage: c.stage, test: c.report, found: c.found, words: describe(c.model, c.g).words, score: c.score, onPaper: this.deployed.some((d) => d.key === c.key), dropped: this.bench[patternKey(c.model, c.g)] ? this.bench[patternKey(c.model, c.g)].until - BENCH_MS : this.dropped[c.key] && !(c.at > this.dropped[c.key]) ? this.dropped[c.key] : null, coins: c.coins })),
       breeder: { on: !!this.worker, note: this.workerNote, pace: this.workerPace ?? this.cfg.pace, paused: this.pausedBy ?? null, heap: this.workerHeap, stats: this.stats, islands: this.summary },
       feeds: Object.fromEntries([...this.feeds.entries()].map(([c, f]) => [c, { state: f.state, error: f.error, last: f.last, lastT: f.lastT }])),
       history: { busy: this.history.busy, coins: this.history.coins },
@@ -2036,6 +2273,9 @@ export function rStats(tr) {
   const sd = Math.sqrt(tr.reduce((a, x) => a + (x.r - avg) ** 2, 0) / Math.max(1, n - 1));
   return { n, avgR: avg, t: sd > 0 ? (avg / sd) * Math.sqrt(n) : avg > 0 ? Infinity : avg < 0 ? -Infinity : 0 };
 }
+
+/** a record poor enough to act on */
+const isLosing = (s) => s.n >= LOSING.trades && s.avgR < LOSING.avgR && s.t < LOSING.t;
 
 const SESS_WORD = { asia: 'Asia', london: 'London', ny: 'New York', late: 'the late session' };
 /**

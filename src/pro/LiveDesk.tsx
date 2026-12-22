@@ -110,23 +110,47 @@ function useLiveAccount() {
       .catch(() => undefined);
   }, []);
   useEffect(reload, [reload]);
+  const [loading, setLoading] = useState(false);
   useEffect(() => {
     if (!key || !desktop?.ccxt) return setAcct(null);
     let live = true;
-    const pull = () =>
-      void desktop!.ccxt
+    let fails = 0;
+    let got = false;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const show = (a: AccountSnapshot) => {
+      got = true;
+      setAcct(a);
+    };
+    // the last good read is on screen at once; the exchange's answer replaces it when it comes
+    void desktop.ccxt.accountNow?.(key).then((a) => live && a && !got && show(a)).catch(() => undefined);
+    setLoading(true);
+    const pull = () => {
+      if (typeof document !== "undefined" && document.hidden) return void (t = setTimeout(pull, 5000));
+      desktop!.ccxt
         .account(key)
         .then((a) => {
           if (!live) return;
-          setAcct(a);
-          setErr("");
+          fails = 0;
+          show(a);
+          setErr(Object.values(a.errors ?? {})[0] ?? "");
         })
-        .catch((e) => live && setErr(String(e?.message ?? e)));
+        .catch((e) => {
+          if (!live) return;
+          // a slow line is tried again quietly; said only when it goes on, or when the exchange refused the key
+          fails++;
+          const m = String(e?.message ?? e);
+          if (fails >= 4 || !/timed? ?out|did not answer|fetch failed|network|socket|ECONN|ENOTFOUND/i.test(m)) setErr(m);
+        })
+        .finally(() => {
+          if (!live) return;
+          setLoading(fails > 0 && fails < 4 && !got);
+          t = setTimeout(pull, fails ? Math.min(20_000, 2000 * fails) : 20_000);
+        });
+    };
     pull();
-    const t = setInterval(pull, 20_000);
     return () => {
       live = false;
-      clearInterval(t);
+      clearTimeout(t);
     };
   }, [key]);
   const choose = (id: string | null) =>
@@ -134,7 +158,7 @@ function useLiveAccount() {
       ?.setKey(id)
       .then((k) => setKey(k))
       .catch((e) => setErr(String(e?.message ?? e)));
-  return { key, keys, acct, err, choose, reload };
+  return { key, keys, acct, err, loading, choose, reload };
 }
 
 export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
@@ -160,10 +184,12 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
     if (!api) return;
     let live = true;
     const pull = () => void api.state().then((s) => live && setOldSwarm(!!s?.running)).catch(() => undefined);
-    pull();
-    const t = setInterval(pull, 15_000);
+    // (its whole state is read for one word: once after the desk is up, then seldom)
+    const first = setTimeout(pull, 2500);
+    const t = setInterval(pull, 60_000);
     return () => {
       live = false;
+      clearTimeout(first);
       clearInterval(t);
     };
   }, []);
@@ -274,7 +300,7 @@ export function LiveDesk({ inWindow = false }: { inWindow?: boolean } = {}) {
 
       <div className="hft-gauntlet" data-live-stats>
         <div className="hft-pipe">
-          <Stat k="Account equity" v={usd(equity, false)} />
+          <Stat k="Account equity" v={usd(equity, false)} sub={acct.acct?.stale ? `as of ${clock(acct.acct.stale)}` : acct.loading ? "loading…" : undefined} />
           <Stat k="Open P&L" v={usd(upnl)} cls={tone(upnl)} />
           <Stat k="Today" v={usd(dayUsd)} cls={tone(dayUsd)} sub={`${dayRows.length} trades`} />
           <Stat k="Net since live" v={usd(allUsd)} cls={tone(allUsd)} sub={`${trades.length} trades`} />

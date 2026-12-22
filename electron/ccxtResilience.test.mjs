@@ -238,3 +238,118 @@ describe('one market list and one connection, not one per feed (v2.11.1: the lag
     for (const sid of ['x', 'y', 'z']) svc.unsubscribe(sid);
   });
 });
+
+describe('the live account on a slow line', () => {
+  const timeout = () => Object.assign(new Error('hyperliquid POST https://api.hyperliquid.xyz/info request timed out (30000 ms)'), { constructor: { name: 'RequestTimeout' } });
+  /** a pretend Hyperliquid: `net` says what each read does, call by call */
+  function desk(net = {}) {
+    const calls = { markets: 0, balance: 0, positions: 0, orders: 0 };
+    class Hl {
+      constructor() {
+        this.id = 'hyperliquid';
+        this.name = 'Hyperliquid';
+        this.options = {};
+        this.has = { fetchPositions: true, fetchOpenOrders: true, fetchMyTrades: true, watchTrades: true };
+      }
+      setMarkets(m) {
+        this.markets = m;
+      }
+      async loadMarkets() {
+        calls.markets++;
+        return (this.markets = MARKETS);
+      }
+      ethGetAddressFromPrivateKey() {
+        return 'agent';
+      }
+      async fetchBalance() {
+        if (net.balance?.(++calls.balance)) throw timeout();
+        return { total: { USDC: 100 }, free: {}, used: {} };
+      }
+      async fetchPositions() {
+        if (net.positions?.(++calls.positions)) throw timeout();
+        return [];
+      }
+      async fetchOpenOrders() {
+        calls.orders++;
+        return [];
+      }
+      async close() {}
+    }
+    const svc = new CcxtService({ list: () => [], reveal: () => ({ kind: 'exchange', exchange: 'hyperliquid', fields: { walletAddress: '0x' + 'a'.repeat(40), privateKey: 'k' } }) }, { lib: { hyperliquid: Hl, pro: { hyperliquid: Hl } } });
+    svc.accountRetryMs = 1;
+    return { svc, calls };
+  }
+
+  it('uses the market list the feeds loaded, even an old one, instead of loading its own', async () => {
+    const { svc, calls } = desk();
+    await svc.ready(svc.publicExchange('hyperliquid'));
+    expect(calls.markets).toBe(1);
+    for (const c of svc.marketCache.values()) c.at -= 3 * 24 * HOUR;
+    const a = await svc.account('k1');
+    expect(a.balances).toEqual([{ currency: 'USDC', total: 100, free: null, used: null }]);
+    // the renewal runs behind it, on a connection of its own
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls.markets).toBe(2);
+  });
+
+  it('asks a lost read once more, and windows asking together share one read', async () => {
+    const { svc, calls } = desk({ balance: (n) => n === 1 });
+    const [a, b] = await Promise.all([svc.account('k1'), svc.account('k1')]);
+    expect(a.errors).toEqual({});
+    expect(b).toBe(a);
+    expect(calls.balance).toBe(2);
+  });
+
+  it('keeps the last good balance through an outage and says how old it is', async () => {
+    let down = false;
+    const { svc } = desk({ balance: () => down });
+    expect(svc.accountNow('k1')).toBeNull();
+    await svc.account('k1');
+    down = true;
+    const a = await svc.account('k1');
+    expect(a.balances[0].total).toBe(100);
+    expect(a.stale).toBeGreaterThan(0);
+    expect(a.errors.balances).toBeUndefined();
+    expect(svc.accountNow('k1').balances[0].total).toBe(100);
+  });
+});
+
+describe('a feed that goes quiet without closing', () => {
+  it('is reconnected, and trades flow again', async () => {
+    let live = false;
+    let closed = 0;
+    class Fx {
+      constructor() {
+        this.id = 'fakex';
+        this.name = 'FakeX';
+        this.has = { watchTrades: true };
+      }
+      setMarkets(m) {
+        this.markets = m;
+      }
+      async loadMarkets() {
+        return (this.markets = MARKETS);
+      }
+      async watchTrades() {
+        if (!live) return never();
+        await new Promise((r) => setTimeout(r, 5));
+        return [{ id: String(Math.random()), timestamp: Date.now(), price: 1, amount: 1, side: 'buy' }];
+      }
+      async close() {
+        closed++;
+        live = true;
+      }
+    }
+    const svc = new CcxtService({ list: () => [] }, { lib: { fakex: Fx, pro: { fakex: Fx } } });
+    svc.stallMs = 60;
+    svc.retryMs = 5;
+    const seen = [];
+    svc.subscribe('s1', 'fakex', 'BTC/USDT', (e) => seen.push(e.kind === 'status' ? e.state : e.kind), { tradesOnly: true });
+    await new Promise((r) => setTimeout(r, 400));
+    svc.unsubscribe('s1');
+    expect(closed).toBeGreaterThan(0);
+    expect(seen).toContain('error');
+    expect(seen.filter((x) => x === 'trades').length).toBeGreaterThan(3);
+    expect(seen.lastIndexOf('open')).toBeGreaterThan(seen.indexOf('error'));
+  });
+});

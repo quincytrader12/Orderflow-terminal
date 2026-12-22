@@ -62,6 +62,9 @@ export type CcxtEvent =
   | { sid: string; kind: 'stats'; stats: Record<string, number> };
 
 export interface AccountSnapshot {
+  /** set when (part of) this is an earlier read: when that was, and why */
+  stale?: number;
+  note?: string;
   exchange: string;
   balances: { currency: string; total: number; free: number | null; used: number | null }[];
   positions: { symbol: string; side: string; contracts: number; notional: number; entryPrice: number; markPrice: number; unrealizedPnl: number; leverage: number; liquidationPrice: number }[];
@@ -751,6 +754,9 @@ export interface HftChart {
   /** 'live': a price a second from the feed; 'minute': 1-minute prices while the feed is not arriving */
   source?: 'live' | 'minute';
   feed?: { state: string; error: string | null };
+  /** ms to the forming candle's close (a timeframe), and since the feed's last print */
+  left?: number;
+  tickAge?: number | null;
   /** results in R (the Forge: a trade's result over the risk its stop set) rather than in basis points */
   unit?: 'R' | 'bps';
   riskUsd?: number;
@@ -1135,6 +1141,8 @@ export interface NovusApi {
     tickers(id: string): Promise<CcxtTicker[]>;
     ticker(id: string, symbol: string): Promise<CcxtTicker>;
     account(secretId: string, symbol?: string): Promise<AccountSnapshot>;
+    /** the last good read, at once (null: none yet) */
+    accountNow?(secretId: string, symbol?: string): Promise<AccountSnapshot | null>;
     subscribe(sid: string, id: string, symbol: string): Promise<boolean>;
     unsubscribe(sid: string): Promise<void>;
     onEvent(fn: (e: CcxtEvent) => void): () => void;

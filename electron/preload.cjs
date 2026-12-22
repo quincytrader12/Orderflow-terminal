@@ -172,6 +172,7 @@ contextBridge.exposeInMainWorld('novus', {
     tickers: (id) => call('ccxt:tickers', id),
     ticker: (id, symbol) => call('ccxt:ticker', id, symbol),
     account: (secretId, symbol) => call('ccxt:account', secretId, symbol),
+    accountNow: (secretId, symbol) => call('ccxt:accountNow', secretId, symbol),
     subscribe: (sid, id, symbol) => call('ccxt:subscribe', sid, id, symbol),
     unsubscribe: (sid) => call('ccxt:unsubscribe', sid),
     onEvent: (fn) => {

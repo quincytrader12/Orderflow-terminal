@@ -76,6 +76,12 @@ export async function listExchanges(cache) {
   return out;
 }
 
+/** a request the line lost (a timeout, a dropped connection), as against one the exchange refused */
+export function isSlowLine(e) {
+  if (isKeyRejection(e)) return false;
+  return !!e?.stalled || /RequestTimeout|NetworkError|ExchangeNotAvailable|DDoSProtection|RateLimitExceeded/.test(e?.constructor?.name ?? '') || /timed? ?out|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|socket|network|did not answer/i.test(String(e?.message ?? e));
+}
+
 /** CCXT credential field names come straight from the vault record. */
 function credentialsFrom(fields) {
   const out = {};
@@ -130,6 +136,11 @@ export class CcxtService {
       if (ex.novusShared) {
         const key = this.marketKey(ex);
         if (this.giveMarkets(ex, key)) return ex.markets;
+        // a list past its age still names every market: used now, renewed behind (nobody waits for it)
+        if (this.giveMarkets(ex, key, Infinity)) {
+          if (!this.marketLoads.has(key)) this.renewMarkets(ex, key);
+          return ex.markets;
+        }
         // every feed waiting at once shares the one load under way; one that runs out of time is
         // dropped, and the next try (on a fresh connection) starts afresh
         const load = this.sharedMarkets(ex, key);
@@ -155,14 +166,23 @@ export class CcxtService {
   }
 
   /** a connection given the shared market list (false: none loaded yet, or too old) */
-  giveMarkets(ex, key) {
+  giveMarkets(ex, key, ttl = MARKETS_TTL) {
     const c = this.marketCache.get(key);
-    if (!c || Date.now() - c.at > MARKETS_TTL) return false;
+    if (!c || Date.now() - c.at > ttl) return false;
     if (ex.markets !== c.markets) {
       ex.setMarkets(c.markets, c.currencies);
       for (const [k, v] of Object.entries(c.options)) ex.options[k] = v;
     }
     return true;
+  }
+
+  /** a newer market list, loaded on a connection of its own (the caller's keeps the list it has) */
+  renewMarkets(ex, key) {
+    const Cls = this.lib[ex.id];
+    if (!Cls) return;
+    const fresh = guardHyperliquid(new Cls({ enableRateLimit: true, timeout: 30_000 }), this.hl);
+    if (ex.isSandboxModeEnabled) fresh.setSandboxMode?.(true);
+    void this.sharedMarkets(fresh, key).catch(() => undefined);
   }
 
   /** one load of an exchange's market list at a time, kept when it arrives */
@@ -253,9 +273,12 @@ export class CcxtService {
     if (s.kind !== 'exchange' || !s.exchange) throw new Error('this key is not an exchange key');
     const Cls = this.lib[s.exchange];
     if (!Cls) throw new Error(`unknown exchange ${s.exchange}`);
-    const ex = guardHyperliquid(clockSafe(new Cls({ enableRateLimit: true, ...credentialsFrom(s.fields) }), (diff) => this.onClock?.(ex.name ?? s.exchange, diff)), this.hl, { privateConn: true });
+    const ex = guardHyperliquid(clockSafe(new Cls({ enableRateLimit: true, ...(s.exchange === HL ? { timeout: 30_000 } : {}), ...credentialsFrom(s.fields) }), (diff) => this.onClock?.(ex.name ?? s.exchange, diff)), this.hl, { privateConn: true });
     // Hyperliquid: an API wallet's key only — never the main wallet's, which can withdraw
     if (s.exchange === HL) assertAgentKey(s.fields.walletAddress, this.agentAddress(ex, s.fields.privateKey));
+    // its market list is public and the same for every key: the one the feeds already loaded is used (its own load is
+    // a dozen heavy requests in front of the first balance — what timed the Live desk out)
+    if (s.exchange === HL) ex.novusShared = true;
     if (sandbox) {
       // never fall back to the live exchange when a testnet key was asked for
       try {
@@ -271,6 +294,7 @@ export class CcxtService {
   invalidate(secretId) {
     const ex = this.privateCache.get(secretId);
     this.privateCache.delete(secretId);
+    for (const k of this.lastAccounts?.keys() ?? []) if (k.startsWith(`${secretId}|`)) this.lastAccounts.delete(k);
     void ex?.close?.()?.catch?.(() => undefined);
   }
 
@@ -476,7 +500,7 @@ export class CcxtService {
     let failing = false;
     while (!state.stop) {
       try {
-        if (ex.has.watchTrades) push(await ex.watchTrades(symbol));
+        if (ex.has.watchTrades) push(await this.unstalled(ex, state, ex.watchTrades(symbol)));
         else {
           push(await ex.fetchTrades(symbol, lastT ? lastT : undefined));
           await sleep(1500);
@@ -490,9 +514,51 @@ export class CcxtService {
         if (state.stop) return;
         failing = true;
         status('error', String(e?.message ?? e));
-        await sleep(3000);
+        await sleep(this.retryMs ?? 3000);
       }
     }
+  }
+
+  /**
+   * A connection can go quiet without closing (a router or a sleeping computer drops it): every feed on it waits for
+   * ever, still "open", and the charts stand still. When nothing at all has come over a connection for a while it is
+   * closed, and its feeds open a fresh one. A market that is simply quiet is given longer each time.
+   */
+  unstalled(ex, state, p) {
+    const base = this.stallMs ?? (state.shareKey ? 45_000 : 180_000);
+    ex.novusHeard ??= Date.now();
+    let t;
+    const quiet = new Promise((_, reject) => {
+      const look = () => {
+        const limit = Math.min(15 * 60_000, base * 2 ** (ex.novusStalls ?? 0));
+        if (state.stop) return;
+        if (Date.now() - ex.novusHeard < limit) {
+          t = setTimeout(look, Math.min(15_000, limit / 3));
+          return void t.unref?.();
+        }
+        ex.novusHeard = Date.now();
+        ex.novusStalls = (ex.novusStalls ?? 0) + 1;
+        void Promise.resolve()
+          .then(() => ex.close?.())
+          .catch(() => undefined);
+        reject(Object.assign(new Error('the feed went quiet — reconnecting'), { quiet: true }));
+      };
+      t = setTimeout(look, Math.min(15_000, base / 3));
+      t.unref?.();
+    });
+    p.catch(() => undefined);
+    return Promise.race([p, quiet]).then(
+      (v) => {
+        clearTimeout(t);
+        ex.novusHeard = Date.now();
+        ex.novusStalls = 0;
+        return v;
+      },
+      (e) => {
+        clearTimeout(t);
+        throw e;
+      },
+    );
   }
 
   async bookLoop(state, ex, symbol, emit, opts = {}) {
@@ -715,52 +781,127 @@ export class CcxtService {
     }
   }
 
-  async account(secretId, symbol) {
+  /**
+   * An account's balances, positions and orders. One request at a time for a key (windows asking together share
+   * it); a part that a slow line lost is asked for once more, and if it still does not come the last good one is
+   * returned with `stale` (when it was read) — a blip never empties the desk.
+   */
+  account(secretId, symbol) {
+    const key = `${secretId}|${symbol ?? ''}`;
+    this.accountCalls ??= new Map();
+    let p = this.accountCalls.get(key);
+    if (!p) {
+      p = this.readAccount(secretId, symbol).finally(() => this.accountCalls.delete(key));
+      this.accountCalls.set(key, p);
+    }
+    return p;
+  }
+
+  async readAccount(secretId, symbol) {
+    const key = `${secretId}|${symbol ?? ''}`;
+    this.lastAccounts ??= new Map();
+    const last = this.lastAccounts.get(key);
+    let out;
+    try {
+      out = await this.askAccount(secretId, symbol);
+    } catch (e) {
+      if (!last || !isSlowLine(e)) throw e;
+      return { ...last.out, errors: {}, stale: last.at, note: String(e?.message ?? e) };
+    }
+    const slow = Object.keys(out.errors).filter((k) => out.slow.has(k));
+    delete out.slow;
+    if (slow.length && last) {
+      const part = { balances: 'balances', positions: 'positions', openOrders: 'openOrders', myTrades: 'myTrades' };
+      const errors = { ...out.errors };
+      for (const k of slow) {
+        out[part[k]] = last.out[part[k]];
+        delete errors[k];
+      }
+      return { ...out, errors, stale: last.at, note: out.errors[slow[0]] };
+    }
+    if (!Object.keys(out.errors).length) this.lastAccounts.set(key, { at: Date.now(), out });
+    return out;
+  }
+
+  /** the last good read of an account at once (null: none yet), for a desk that opens before the exchange answers */
+  accountNow(secretId, symbol) {
+    const last = this.lastAccounts?.get(`${secretId}|${symbol ?? ''}`);
+    return last ? { ...last.out, stale: last.at } : null;
+  }
+
+  async askAccount(secretId, symbol) {
     const ex = this.privateExchange(secretId);
     await this.ready(ex);
-    const out = { exchange: ex.name, balances: [], positions: [], openOrders: [], myTrades: [], errors: {} };
-    try {
-      const bal = await ex.fetchBalance();
-      out.balances = Object.keys(bal.total ?? {})
-        .filter((c) => bal.total[c])
-        .map((c) => ({ currency: c, total: bal.total[c], free: bal.free?.[c] ?? null, used: bal.used?.[c] ?? null }));
-    } catch (e) {
-      out.errors.balances = String((await this.explainKeyError(secretId, e))?.message ?? e);
-    }
-    if (ex.has.fetchPositions) {
+    const slow = new Set();
+    /** a read asked once more when the line, not the exchange, failed it */
+    const ask = async (name, fn) => {
       try {
-        const ps = await ex.fetchPositions();
-        out.positions = ps
-          .filter((p) => p.contracts || p.notional)
-          .map((p) => ({ symbol: p.symbol, side: p.side, contracts: p.contracts, notional: p.notional, entryPrice: p.entryPrice, markPrice: p.markPrice, unrealizedPnl: p.unrealizedPnl, leverage: p.leverage, liquidationPrice: p.liquidationPrice }));
+        return await fn();
       } catch (e) {
-        out.errors.positions = isKeyRejection(e) ? `futures access refused — tick “Enable Futures” on this API key (or check its IP restriction). (${String(e?.message ?? e)})` : String(e?.message ?? e);
-      }
-    }
-    if (ex.has.fetchOpenOrders) {
-      try {
-        // all symbols when the venue allows it (CCXT warns by throwing unless told not to)
-        ex.options.warnOnFetchOpenOrdersWithoutSymbol = false;
-        let os;
+        if (!isSlowLine(e)) throw e;
+        await sleep(this.accountRetryMs ?? 800);
         try {
-          os = await ex.fetchOpenOrders();
-        } catch (e) {
-          if (!symbol || !ex.markets[symbol]) throw e;
-          os = await ex.fetchOpenOrders(symbol);
+          return await fn();
+        } catch (e2) {
+          if (isSlowLine(e2)) slow.add(name);
+          throw e2;
         }
-        out.openOrders = os.map((o) => ({ id: o.id, symbol: o.symbol, side: o.side, type: o.type, price: o.price, amount: o.amount, filled: o.filled, status: o.status, time: o.timestamp }));
-      } catch (e) {
-        out.errors.openOrders = String(e?.message ?? e);
       }
-    }
-    if (ex.has.fetchMyTrades && symbol && ex.markets[symbol]) {
+    };
+    const out = { exchange: ex.name, balances: [], positions: [], openOrders: [], myTrades: [], errors: {}, slow };
+    const balances = async () => {
       try {
-        const ts = await ex.fetchMyTrades(symbol, undefined, 50);
-        out.myTrades = ts.map((t) => ({ id: t.id, symbol: t.symbol, side: t.side, price: t.price, amount: t.amount, cost: t.cost, fee: t.fee?.cost ?? null, feeCurrency: t.fee?.currency ?? null, time: t.timestamp }));
+        const bal = await ask('balances', () => ex.fetchBalance());
+        out.balances = Object.keys(bal.total ?? {})
+          .filter((c) => bal.total[c])
+          .map((c) => ({ currency: c, total: bal.total[c], free: bal.free?.[c] ?? null, used: bal.used?.[c] ?? null }));
       } catch (e) {
-        out.errors.myTrades = String(e?.message ?? e);
+        out.errors.balances = String((await this.explainKeyError(secretId, e))?.message ?? e);
       }
-    }
+    };
+    const positions = async () => {
+      if (ex.has.fetchPositions) {
+        try {
+          const ps = await ask('positions', () => ex.fetchPositions());
+          out.positions = ps
+            .filter((p) => p.contracts || p.notional)
+            .map((p) => ({ symbol: p.symbol, side: p.side, contracts: p.contracts, notional: p.notional, entryPrice: p.entryPrice, markPrice: p.markPrice, unrealizedPnl: p.unrealizedPnl, leverage: p.leverage, liquidationPrice: p.liquidationPrice }));
+        } catch (e) {
+          out.errors.positions = isKeyRejection(e) ? `futures access refused — tick “Enable Futures” on this API key (or check its IP restriction). (${String(e?.message ?? e)})` : String(e?.message ?? e);
+        }
+      }
+    };
+    const orders = async () => {
+      if (ex.has.fetchOpenOrders) {
+        try {
+          // all symbols when the venue allows it (CCXT warns by throwing unless told not to)
+          ex.options.warnOnFetchOpenOrdersWithoutSymbol = false;
+          let os;
+          try {
+            os = await ask('openOrders', () => ex.fetchOpenOrders());
+          } catch (e) {
+            if (!symbol || !ex.markets[symbol]) throw e;
+            os = await ex.fetchOpenOrders(symbol);
+          }
+          out.openOrders = os.map((o) => ({ id: o.id, symbol: o.symbol, side: o.side, type: o.type, price: o.price, amount: o.amount, filled: o.filled, status: o.status, time: o.timestamp }));
+        } catch (e) {
+          out.errors.openOrders = String(e?.message ?? e);
+        }
+      }
+    };
+    const mine = async () => {
+      if (ex.has.fetchMyTrades && symbol && ex.markets[symbol]) {
+        try {
+          const ts = await ask('myTrades', () => ex.fetchMyTrades(symbol, undefined, 50));
+          out.myTrades = ts.map((t) => ({ id: t.id, symbol: t.symbol, side: t.side, price: t.price, amount: t.amount, cost: t.cost, fee: t.fee?.cost ?? null, feeCurrency: t.fee?.currency ?? null, time: t.timestamp }));
+        } catch (e) {
+          out.errors.myTrades = String(e?.message ?? e);
+        }
+      }
+    };
+    // Hyperliquid answers reads without a signature order: all at once; elsewhere one by one (nonces)
+    if (ex.id === HL) await Promise.all([balances(), positions(), orders(), mine()]);
+    else for (const part of [balances, positions, orders, mine]) await part();
     return out;
   }
 
