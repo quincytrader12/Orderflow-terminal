@@ -9,6 +9,7 @@ import { basename, dirname, join, sep } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BotManager } from './amt/bots.mjs';
+import { hlGate, isHyperliquid } from './hlGate.mjs';
 import { CryptoSwarm } from './cswarm/cswarm.mjs';
 import { LabService } from './lab/lab.mjs';
 import { ForgeDesk } from './forge/forge.mjs';
@@ -939,15 +940,20 @@ function registerIpc() {
 
   // generic HTTPS JSON proxy: exchange REST calls from the main process avoid CORS
   handle('net:fetchJson', async (_e, url, init) => {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 20_000);
-    try {
-      const res = await fetch(httpsOnly(url), { method: init?.method ?? 'GET', headers: init?.headers, body: init?.body, signal: ctrl.signal });
-      if (!res.ok) throw new Error(`${res.status} ${res.statusText} — ${url}`);
-      return await res.json();
-    } finally {
-      clearTimeout(t);
-    }
+    const send = async () => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 20_000);
+      try {
+        const res = await fetch(httpsOnly(url), { method: init?.method ?? 'GET', headers: init?.headers, body: init?.body, signal: ctrl.signal });
+        if (!res.ok) throw new Error(`${res.status} ${res.statusText} — ${url}`);
+        return await res.json();
+      } finally {
+        clearTimeout(t);
+      }
+    };
+    // the windows' own questions to Hyperliquid (heat map, screener, candles) count in the app's one budget too:
+    // outside it they could take the whole app past the exchange's limit, and everything on Hyperliquid is then refused
+    return isHyperliquid(url) ? hlGate.request({ url, body: init?.body }, send) : send();
   });
 
   // vault

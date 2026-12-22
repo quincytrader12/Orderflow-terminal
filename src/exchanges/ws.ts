@@ -17,6 +17,10 @@ export interface ManagedSocketOptions {
   rawText?: boolean;
 }
 
+/** how long a connection may take to open, and how long it must last for the pauses to start short again */
+const OPEN_MS = 15_000;
+const STEADY_MS = 10_000;
+
 /** WebSocket with exponential-backoff reconnect, keepalive and stale detection. */
 export class ManagedSocket {
   private ws: WebSocket | null = null;
@@ -26,12 +30,19 @@ export class ManagedSocket {
   private staleTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private lastMsg = 0;
+  private openedAt = 0;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
+  private online = () => this.retryNow();
   state: ConnState = 'idle';
 
   constructor(private opts: ManagedSocketOptions) {}
 
   async connect() {
     this.closedByUser = false;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    // the computer's line came back: no waiting out the pause between tries
+    globalThis.addEventListener?.('online', this.online);
     this.setState('connecting');
     let url: string;
     try {
@@ -52,8 +63,12 @@ export class ManagedSocket {
     }
     if (this.opts.binaryType) ws.binaryType = this.opts.binaryType;
     this.ws = ws;
+    // a connection that neither opens nor fails is given up on
+    this.openTimer = setTimeout(() => this.drop(ws, 'no answer, trying again'), OPEN_MS);
     ws.onopen = () => {
-      this.attempts = 0;
+      if (this.openTimer) clearTimeout(this.openTimer);
+      this.openTimer = null;
+      this.openedAt = Date.now();
       this.lastMsg = Date.now();
       this.setState('open');
       if (this.opts.ping) {
@@ -64,8 +79,7 @@ export class ManagedSocket {
         const staleMs = this.opts.staleMs;
         this.staleTimer = setInterval(() => {
           if (Date.now() - this.lastMsg > staleMs) {
-            this.setState('error', 'stale feed, reconnecting');
-            ws.close();
+            this.drop(ws, 'stale feed, reconnecting');
           }
         }, Math.min(5000, staleMs));
       }
@@ -93,6 +107,7 @@ export class ManagedSocket {
       this.setState('error', 'socket error');
     };
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return; // dropped already
       this.clearTimers();
       this.ws = null;
       if (this.closedByUser) {
@@ -104,8 +119,36 @@ export class ManagedSocket {
     };
   }
 
+  /**
+   * A dead connection let go at once: closing it properly waits for the other side's answer, which on a dead
+   * line never comes, and the feed stood still that much longer.
+   */
+  private drop(ws: WebSocket, why: string) {
+    if (this.ws !== ws) return;
+    this.clearTimers();
+    this.ws = null;
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    try {
+      ws.close();
+    } catch {
+      /* never opened */
+    }
+    this.setState('error', why);
+    this.scheduleReconnect();
+  }
+
+  private retryNow() {
+    if (this.closedByUser || !this.reconnectTimer) return;
+    this.attempts = 0;
+    void this.connect();
+  }
+
   private scheduleReconnect() {
-    if (this.closedByUser) return;
+    if (this.closedByUser || this.reconnectTimer) return;
+    // the pauses start short again only after a connection that lasted: one that opens and is closed at once, again
+    // and again, would pass what an exchange allows (Hyperliquid: thirty new connections a minute)
+    if (this.openedAt && Date.now() - this.openedAt > STEADY_MS) this.attempts = 0;
+    this.openedAt = 0;
     const delay = Math.min(30_000, 500 * 2 ** this.attempts++) + Math.random() * 250;
     this.reconnectTimer = setTimeout(() => void this.connect(), delay);
   }
@@ -126,7 +169,9 @@ export class ManagedSocket {
 
   close() {
     this.closedByUser = true;
+    globalThis.removeEventListener?.('online', this.online);
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     this.clearTimers();
     this.ws?.close();
     this.ws = null;
@@ -136,7 +181,8 @@ export class ManagedSocket {
   private clearTimers() {
     if (this.pingTimer) clearInterval(this.pingTimer);
     if (this.staleTimer) clearInterval(this.staleTimer);
-    this.pingTimer = this.staleTimer = null;
+    if (this.openTimer) clearTimeout(this.openTimer);
+    this.pingTimer = this.staleTimer = this.openTimer = null;
   }
 
   private setState(s: ConnState, err?: string) {

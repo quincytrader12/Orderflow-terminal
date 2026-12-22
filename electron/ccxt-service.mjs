@@ -381,6 +381,16 @@ export class CcxtService {
     return out;
   }
 
+  /**
+   * Every Hyperliquid price at once, the lightest question there is (weight 2) and one that needs no market list:
+   * what the charts follow while the trade stream is down.
+   */
+  async mids() {
+    const ex = this.publicExchange('hyperliquid');
+    const all = await ex.publicPostInfo({ type: 'allMids' });
+    return Object.fromEntries(Object.entries(all ?? {}).map(([k, v]) => [k, Number(v)]).filter(([, v]) => v > 0));
+  }
+
   async tickers(id) {
     const ex = this.publicExchange(id);
     await this.ready(ex);
@@ -499,6 +509,7 @@ export class CcxtService {
       if (out.length) emit({ kind: 'trades', trades: out });
     };
     let failing = false;
+    let wait = this.retryMs ?? 3000;
     while (!state.stop) {
       try {
         if (ex.has.watchTrades) push(await this.unstalled(ex, state, ex.watchTrades(symbol)));
@@ -509,13 +520,16 @@ export class CcxtService {
         // report the feed as open again only once trades actually arrive
         if (failing) {
           failing = false;
+          wait = this.retryMs ?? 3000;
           status('open');
         }
       } catch (e) {
         if (state.stop) return;
         failing = true;
         status('error', String(e?.message ?? e));
-        await sleep(this.retryMs ?? 3000);
+        await sleep(wait);
+        // longer each time: Hyperliquid refuses an address that opens more than thirty connections a minute
+        wait = Math.min(wait * 2, 15_000);
       }
     }
   }
@@ -566,6 +580,7 @@ export class CcxtService {
   async midLoop(state, ex, symbol, emit) {
     let last = 0;
     let at = 0;
+    let wait = this.retryMs ?? 3000;
     while (!state.stop) {
       try {
         const x = await ex.watchTicker(symbol);
@@ -576,9 +591,11 @@ export class CcxtService {
           at = Date.now();
           emit({ kind: 'mid', p });
         }
+        wait = this.retryMs ?? 3000;
       } catch {
         if (state.stop) return;
-        await sleep(this.retryMs ?? 3000);
+        await sleep(wait);
+        wait = Math.min(wait * 2, 15_000);
       }
     }
   }

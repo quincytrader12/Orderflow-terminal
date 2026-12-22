@@ -17,8 +17,8 @@ export const hyperliquid: VenueAdapter = {
   connect(coin, h: MarketHandlers) {
     const sock = new ManagedSocket({
       url: 'wss://api.hyperliquid.xyz/ws',
-      staleMs: 60_000,
-      ping: { intervalMs: 30_000, payload: () => JSON.stringify({ method: 'ping' }) },
+      staleMs: 20_000,
+      ping: { intervalMs: 15_000, payload: () => JSON.stringify({ method: 'ping' }) },
       onState: (s, e) => h.onStatus(s, e),
       onOpen: (ws) => {
         for (const type of ['trades', 'l2Book', 'activeAssetCtx']) ws.send({ method: 'subscribe', subscription: { type, coin } });

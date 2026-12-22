@@ -17,6 +17,9 @@
 
 export const HL_LIMIT_PER_MIN = 1200;
 
+/** a question to Hyperliquid's own servers (its orders never come this way) */
+export const isHyperliquid = (url) => /^https:\/\/api\.hyperliquid\.xyz\/info(\?|$)/.test(String(url));
+
 /** the weight of one information request (Hyperliquid's API documentation, "Rate limits") */
 export function infoWeight(req) {
   const type = req?.type;

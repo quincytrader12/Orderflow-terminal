@@ -383,7 +383,7 @@ export class ForgeDesk {
     };
     // minutes close on the clock even when no trade comes
     every(1000, () => this.closeMinutes());
-    every(10_000, () => void this.followSilent());
+    every(2000, () => void this.followSilent());
     // the live minutes corrected to Hyperliquid's own 1-minute candles (a missed print leaves a wrong high or low)
     every(2 * MIN, () => this.reconcile());
     // the live positions
@@ -1266,15 +1266,24 @@ export class ForgeDesk {
   /** a feed that has gone silent (reconnecting, blocked): the charts follow the exchange's price list meanwhile */
   async followSilent() {
     const now = this.now();
-    if (this.following || typeof this.ccxt?.tickers !== 'function') return;
-    const silent = [...this.feeds.values()].filter((f) => now - Math.max(f.tickAt ?? 0, f.midAt ?? 0) > MID_MS / 2);
+    const quick = typeof this.ccxt?.mids === 'function';
+    if (this.following || (!quick && typeof this.ccxt?.tickers !== 'function')) return;
+    // a stream known to be down is followed from the start; one that only went quiet, after a while
+    const silent = [...this.feeds.values()].filter((f) => now - (f.tickAt ?? 0) > 5000 && (f.state === 'open' ? now - Math.max(f.tickAt ?? 0, f.midAt ?? 0) > MID_MS / 2 : now - (f.midAt ?? 0) > 1500));
     if (!silent.length) return;
+    // still no answer: asked again after a while, not every time
+    if (now < (this.followAt ?? 0)) return;
     this.following = true;
     try {
+      if (quick) {
+        const all = await this.ccxt.mids();
+        for (const f of silent) this.onMid(f, all[f.coin]);
+        return;
+      }
       const by = new Map((await this.ccxt.tickers('hyperliquid')).map((x) => [x.symbol, x.last]));
       for (const f of silent) this.onMid(f, by.get(hlSymbol(f.coin)));
     } catch {
-      // still down: the chart says so
+      this.followAt = this.now() + 10_000; // still down: the chart says so
     } finally {
       this.following = false;
     }

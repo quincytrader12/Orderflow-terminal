@@ -350,4 +350,29 @@ describe('the charts follow the price', () => {
     expect([n, fd.prices().ETH]).toEqual([1, 123]);
     fd.stop();
   });
+
+  it('the stream down: the charts follow every price in one small question, and leave a dead line alone for a while', async () => {
+    let n = 0;
+    let dead = false;
+    const { fd, set, print } = setup({ mids: async () => (n++, dead ? Promise.reject(new Error('no line')) : { ETH: 100 + n, BTC: 5 }) });
+    set(T + 1000);
+    print(T + 1000, 100);
+    for (const f of fd.feeds.values()) Object.assign(f, { tickAt: T + 1000, state: 'error' });
+    set(T + 8000);
+    await fd.followSilent();
+    expect(fd.prices().ETH).toBe(101);
+    await fd.followSilent(); // just asked
+    set(T + 10_000);
+    await fd.followSilent();
+    expect([n, fd.prices().ETH]).toEqual([2, 102]);
+    // the bots' own minute is made of trades only
+    expect(fd.feeds.get('ETH').cur?.c).toBe(100);
+    dead = true;
+    for (const at of [12_000, 14_000, 16_000]) {
+      set(T + at);
+      await fd.followSilent();
+    }
+    expect(n).toBe(3);
+    fd.stop();
+  });
 });
