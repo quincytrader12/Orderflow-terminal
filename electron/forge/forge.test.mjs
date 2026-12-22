@@ -337,6 +337,20 @@ describe('Bot Forge desk', () => {
     fd.stop();
   });
 
+  it('a higher bar: bots on paper are judged afresh and can be offered again; a live bot is left alone', () => {
+    const { fd } = desk();
+    fd.addCand(cand('crt', 7, 'nudge'), ['BTC']);
+    fd.addCand(cand('turtle', 5, 'nudge'), ['ETH']);
+    fd.roster();
+    const [a, b] = fd.deployed;
+    for (const d of [a, b]) Object.assign(d, { confirmed: true, offeredAt: 5 });
+    b.mode = 'live';
+    fd.raiseBar();
+    expect([a.confirmed, a.offeredAt]).toEqual([false, null]);
+    expect([b.confirmed, b.offeredAt, b.mode]).toEqual([true, 5, 'live']);
+    fd.stop();
+  });
+
   it('confirms only with enough paper trades, time, profit and settled parameters — then offers it once', () => {
     const offered = [];
     const { fd, tick } = desk({ onReady: (info) => offered.push(info) });
@@ -344,9 +358,10 @@ describe('Bot Forge desk', () => {
     fd.roster();
     const d = fd.deployed[0];
     expect(fd.gaps(d).length).toBeGreaterThan(0);
-    // 40 paper trades over three days, profitable and steady
+    // 40 paper trades over eight days, profitable and steady; thirty are not enough
     for (let i = 0; i < 40; i++) {
-      tick(2 * 3_600_000);
+      if (i === 30) expect(fd.gaps(d)).toContain('30 of 40 paper trades');
+      tick(5 * 3_600_000);
       const r = i % 3 === 2 ? -1 : 1;
       fd.paperTrade(d, 'BTC', { t0: fd.now() - MIN, t1: fd.now(), dir: 1, entry: 100, exit: 101, net: r * 20, gross: r * 22, r, why: r > 0 ? 'target' : 'stop' });
     }

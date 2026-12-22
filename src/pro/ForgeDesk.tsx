@@ -159,7 +159,7 @@ export function ForgeDesk() {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · best on paper first · losers swapped every minute · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades} trades / ${s.confirm.scalp.hours} h, PF ${s.confirm.pf}, t ${s.confirm.t}`
+          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · best on paper first · losers swapped every minute · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades} trades / ${s.confirm.scalp.hours / 24} days (intraday ${s.confirm.intraday.hours / 24}), PF ${s.confirm.pf}, t ${s.confirm.t}`
           : "Auto-paper off"}
       </div>
       {!s.deployed.length ? (

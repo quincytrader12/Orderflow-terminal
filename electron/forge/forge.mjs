@@ -75,12 +75,15 @@ export const FORGE_DEFAULTS = {
  * Confirmed (ready for live): far enough up the gauntlet, and a paper record on Hyperliquid's live minutes
  * that matches the test — enough trades over enough time, in profit, clearly, keeping at least half its
  * tested edge — with parameters the re-tuner has stopped changing.
+ * The bar is set by how often luck gets past it, on trades of unseen months redrawn at a known edge: a bot
+ * losing 0.06 R a trade passes 1 to 2 times in 100 (with 30 trades, PF 1.2, t 1.5: 7 to 9), one that breaks even
+ * 9 (24), one making 0.2 R about 95, after some 55 trades.
  */
 export const CONFIRM = {
-  scalp: { trades: 30, hours: 48 },
-  intraday: { trades: 15, hours: 120 },
-  pf: 1.2,
-  t: 1.5,
+  scalp: { trades: 40, hours: 7 * 24 },
+  intraday: { trades: 40, hours: 14 * 24 },
+  pf: 1.25,
+  t: 2,
   keep: 0.5,
   stage: 'nudge',
   /** no parameter change in this long */
@@ -237,6 +240,7 @@ export class ForgeDesk {
     this.states = s.states ?? {};
     if ((s.cfgV ?? 1) < 5) this.widenStops();
     if ((s.cfgV ?? 1) < 6) this.houseRules();
+    if ((s.cfgV ?? 1) < 7) this.raiseBar();
     this.offers = s.offers ?? {};
     this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
     this.dailySent = s.dailySent ?? '';
@@ -322,7 +326,7 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 6,
+        cfgV: 7,
         cfg: this.cfg,
         dropped: this.dropped,
         bench: this.bench,
@@ -678,6 +682,15 @@ export class ForgeDesk {
       (d.params ??= []).push({ at: this.now(), g: d.g, why: 'cheaper entries, only with the larger trend', from: changes(was, d.g) });
       d.retunedAt = 0;
       d.reoptWhy = 'new trading rules';
+    }
+  }
+
+  /** v7: a longer paper record before live (CONFIRM): bots on paper are judged afresh, and offered once they pass it */
+  raiseBar() {
+    for (const d of this.deployed) {
+      if (d.mode === 'live') continue;
+      d.confirmed = false;
+      d.offeredAt = null;
     }
   }
 
@@ -1826,7 +1839,7 @@ export class ForgeDesk {
     if (stage < stageAt(CONFIRM.stage)) out.push(`its test reaches “${STAGE_WORD[STAGES[stage]]}” — confirmation needs “${STAGE_WORD[CONFIRM.stage]}”`);
     if (life.trades < need.trades) out.push(`${life.trades} of ${need.trades} paper trades`);
     const hours = (this.now() - (this.records[d.id]?.from ?? d.at)) / HOUR;
-    if (hours < need.hours) out.push(`${Math.floor(hours)} of ${need.hours} hours on paper`);
+    if (hours < need.hours) out.push(`${Math.floor(hours / 24)} of ${need.hours / 24} days on paper`);
     if (life.trades >= 5) {
       if (!(life.pf >= CONFIRM.pf)) out.push(`profit factor ${fmt(life.pf)} (needs ${CONFIRM.pf})`);
       if (!(life.t >= CONFIRM.t)) out.push(`t ${fmt(life.t)} (needs ${CONFIRM.t})`);
