@@ -11,6 +11,7 @@
 //                    rhythm kept, any real sequence destroyed), the pattern found and fitted again — the real
 //                    fit must beat the shuffled ones: p = (k + 1) / (m + 1) < 0.05 over 60 shuffles, stopping
 //                    as soon as it cannot pass
+import { forgetGauge } from './gauge.mjs';
 import { statsOf, FORGE_COSTS } from './sim.mjs';
 import { MIN_TRADES, windows } from './gauntlet.mjs';
 import { scanMany, fitPattern, replay, embargoMs, FIT_KEYS } from './patterns.mjs';
@@ -99,6 +100,7 @@ export function prep(datas) {
 export function permute(datas, P, B, r) {
   for (const [coin, d] of datas) {
     const b = B.get(coin);
+    forgetGauge(b);
     const { groups } = P.get(coin);
     const n = d.t.length;
     const map = new Int32Array(n);
@@ -165,6 +167,7 @@ export function noisy(datas, P, B, r, k) {
   };
   for (const [coin, d] of datas) {
     const b = B.get(coin);
+    forgetGauge(b);
     const { rng: R } = P.get(coin);
     const n = d.t.length;
     for (let x = 0; x < n; x++) {

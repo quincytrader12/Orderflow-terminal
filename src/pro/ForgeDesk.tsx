@@ -159,7 +159,7 @@ export function ForgeDesk() {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · best on paper first · losers swapped every minute · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades} trades / ${s.confirm.scalp.hours / 24} days (intraday ${s.confirm.intraday.hours / 24}), PF ${s.confirm.pf}, t ${s.confirm.t}`
+          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · best on paper first · losers swapped every minute · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ trades / ${s.confirm.scalp.hours / 24} days (intraday ${s.confirm.intraday.hours / 24}), PF ${s.confirm.pf}, t ${s.confirm.steps[0][1]} (${s.confirm.t} from ${s.confirm.steps[s.confirm.steps.length - 1][0]} trades)${s.turns?.n ? ` · reversals taken ${s.turns.n}, ${s.turns.savedR >= 0 ? "+" : "−"}${Math.abs(s.turns.savedR).toFixed(1)}R against holding` : ""}`
           : "Auto-paper off"}
       </div>
       {!s.deployed.length ? (
@@ -660,7 +660,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
         </div>
       )}
       {d.confirmed && d.mode !== "live" && <div className="hft-gaps ok">Confirmed — it stays on paper until you set it live.</div>}
-      {d.failedOpt && <div className="hft-gaps warn">{d.failedOpt.why} — kept because {d.mode === "live" ? "it is set live" : "it is pinned"}.</div>}
+      {d.failedOpt && <div className="hft-gaps warn">{d.failedOpt.why} — kept because {d.mode === "live" ? "it is set live" : d.pinned ? "it is pinned" : "it is in profit on paper"}.</div>}
       {d.cycle && (
         <div className={`hft-gaps ${d.cycle.state === "probation" ? "" : "warn"}`} title={d.cycle.why} data-forge-cycle>
           {d.cycle.state === "learning" ? "Losing — reviewing its losses" : d.cycle.state === "reopt" ? "Losing — re-optimising" : `Probation after it ${d.cycle.how}: ${d.cycle.since}/${d.cycle.need} trades${d.cycle.avgR !== null && Number.isFinite(d.cycle.avgR) ? `, ${sR(d.cycle.avgR)} R a trade` : ""} — dropped if still losing`}

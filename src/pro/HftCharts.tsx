@@ -36,6 +36,8 @@ function stopWord(p: NonNullable<HftChart["pos"]>) {
   if (p.be || (r0 > 0 && Math.abs(kept) < 0.01)) return "BREAKEVEN";
   return "STOP";
 }
+/** the position manager's gauge: which signs of a turn are against the trade */
+const gaugeTip = (g: NonNullable<NonNullable<HftChart["pos"]>["gauge"]>) => `Signs of a reversal: ${g.signs.length ? g.signs.join(", ") : "none"}. At ${g.need} of ${g.of}, with half of the run given back, the profit is taken.`;
 const barName = (ms: number) => (ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000}h` : ms >= 60_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 1000)}s`);
 
 /** the time to the candle's close, as a clock */
@@ -499,7 +501,9 @@ function PositionStrip({ ch, last: read }: { ch: HftChart; last: number | null }
           ["Open profit", inR ? money(openR! * (ch.riskUsd ?? 0)) : `${signed((move / p.entry) * 1e4, 1)} bps`, cls],
           ["Now", inR ? `${signed(openR, 2)}R` : "—", inR ? cls : ""],
           ["R:R", rr !== null ? `1:${f(rr, 1)}` : "—"],
-          ["Stop", p.stop !== undefined && Number.isFinite(p.stop) ? priceFmt(p.stop) : "—"],
+          p.gauge
+            ? ["Reversal", <i title={gaugeTip(p.gauge)} data-hft-gauge>{`${p.gauge.n} of ${p.gauge.of}`}</i>, p.gauge.n >= p.gauge.need ? "down" : ""]
+            : ["Stop", p.stop !== undefined && Number.isFinite(p.stop) ? priceFmt(p.stop) : "—"],
         ]}
       />
     </div>

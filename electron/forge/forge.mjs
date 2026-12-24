@@ -20,7 +20,8 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Engine } from './concepts.mjs';
 import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES, MIN_STOP } from './models.mjs';
-import { BotSim, lifeOf, statsOf, FORGE_COSTS, HOUSE } from './sim.mjs';
+import { BotSim, lifeOf, statsOf, FORGE_COSTS, HOUSE, PM } from './sim.mjs';
+import { COUNT, GAUGE_WARM, SIGNS, TurnLog, gaugeNow, signNames } from './gauge.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
 import { mergeBars, readRows, tailRows, barsFile, pairOf } from './bars.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
@@ -75,20 +76,32 @@ export const FORGE_DEFAULTS = {
  * Confirmed (ready for live): far enough up the gauntlet, and a paper record on Hyperliquid's live minutes
  * that matches the test — enough trades over enough time, in profit, clearly, keeping at least half its
  * tested edge — with parameters the re-tuner has stopped changing.
- * The bar is set by how often luck gets past it, on trades of unseen months redrawn at a known edge: a bot
- * losing 0.06 R a trade passes 1 to 2 times in 100 (with 30 trades, PF 1.2, t 1.5: 7 to 9), one that breaks even
- * 9 (24), one making 0.2 R about 95, after some 55 trades.
+ * The bar is set by how often luck gets past it, on trades of unseen months redrawn at a known edge and looked at
+ * after every trade up to the 60th: a bot losing 0.06 R a trade passes 1.8 times in 100, one that breaks even 4.6,
+ * one making 0.2 R 54 (after about 36 trades), one making 0.3 R 85 (after about 31). Waiting for 40 trades and t 2
+ * whatever the record passed 1.5, 3.9, 52 and 84: a strong record need not wait, so fewer trades ask for a higher t.
  */
 export const CONFIRM = {
-  scalp: { trades: 40, hours: 7 * 24 },
-  intraday: { trades: 40, hours: 14 * 24 },
+  scalp: { trades: 20, hours: 3 * 24 },
+  intraday: { trades: 20, hours: 5 * 24 },
   pf: 1.25,
+  /** the t a record of this many trades must show */
+  steps: [
+    [20, 2.5],
+    [30, 2.2],
+    [40, 2],
+  ],
   t: 2,
   keep: 0.5,
   stage: 'nudge',
   /** no parameter change in this long */
   settledMs: 12 * HOUR,
 };
+export const needT = (n) => CONFIRM.steps.reduce((t, [k, v]) => (n >= k ? v : t), CONFIRM.steps[0][1]);
+/** a bot with this many paper trades, in profit, is proving itself: its settings are left alone */
+export const PROVING = 5;
+/** a pattern that comes back within this long carries on with the paper record it had */
+const PAST_MS = 30 * DAY;
 /**
  * A bot reaches paper as soon as it shows signs of life: it passed parameter optimisation (the breeder's
  * training step). It is dropped only when it no longer passes it: every 6 hours it is re-optimised on the
@@ -117,12 +130,10 @@ export const LOSING = { trades: 12, avgR: -0.08, t: -1 };
  * `days`), and if it is still losing it is dropped and the strongest bot waiting takes its place.
  */
 export const CYCLE = { trades: 8, days: 2, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
-/** training while running: a closed trade that had run `peak` R and kept under `keep` of it re-fits the exits (at most once per `gapMs`) */
 /** two bots whose last this many paper trades are the same (coin, time, side) are one bot twice */
 export const DUP_TRADES = 5;
 /** optimisations kept on the Optimisation desk's log */
 export const OPT_LOG = 40;
-export const GIVEBACK = { peak: 2.5, keep: 0.4, gapMs: 60 * 60_000 };
 /** a bot dropped for failing re-optimisation is not loaded again for this long (unless bred again later) */
 const DROP_MS = 24 * HOUR;
 /** live trial: half the risk, judged against its paper twin */
@@ -229,6 +240,13 @@ export class ForgeDesk {
     this.dropped = s.dropped ?? {};
     /** patterns that failed on paper: key → { until, why } */
     this.bench = s.bench ?? {};
+    /** the paper record of each pattern that left the desk: it carries on if the pattern comes back */
+    this.past = s.past ?? {};
+    /** what closing on a turn was worth, from the desk's own trades (gauge.mjs) */
+    this.turns = new TurnLog(s.turns);
+    /** open paper trades kept through a change of settings: bot → coin → { sim, at } */
+    this.heldSims = new Map();
+    this.gauges = new Map();
     this.swaps = [];
     /** every model's paper trades so far (kept when its bots go): what the breeder weighs its islands by */
     this.modelLife = s.modelLife ?? this.countModels(s);
@@ -241,6 +259,7 @@ export class ForgeDesk {
     if ((s.cfgV ?? 1) < 5) this.widenStops();
     if ((s.cfgV ?? 1) < 6) this.houseRules();
     if ((s.cfgV ?? 1) < 7) this.raiseBar();
+    if ((s.cfgV ?? 1) < 8) this.oneManager();
     this.offers = s.offers ?? {};
     this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
     this.dailySent = s.dailySent ?? '';
@@ -326,10 +345,12 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 7,
+        cfgV: 8,
         cfg: this.cfg,
         dropped: this.dropped,
         bench: this.bench,
+        past: this.past,
+        turns: this.turns.rows,
         modelLife: this.modelLife,
         cands: this.cands,
         deployed: this.deployed,
@@ -694,6 +715,21 @@ export class ForgeDesk {
     }
   }
 
+  /**
+   * v8: one position manager for every bot (sim.mjs PM) in place of the fitted breakeven, lock and momentum
+   * average. Settings and records stay; the final check before live runs again, as the exits are new.
+   */
+  oneManager() {
+    for (const x of [...this.cands, ...this.deployed]) {
+      if (!x.g) continue;
+      x.g = { ...x.g, be: PM.be, lk: PM.lk, lkAt: PM.lkAt };
+      // (Power of 3 has a rule of its own under this name)
+      if (typeof x.g.mo === 'number') x.g.mo = 0;
+      x.key = this.keyOf(x.model, x.g);
+      x.finalCheck = null;
+    }
+  }
+
   /** the queue the Optimisation desk shows: the bots due a re-fit, in the order they will be served */
   optQueue() {
     const now = this.now();
@@ -910,6 +946,7 @@ export class ForgeDesk {
       retestedAt: 0,
     };
     this.deployed.push(d);
+    this.carryOver(d);
     this.records[d.id] ??= { trades: [], tot: null, curve: [], from: this.now() };
     this.attachLater(d);
     this.syncFeeds();
@@ -919,12 +956,32 @@ export class ForgeDesk {
     return d;
   }
 
+  /** a pattern that was on paper before carries on with its record, losses and all (its time off the desk not counted) */
+  carryOver(d) {
+    const now = this.now();
+    for (const [k, x] of Object.entries(this.past)) if (now - x.at > PAST_MS || !this.records[x.id]) delete this.past[k];
+    const pk = patternKey(d.model, d.g);
+    const x = this.past[pk];
+    if (!x || x.style !== d.style) return;
+    delete this.past[pk];
+    const rec = this.records[x.id];
+    if (x.id !== d.id) delete this.records[x.id];
+    this.records[d.id] = { ...rec, from: (rec.from ?? x.at) + (now - x.at) };
+    d.mins = x.mins;
+    // what it is judged for dropping on starts afresh: it was found again since
+    d.cycle = { state: 'ok', from: now };
+    d.params[0].why = `found again: its ${rec.tot.n} paper trades carry on`;
+  }
+
   undeploy(id, why = 'retired') {
     const d = this.deployed.find((x) => x.id === id);
     if (!d) throw new Error('not on paper');
     if (d.mode === 'live' && [...this.live.pos.values()].some((p) => p.id === id && p.state !== 'done')) throw new Error('it has a live position open — wait for it to close, or use the kill switch');
     this.detach(d);
     this.deployed = this.deployed.filter((x) => x.id !== id);
+    this.heldSims.delete(id);
+    const pk = patternKey(d.model, d.g);
+    if (this.records[id]?.tot?.n && !this.deployed.some((x) => patternKey(x.model, x.g) === pk)) this.past[pk] = { id, style: d.style, mins: d.mins ?? 0, at: this.now() };
     if (this.finalsOut.delete(id)) this.worker?.postMessage({ type: 'finalCancel', id });
     this.say(`${d.name}: ${why}`);
     this.syncFeeds();
@@ -947,8 +1004,54 @@ export class ForgeDesk {
       E.users.add(d.id);
       r.keys.set(coin, key);
       r.bots.set(coin, new Bot(d.model, d.g));
-      r.sims.set(coin, new BotSim({ costs: this.cfg.costs, keep: 50 }));
+      r.sims.set(coin, this.heldSim(d, coin) ?? new BotSim({ costs: this.cfg.costs, keep: 50, verified: (n) => this.turns.verified(d.style, n), onTurn: (n, closed, held) => this.turns.add(d.style, n, closed, held) }));
     }
+  }
+
+  /** the open paper trades of a bot whose settings are about to change: they run to their own end */
+  holdSims(d) {
+    const sims = [...(this.run.get(d.id)?.sims ?? [])].filter(([, s]) => s.state === 'in');
+    if (sims.length) this.heldSims.set(d.id, new Map(sims.map(([c, sim]) => [c, { sim, at: this.feeds.get(c)?.lastT ?? 0 }])));
+  }
+
+  /** …taken up again, through the minutes that closed while the new settings loaded */
+  heldSim(d, coin) {
+    const m = this.heldSims.get(d.id);
+    const x = m?.get(coin);
+    if (!x) return null;
+    m.delete(coin);
+    if (!m.size) this.heldSims.delete(d.id);
+    const f = this.feeds.get(coin);
+    const waiting = f?.wait[0]?.b.t ?? Infinity;
+    for (const b of f?.done ?? []) {
+      if (b.t <= x.at || b.t >= waiting || x.sim.state !== 'in') continue;
+      const tr = x.sim.bar(b.t, b.o, b.h, b.l, b.c);
+      if (tr) this.paperTrade(d, coin, tr);
+    }
+    return x.sim;
+  }
+
+  /** a coin's minutes up to `t`, enough for the gauge: the live ones, the stored ones before them */
+  minutesTo(coin, t) {
+    const from = t - (GAUGE_WARM + 30) * MIN;
+    const done = this.feeds.get(coin)?.done ?? [];
+    let hi = done.length;
+    while (hi > 0 && done[hi - 1].t > t) hi--;
+    let lo = hi;
+    while (lo > 0 && done[lo - 1].t > from) lo--;
+    const live = done.slice(lo, hi);
+    const first = live[0]?.t ?? t + MIN;
+    return first > from + MIN ? [...this.chartRows(coin, from, first), ...live] : live;
+  }
+
+  /** the momentum gauge of a coin at the minute that opened at `t` (gauge.mjs), or null with too little history */
+  gaugeAt(coin, t) {
+    const had = this.gauges.get(coin);
+    if (had?.t === t) return had.g;
+    const pair = new Map(this.minutesTo(pairOf(coin), t).map((b) => [b.t, b.c]));
+    const g = gaugeNow(this.minutesTo(coin, t).map((b) => ({ h: b.h, l: b.l, c: b.c, v: b.v, pc: pair.get(b.t) })));
+    this.gauges.set(coin, { t, g });
+    return g;
   }
 
   /** a bot put on paper (or re-tuned) while the desk runs loads in the background slices too: a generation can send a dozen at once */
@@ -1096,14 +1199,17 @@ export class ForgeDesk {
 
   /** a closed minute of a coin: every bot's paper fills, then the engines, then the bots' decisions */
   onMinute(coin, b) {
-    // a live position's momentum exit reads closed minutes
-    if (this.exNow() - (b.t + MIN) < FRESH_MS) this.live.minute?.(coin, b.c);
+    // the gauge is read only for a coin with a trade on
+    const real = this.live.pos?.get(coin)?.state === 'open' && this.exNow() - (b.t + MIN) < FRESH_MS;
+    const on = real || this.deployed.some((d) => d.on !== false && this.run.get(d.id)?.sims.get(coin)?.state === 'in');
+    const g = on ? this.gaugeAt(coin, b.t) : null;
+    if (real) this.live.minute?.(coin, b.c, g, (style, n) => this.turns.verified(style, n));
     for (const d of this.deployed) {
       if (d.on === false) continue;
       const r = this.run.get(d.id);
       const sim = r?.sims.get(coin);
-      if (!sim || sim.state === 'flat') continue;
-      const tr = sim.bar(b.t, b.o, b.h, b.l, b.c);
+      if (!sim || (sim.state === 'flat' && !sim.ghosts.length)) continue;
+      const tr = sim.bar(b.t, b.o, b.h, b.l, b.c, g);
       if (tr) this.paperTrade(d, coin, tr);
     }
     const pair = this.pairBar(coin, b.t);
@@ -1154,21 +1260,7 @@ export class ForgeDesk {
     }
     this.onTrade({ ...t, id: d.id, name: d.name, live: false });
     this.emit('trade', { id: d.id, coin, r: tr.r, why: tr.why });
-    this.gaveBack(d, tr);
     this.persistSoon();
-  }
-
-  /** training while it runs: a trade that gave back most of a big run re-fits its management on the newest data now */
-  gaveBack(d, tr) {
-    const peak = tr.peak ?? 0;
-    if (!d || !(peak >= GIVEBACK.peak) || !(tr.r < peak * GIVEBACK.keep)) return;
-    const now = this.now();
-    d.givebacks = (d.givebacks ?? 0) + 1;
-    if (now - (d.gaveBackAt ?? 0) < GIVEBACK.gapMs || ['reopt', 'learning'].includes(d.cycle?.state)) return;
-    d.gaveBackAt = now;
-    d.retunedAt = 0;
-    d.reoptWhy = `gave back a ${peak.toFixed(1)}R run (closed ${fmtR(tr.r)}R)`;
-    this.say(`${d.name}: gave back ${peak.toFixed(1)}R → ${fmtR(tr.r)}R — re-fitting its exits`);
   }
 
   lifeOf(d) {
@@ -1732,7 +1824,17 @@ export class ForgeDesk {
     if (res.card) d.patternNow = res.card;
     const why = d.reoptWhy;
     d.reoptWhy = null;
-    const kept = d.pinned || d.mode === 'live';
+    const own = d.pinned || d.mode === 'live';
+    // making money on trades nobody chose: the desk neither drops it for what an old history says nor, on a
+    // scheduled re-fit, swaps the settings that are proving themselves
+    const life = this.lifeOf(d);
+    const proving = life.trades >= PROVING && life.sumR > 0;
+    const kept = own || proving;
+    const frozen = !!res.changed && res.passes !== false && proving && !why;
+    if (frozen) {
+      res = { ...res, changed: false };
+      d.lastRetune.changed = false;
+    }
     this.logOpt(d, {
       kind: 'retune',
       why: why ?? 'scheduled re-fit (every 6 h)',
@@ -1747,13 +1849,14 @@ export class ForgeDesk {
       curve: res.curve ?? [],
       window: res.window ?? null,
       report: res.report ?? null,
+      ...(frozen ? { note: 'in profit on paper: its settings stay while it proves itself' } : {}),
     });
     if (res.passes === false) {
       const best = res.best ? ` (best after re-fitting the execution to its pattern's newest statistics: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
-      // pinned or live: never dropped by the desk — you decide
-      if (d.pinned || d.mode === 'live') {
+      // pinned or live: never dropped by the desk — you decide; in profit on paper: it stays, and is re-fitted again
+      if (kept) {
         d.failedOpt = { at: this.now(), why: `failed re-optimisation on the newest data${best}` };
-        this.say(`${d.name} no longer passes re-fit${best} — kept (${d.mode === 'live' ? 'live' : d.pinned ? 'pinned' : 'yours'})`, 'warn');
+        this.say(`${d.name} no longer passes re-fit${best} — kept (${d.mode === 'live' ? 'live' : d.pinned ? 'pinned' : 'in profit on paper'})`, 'warn');
         return;
       }
       if ([...this.live.pos.values()].some((p) => p.id === d.id && p.state !== 'done')) return;
@@ -1769,6 +1872,7 @@ export class ForgeDesk {
     const was = engineKey(old);
     // a live bot with a position open keeps its genes until it is flat
     if (d.mode === 'live' && [...this.live.pos.values()].some((p) => p.id === d.id)) return;
+    this.holdSims(d);
     this.detach(d);
     d.g = res.g;
     d.key = this.keyOf(d.model, d.g);
@@ -1781,11 +1885,12 @@ export class ForgeDesk {
     this.say(`${d.name} re-tuned on the newest data (${changes(old, res.g)})${was !== engineKey(res.g) ? ' — new structure' : ''}`);
   }
 
-  /** the record confirmation judges: since its latest lesson (new rules, a new record), else all of it */
+  /** the record confirmation judges: all of it — or, once long enough, the part since its latest lesson if that is the stronger */
   confirmLife(d, life = this.lifeOf(d)) {
     if (!d.lessonAt) return life;
     const tr = this.tradesSince(d, d.lessonAt);
     const s = rStats(tr);
+    if (tr.length < (CONFIRM[d.style] ?? CONFIRM.scalp).trades || !(s.t > life.t)) return life;
     const up = tr.reduce((a, x) => a + Math.max(0, x.r), 0);
     const dn = tr.reduce((a, x) => a - Math.min(0, x.r), 0);
     return { ...life, trades: tr.length, wins: tr.filter((x) => x.r > 0).length, avgR: s.avgR, t: s.t, pf: dn > 0 ? up / dn : up > 0 ? Infinity : NaN, sumR: up - dn };
@@ -1868,6 +1973,7 @@ export class ForgeDesk {
       d.reoptWhy = why;
       return;
     }
+    this.holdSims(d);
     this.detach(d);
     d.g = res.g;
     d.lessonAt = this.now();
@@ -1902,10 +2008,11 @@ export class ForgeDesk {
     if (hours < need.hours) out.push(`${Math.floor(hours / 24)} of ${need.hours / 24} days on paper`);
     if (life.trades >= 5) {
       if (!(life.pf >= CONFIRM.pf)) out.push(`profit factor ${fmt(life.pf)} (needs ${CONFIRM.pf})`);
-      if (!(life.t >= CONFIRM.t)) out.push(`t ${fmt(life.t)} (needs ${CONFIRM.t})`);
+      if (!(life.t >= needT(life.trades))) out.push(`t ${fmt(life.t)} (needs ${needT(life.trades)})`);
       const tested = d.report?.all?.avgR ?? NaN;
       if (Number.isFinite(tested) && !(life.avgR >= tested * CONFIRM.keep)) out.push(`paper ${fmtR(life.avgR)} R a trade, under half the tested ${fmtR(tested)}`);
     }
+    if (d.failedOpt) out.push('failed its latest re-fit on history — tried again every 6 h');
     const settled = this.now() - (d.settledAt ?? d.at);
     if (settled < CONFIRM.settledMs) out.push(`parameters changed ${Math.round(settled / HOUR)} h ago — settling`);
     return out;
@@ -2158,7 +2265,6 @@ export class ForgeDesk {
     if (tr.r > 0) T.up += tr.r;
     else T.dn -= tr.r;
     if (d?.trial) d.trial.live.push(tr.r);
-    this.gaveBack(d, tr);
     this.onTrade(tr);
     this.say(`${tr.name}: live ${tr.coin} closed (${tr.why}) ${tr.usd >= 0 ? '+' : '−'}$${Math.abs(tr.usd).toFixed(2)}`);
     this.save();
@@ -2332,7 +2438,7 @@ export class ForgeDesk {
     }
     const sim = r?.sims.get(c);
     const P = sim?.pos;
-    const pos = P ? { dir: P.dir, entry: P.entry, at: P.at, maker: !!P.maker, stop: P.stop, stop0: P.stop0, target: P.target, be: !!P.beDone, locked: !!P.locked, peak: P.peak ?? 0 } : null;
+    const pos = P ? { dir: P.dir, entry: P.entry, at: P.at, maker: !!P.maker, stop: P.stop, stop0: P.stop0, target: P.target, be: !!P.beDone, locked: !!P.locked, peak: P.peak ?? 0, gauge: this.gaugeView(c, P.dir) } : null;
     const rest = sim?.order ? [{ dir: sim.order.dir, px: sim.order.entry }] : [];
     const rrOf = (x) => (x.stop !== undefined && x.target !== undefined && Math.abs(x.entry - x.stop) > 0 ? Math.abs(x.target - x.entry) / Math.abs(x.entry - x.stop) : null);
     const trades = (rec?.trades ?? []).filter((x) => x.coin === c && x.t1 >= from).map((x) => ({ t0: x.t0, t1: x.t1, dir: x.dir, entry: x.entry, exit: x.exit, net: x.net, r: x.r, why: x.why, rr: rrOf(x), peak: x.peak }));
@@ -2365,6 +2471,15 @@ export class ForgeDesk {
       unit: 'R',
       riskUsd: this.cfg.gate.riskUsd,
     };
+  }
+
+  /** the gauge beside a position: how many of the six signs are against it, and which */
+  gaugeView(coin, dir) {
+    const t = this.feeds.get(coin)?.lastT;
+    const g = t > 0 ? this.gaugeAt(coin, t) : null;
+    if (!g) return null;
+    const m = dir > 0 ? g.L : g.S;
+    return { n: COUNT[m], of: SIGNS.length, need: PM.signs, signs: signNames(m) };
   }
 
   /** everything the Forge window shows */
@@ -2417,7 +2532,7 @@ export class ForgeDesk {
         g: d.g,
       };
     });
-    const liveOpen = this.live.open.map((p) => ({ id: p.id, name: p.name, coin: p.coin, dir: p.dir, state: p.state, entry: p.entryPx, stop: p.stop, target: p.target, size: p.filled || p.size, riskUsd: p.riskUsd, at: p.at, error: p.lastError ?? null }));
+    const liveOpen = this.live.open.map((p) => ({ id: p.id, name: p.name, coin: p.coin, dir: p.dir, state: p.state, entry: p.entryPx, stop: p.stop, target: p.target, size: p.filled || p.size, riskUsd: p.riskUsd, at: p.at, error: p.lastError ?? null, peak: p.peak ?? 0, gauge: p.state === 'open' ? this.gaugeView(p.coin, p.dir) : null }));
     return {
       cfg: this.cfg,
       armed: this.armed,
@@ -2434,6 +2549,7 @@ export class ForgeDesk {
       stages: STAGES.map((s) => ({ id: s, word: STAGE_WORD[s] })),
       models: MODEL_IDS.map((m) => ({ id: m, name: MODELS[m].name, title: MODELS[m].title, school: MODELS[m].school, source: SOURCES[m] })),
       confirm: CONFIRM,
+      turns: this.turns.summary(),
       minTrades: MIN_TRADES,
       opt: this.optView(now),
     };

@@ -6,7 +6,8 @@
 // cancelled and the position closed; the breakeven rule moves the stop. Positions are saved, and on
 // start-up each one is checked against the exchange before anything else happens.
 
-import { managed, MAX_HOLD } from './sim.mjs';
+import { managed, fading, PM, MAX_HOLD } from './sim.mjs';
+import { COUNT } from './gauge.mjs';
 const DONE = new Set(['closed', 'canceled', 'cancelled', 'expired', 'rejected']);
 
 /** the price the test would have had at the exit: the stop's or the target's own, else the price then */
@@ -52,7 +53,8 @@ export class ForgeLive {
   }
 
   restore(list = []) {
-    for (const p of list) if (p && p.coin && p.state !== 'done') this.pos.set(p.coin, p);
+    // a position from before the position manager gets it too
+    for (const p of list) if (p && p.coin && p.state !== 'done') this.pos.set(p.coin, p.pm === undefined ? { ...p, ...managed({}), mo: undefined } : p);
   }
   snapshot() {
     return this.open.map((p) => ({ ...p }));
@@ -90,12 +92,11 @@ export class ForgeLive {
       stop: ord.stop,
       stop0: ord.stop,
       target: ord.target,
-      // every trade is managed (sim.mjs managed): the same breakeven and profit lock as on paper
-      ...managed(ord, entry, ord.stop, ord.target),
+      // every trade is managed (sim.mjs PM): the same breakeven, lock and turn as on paper
+      ...managed(ord),
+      style: d.style ?? 'scalp',
       beDone: false,
-      mo: ord.mo ?? 0,
       peak: 0,
-      ema: NaN,
       locked: false,
       exitNow: false,
       riskUsd,
@@ -220,7 +221,7 @@ export class ForgeLive {
     }
     const px = this.priceOf(p.coin);
     const risk = Math.abs(p.entryPx - p.stop0);
-    // the momentum exit (decided on a closed minute, see minute()): out at market
+    // the move has turned (decided on a closed minute, see minute()): the profit taken at market
     if (p.exitNow) {
       await this.cancelBoth(p, secret);
       await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short');
@@ -244,12 +245,20 @@ export class ForgeLive {
     }
   }
 
-  /** a closed minute on a coin: the momentum exit's average, and its verdict for the next pass */
-  minute(coin, close) {
+  /**
+   * A closed minute on a coin with the gauge's reading ({ L, S }, gauge.mjs): the paper simulator's turn, on the
+   * real position — in profit after its costs, half of its run given back, and enough signs against it.
+   * `verified(style, signs)`: the desk's record of what such turns were worth. The next pass closes it.
+   */
+  minute(coin, close, g = null, verified = () => true) {
     const p = this.pos.get(coin);
-    if (!p || p.state !== 'open' || !(p.mo > 0) || !(close > 0) || !(p.entryPx > 0)) return;
-    p.ema = Number.isFinite(p.ema) ? p.ema + (2 / (p.mo + 1)) * (close - p.ema) : p.entryPx;
-    if (p.peak >= 1 && (close - p.ema) * p.dir < 0 && (close - p.entryPx) * p.dir > 0) p.exitNow = true;
+    if (!g || !p || p.state !== 'open' || p.pm === false || !(close > 0) || !(p.entryPx > 0)) return;
+    const risk = Math.abs(p.entryPx - p.stop0);
+    const n = COUNT[p.dir > 0 ? g.L : g.S];
+    const move = (close - p.entryPx) * p.dir;
+    if (!(risk > 0) || n < PM.signs || !fading(p.peak ?? 0, move / risk)) return;
+    const cost = ((p.maker ? this.fees.makerBps : this.fees.takerBps) + this.fees.takerBps + this.slipBps) / 1e4;
+    if (move > p.entryPx * cost && verified(p.style ?? 'scalp', n)) p.exitNow = true;
   }
 
   /** the stop moved on the exchange: the new one placed before the old one goes, never none */

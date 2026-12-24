@@ -186,23 +186,105 @@ describe('Bot Forge desk', () => {
     fd.stop();
   });
 
-  it('training while it runs: a trade that gives back a big run re-fits its exits now, at most once an hour', () => {
-    const { fd, tick } = desk();
-    fd.addCand(cand('crt', 1, 'trained'), ['BTC']);
+  /** a bot on paper with `n` closed trades of `r` each */
+  const withRecord = (fd, tick, n, r) => {
+    fd.addCand(cand('crt', 1, 'nudge'), ['BTC']);
     fd.roster();
     const d = fd.deployed[0];
-    d.retunedAt = fd.now();
-    const t1 = fd.now();
-    fd.paperTrade(d, 'BTC', { t0: t1 - 30 * MIN, t1, dir: 1, r: 2.9, net: 1, peak: 3.4, why: 'momentum' });
-    expect(d.retunedAt).toBe(t1);
-    fd.paperTrade(d, 'BTC', { t0: t1 - 30 * MIN, t1, dir: 1, r: -1, net: -1, peak: 8, why: 'stop' });
-    expect(d.retunedAt).toBe(0);
-    expect(d.reoptWhy).toMatch(/gave back a 8\.0R run/);
-    d.retunedAt = fd.now();
-    tick(10 * MIN);
-    fd.paperTrade(d, 'BTC', { t0: t1, t1: fd.now(), dir: 1, r: 0.2, net: 0, peak: 4, why: 'stop' });
-    expect(d.retunedAt).not.toBe(0);
-    expect(d.givebacks).toBe(2);
+    for (let i = 0; i < n; i++) {
+      tick(60 * MIN);
+      fd.paperTrade(d, 'BTC', { t0: fd.now() - 30 * MIN, t1: fd.now(), dir: 1, entry: 100, exit: 101, stop: 99, target: 102, r: i % 2 ? r + 0.5 : r - 0.5, net: r * 100, why: 'target' });
+    }
+    return d;
+  };
+  const refit = (d, over = {}) => ({ changed: true, passes: true, g: { ...d.g, hold: d.g.hold + 30 }, best: { trades: 90, avgR: 0.3, pf: 1.6, t: 2.6 }, before: { rec: 0.1, all: 0.2 }, after: { rec: 0.3, all: 0.3 }, ...over });
+
+  it('a bot in profit on paper keeps its settings through a scheduled re-fit, and is not dropped when one fails', () => {
+    const { fd, tick } = desk();
+    const d = withRecord(fd, tick, 6, 0.4);
+    const g = d.g;
+    fd.applyRetune(d.id, refit(d));
+    expect(d.g).toBe(g);
+    expect(d.settledAt).toBeUndefined();
+    expect(fd.optLog[0].note).toMatch(/settings stay/);
+    fd.applyRetune(d.id, refit(d, { changed: false, passes: false }));
+    expect(fd.deployed).toContain(d);
+    expect(fd.gaps(d).join()).toMatch(/failed its latest re-fit/);
+    expect(() => fd.setMode(d.id, 'live')).toThrow(/failed its latest/);
+    // asked by you: taken — and the record stays
+    d.reoptWhy = 'asked by you';
+    fd.applyRetune(d.id, refit(d));
+    expect(d.g.hold).toBe(g.hold + 30);
+    expect([fd.lifeOf(d).trades, d.failedOpt]).toEqual([6, null]);
+    fd.stop();
+  });
+
+  it('a losing bot is still re-fitted and dropped as before', () => {
+    const { fd, tick } = desk();
+    const d = withRecord(fd, tick, 6, -0.4);
+    const hold = d.g.hold;
+    fd.applyRetune(d.id, refit(d));
+    expect(d.g.hold).toBe(hold + 30);
+    fd.applyRetune(d.id, refit(d, { changed: false, passes: false }));
+    expect(fd.deployed).not.toContain(d);
+    fd.stop();
+  });
+
+  it('a pattern that leaves the desk and comes back carries on with its paper record, its time away not counted', () => {
+    const { fd, tick } = desk();
+    const d = withRecord(fd, tick, 6, -0.1);
+    d.mins = 300;
+    const from = fd.records[d.id].from;
+    fd.undeploy(d.id, 'dropped');
+    fd.cands = [];
+    tick(5 * 86_400_000);
+    // found again with another fit: another bot id, the same pattern
+    const again = cand('crt', 1, 'nudge');
+    again.g = { ...again.g, hold: again.g.hold + 60 };
+    fd.addCand(again, ['BTC']);
+    fd.roster();
+    const e = fd.deployed[0];
+    expect(e.id).not.toBe(d.id);
+    expect([fd.lifeOf(e).trades, e.mins, fd.records[e.id].from - from]).toEqual([6, 300, 5 * 86_400_000]);
+    expect(fd.lifeOf(e).sumR).toBeCloseTo(-0.6);
+    fd.stop();
+  });
+
+  it('a lesson does not set the record back to nothing', () => {
+    const { fd, tick } = desk();
+    const d = withRecord(fd, tick, 10, 0.2);
+    tick(MIN);
+    d.lessonAt = fd.now();
+    expect(fd.confirmLife(d).trades).toBe(10);
+    fd.stop();
+  });
+
+  it('an open paper trade runs on through a change of settings', () => {
+    const { fd } = desk();
+    fd.addCand(cand('crt', 1, 'nudge'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    const sim = fd.run.get(d.id).sims.get('BTC');
+    sim.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 102, hold: 60, ttl: fd.now() + 10 * MIN }, fd.now());
+    sim.bar(fd.now(), 100, 100.1, 99.9, 100);
+    expect(sim.state).toBe('in');
+    d.reoptWhy = 'asked by you';
+    fd.applyRetune(d.id, refit(d));
+    expect(fd.run.get(d.id).sims.get('BTC')).toBe(sim);
+    fd.stop();
+  });
+
+  it('one position manager: bots saved with fitted exits take it, settings and record otherwise untouched', () => {
+    const { fd } = desk();
+    fd.addCand(cand('crt', 1, 'nudge'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    d.g = { ...d.g, be: 1.5, lk: 0.3, lkAt: 1, mo: 30 };
+    d.finalCheck = { gKey: 'x', state: 'passed' };
+    const { be, lk, lkAt, mo, ...rest } = d.g;
+    fd.oneManager();
+    expect(d.g).toEqual({ ...rest, be: 1, lk: 0.5, lkAt: 2, mo: 0 });
+    expect(fd.finalOf(d).state).toBe('none');
     fd.stop();
   });
 
@@ -358,9 +440,11 @@ describe('Bot Forge desk', () => {
     fd.roster();
     const d = fd.deployed[0];
     expect(fd.gaps(d).length).toBeGreaterThan(0);
-    // 40 paper trades over eight days, profitable and steady; thirty are not enough
+    // 40 paper trades over eight days, profitable and steady; fifteen are not enough, and few trades need a higher t
     for (let i = 0; i < 40; i++) {
-      if (i === 30) expect(fd.gaps(d)).toContain('30 of 40 paper trades');
+      if (i === 15) expect(fd.gaps(d)).toContain('15 of 20 paper trades');
+      if (i === 21) expect(fd.gaps(d).join()).toMatch(/needs 2\.5/);
+      if (i === 39) expect(fd.gaps(d).join()).not.toMatch(/paper trades/);
       tick(5 * 3_600_000);
       const r = i % 3 === 2 ? -1 : 1;
       fd.paperTrade(d, 'BTC', { t0: fd.now() - MIN, t1: fd.now(), dir: 1, entry: 100, exit: 101, net: r * 20, gross: r * 22, r, why: r > 0 ? 'target' : 'stop' });
@@ -690,7 +774,7 @@ describe('Bot Forge live orders', () => {
 
   it('manages a live run: the stop follows the run once it has gone far enough, and momentum turning takes the profit', async () => {
     const { ccxt, live, closed, setPx } = setup();
-    await live.enter(bot, 'BTC', { dir: 1, type: 'market', stop: 99, target: 120, hold: 600, lk: 0.5, lkAt: 3, mo: 10 }, { riskUsd: 5, maxUsd: 10_000 });
+    await live.enter(bot, 'BTC', { dir: 1, type: 'market', stop: 99, target: 120, hold: 600 }, { riskUsd: 5, maxUsd: 10_000 });
     ccxt.status.set(ccxt.orders[0].id, { status: 'closed', filled: 5, average: 100 });
     await live.tick();
     const first = ccxt.orders.find((o) => o.type === 'stop-market');
@@ -706,14 +790,21 @@ describe('Bot Forge live orders', () => {
     expect(last.triggerPrice).toBeCloseTo(104, 5);
     expect(ccxt.cancelled).toContain(first.id);
     expect(live.pos.get('BTC').peak).toBeCloseTo(8);
-    // the run fades: closes back under the average while still in profit → out at market next pass
+    // the run fades: half given back, and the gauge's signs agree → out at market next pass
     expect(ccxt.closed.length).toBe(0);
-    for (const c of [107, 106, 105]) live.minute('BTC', c);
-    setPx(105);
+    // three signs are a pause, not a turn; four with little of the run given back neither
+    live.minute('BTC', 103.9, { L: 0b000111, S: 0 });
+    live.minute('BTC', 107, { L: 0b011111, S: 0 });
+    // a turn the desk's record does not believe is held through
+    live.minute('BTC', 103.9, { L: 0b001111, S: 0 }, () => false);
+    await live.tick();
+    expect(ccxt.closed.length).toBe(0);
+    live.minute('BTC', 103.9, { L: 0b001111, S: 0 });
+    setPx(103.9);
     await live.tick();
     expect(ccxt.closed).toEqual([{ sym: 'BTC/USDC:USDC', side: 'long' }]);
     expect(closed[0].why).toBe('momentum');
-    expect(closed[0].r).toBeGreaterThan(4.5);
+    expect(closed[0].r).toBeGreaterThan(3.5);
     expect(closed[0].peak).toBeCloseTo(8);
   });
 
@@ -747,12 +838,12 @@ describe('Bot Forge optimisation desk', () => {
     expect(fd.view().opt.job).toMatchObject({ id: d.id, type: 'retune', why: 'asked by you' });
     fd.onWorker({ type: 'progress', reqId: req, id: d.id, step: 'fit' });
     expect(fd.view().opt.job.step).toBe('fit');
-    const g2 = { ...d.g, mo: d.g.mo === 10 ? 30 : 10 };
+    const g2 = { ...d.g, hold: d.g.hold + 30 };
     fd.onWorker({ type: 'retuned', reqId: req, id: d.id, result: { changed: true, passes: true, g: g2, best: { trades: 90, avgR: 0.3, pf: 1.6, t: 2.6 }, stats: { trades: 90, avgR: 0.3, pf: 1.6, t: 2.6, winRate: 0.5 }, curve: [[1, 0.3], [2, 0.9]], before: { rec: 0.1, all: 0.2 }, after: { rec: 0.3, all: 0.3 } } });
     const v = fd.view().opt;
     expect(v.job).toBe(null);
     expect(v.log[0]).toMatchObject({ name: d.name, outcome: 'passed · re-fitted', why: 'asked by you' });
-    expect(v.log[0].changes).toMatch(/momentum exit \(min\)/);
+    expect(v.log[0].changes).toMatch(/hold/);
     expect(v.ready.find((r) => r.id === d.id)?.opt.curve.length).toBe(2);
     // a failed optimisation: not allowed live
     d.lastRetune = { passes: false };

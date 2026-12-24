@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { BotSim, managed, MAX_HOLD } from './sim.mjs';
+import { COUNT, TurnLog, gaugeNow, readGauge, signNames } from './gauge.mjs';
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 5, 1);
@@ -32,10 +33,9 @@ describe('position management', () => {
     expect(tr.peak).toBeGreaterThanOrEqual(8);
   });
 
-  it('the stop goes to breakeven by halfway to the target at the latest', () => {
-    // a long from 100, stop 99, target 102 (2 R), fitted breakeven at 1.5 R: managed from 1 R
-    expect(managed({ be: 1.5, lk: 0.3, lkAt: 2 }, 100, 99, 102)).toEqual({ be: 1, lk: 0.3, lkAt: 1.2 });
-    expect(managed({ be: 0, lk: 0 }, 100, 99, 104)).toEqual({ be: 1, lk: 0.5, lkAt: 1.5 });
+  it('the stop goes to breakeven once the trade has run 1 R', () => {
+    expect(managed({ be: 1.5, lk: 0.3 })).toEqual({ be: 1, lk: 0.5, lkAt: 2, pm: true });
+    expect(managed({ raw: true })).toEqual({ be: 0, lk: 0, lkAt: 2, pm: false });
     const s = new BotSim({ costs: COSTS });
     s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 102, hold: 600, ttl: T0 + 10 * MIN, be: 0 }, T0);
     let t = T0;
@@ -57,20 +57,84 @@ describe('position management', () => {
     expect((tr.t1 - tr.t0) / MIN).toBeLessThanOrEqual(MAX_HOLD + 1);
   });
 
-  it('the profit lock keeps most of the run', () => {
-    const s = new BotSim({ costs: COSTS });
-    s.lk = 0.3;
-    const tr = runAndReverse(s);
-    expect(tr.why).toBe('profit lock');
-    expect(tr.r).toBeGreaterThan(5);
+  /** a long from 100 (stop 99, target 110) that ran to +1 R; the next closes come with the gauge's reading */
+  const ran = (o = {}) => {
+    const s = new BotSim({ costs: COSTS, ...o });
+    s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 600, ttl: T0 + 10 * MIN }, T0);
+    let t = T0;
+    const bar = (c, L = 0) => s.bar((t += MIN), c, c + 0.02, c - 0.02, c, { L, S: 63 });
+    bar(100);
+    bar(100.9);
+    return { s, bar };
+  };
+
+  it('a verified turn takes the profit that is there; a pause lets the trade run', () => {
+    const { s, bar } = ran();
+    // half given back but only three signs; all six signs but little given back: held
+    expect([bar(100.4, 0b000111), bar(100.6, 63)]).toEqual([null, null]);
+    const tr = bar(100.4, 0b001111);
+    expect(tr.why).toBe('momentum');
+    expect(tr.r).toBeCloseTo(0.4);
+    expect(s.state).toBe('flat');
   });
 
-  it('the momentum exit gets out when the move turns', () => {
-    const s = new BotSim({ costs: COSTS });
-    s.mo = 10;
-    const tr = runAndReverse(s);
-    expect(tr.why).toBe('momentum');
-    expect(tr.r).toBeGreaterThan(4);
+  it('a turn never closes a trade at a loss, nor one that has not run', () => {
+    const { s, bar } = ran();
+    expect(bar(99.9, 63)).toBe(null);
+    expect(s.state).toBe('in');
+    const n = new BotSim({ costs: COSTS });
+    n.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 600, ttl: T0 + 10 * MIN }, T0);
+    for (const c of [100, 100.3, 100.1]) expect(n.bar(T0 + MIN, c, c, c, c, { L: 63, S: 0 })).toBe(null);
+  });
+
+  it('what holding through a turn would have made is learned, and a kind of turn that does not pay stops being believed', () => {
+    const log = new TurnLog();
+    const seen = [];
+    const { bar } = ran({ verified: (n) => log.verified('scalp', n), onTurn: (...x) => seen.push(x) });
+    expect(bar(100.4, 0b001111).why).toBe('momentum');
+    // …price went on to the target without it
+    for (const c of [102, 106, 110.5]) bar(c);
+    expect(seen.length).toBe(1);
+    expect([seen[0][0], +seen[0][1].toFixed(2), +seen[0][2].toFixed(2)]).toEqual([4, 0.4, 10]);
+    for (let i = 0; i < 60; i++) log.add('scalp', 4, 0.4, i % 3 ? 1.5 : -0.2);
+    expect([log.verified('scalp', 4), log.verified('scalp', 5), log.verified('intraday', 4)]).toEqual([false, true, true]);
+    // not believed: held, and what that made is still noted
+    const h = ran({ verified: (n) => log.verified('scalp', n), onTurn: (...x) => seen.push(x) });
+    expect(h.bar(100.4, 0b001111)).toBe(null);
+    for (const c of [100.1, 98.9]) h.bar(c);
+    expect(seen.length).toBe(2);
+  });
+});
+
+describe('the momentum gauge', () => {
+  /** `n` minutes drifting by `step(i)`, volume heavier on the way */
+  const series = (n, step) => {
+    let c = 100;
+    return Array.from({ length: n }, (_, i) => {
+      const o = c;
+      c += step(i) + Math.sin(i * 1.7) * 0.02;
+      return { o, h: Math.max(o, c) + 0.01, l: Math.min(o, c) - 0.01, c, v: 10, pc: c * 2 };
+    });
+  };
+
+  it('reads a rise as no danger to a long, and a clear fall after it as a turn', () => {
+    const up = series(400, () => 0.02);
+    expect(COUNT[gaugeNow(up).L]).toBeLessThanOrEqual(1);
+    expect(COUNT[gaugeNow(up).S]).toBeGreaterThanOrEqual(4);
+    const turned = series(400, (i) => (i < 360 ? 0.02 : -0.08));
+    expect(COUNT[gaugeNow(turned).L]).toBeGreaterThanOrEqual(5);
+    expect(signNames(gaugeNow(turned).L)).toContain('structure');
+    expect(gaugeNow(up.slice(0, 200))).toBe(null);
+  });
+
+  it('the live reading of a minute is the one the backtest has for it', () => {
+    const rows = series(900, (i) => Math.sin(i / 60) * 0.05);
+    const col = (k) => Float64Array.from(rows, (r) => r[k]);
+    const all = readGauge({ h: col('h'), l: col('l'), c: col('c'), v: col('v'), pc: col('pc') });
+    for (const at of [500, 640, 777, 899]) {
+      const g = gaugeNow(rows.slice(at - 329, at + 1));
+      expect([g.L, g.S]).toEqual([all.L[at], all.S[at]]);
+    }
   });
 });
 

@@ -41,7 +41,7 @@ import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES, 
 import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
 import { MORE3_MODELS, MORE3_DECIDE, more3Words, MORE3_OWN_TARGET, MORE3_SOURCES } from './schools3.mjs';
 import { NEWS_LEVELS, NEWS_WORD, currentNews } from './news.mjs';
-import { MAX_RR, MAX_HOLD, WAIT_MS } from './sim.mjs';
+import { MAX_RR, MAX_HOLD, PM, WAIT_MS } from './sim.mjs';
 
 const MIN = 60_000;
 
@@ -57,13 +57,11 @@ const COMMON = {
   rr: [1.5, 2, 2.5, 3, 4, 5],
   minRR: [1, 1.5, 2, 3],
   pad: [0, 0.1, 0.25, 0.5],
-  // every trade is managed (sim.mjs managed): the breakeven and the profit lock are always on
-  be: [0.5, 1, 1.5],
-  // position management (sim.mjs manageStep): the profit lock — give back at most this share of the run once
-  // it has run lkAt R — and the momentum exit: out at the close once it is back through its mo-minute average
-  lk: [0.3, 0.5],
-  lkAt: [1, 1.5, 2],
-  mo: [0, 10, 30],
+  // the position manager is the same for every bot (sim.mjs PM): nothing to fit, nothing to overfit
+  be: [PM.be],
+  lk: [PM.lk],
+  lkAt: [PM.lkAt],
+  mo: [0],
   ttl: [2, 4, 8, 12],
   // the smallest stop, in basis points: what keeps the fees a small share of the risk (a round trip is 3 to 7
   // bps, so at most a tenth of a 70 bps stop). On 192 windows of 21 unseen days, bots fitted with these stops,
@@ -626,7 +624,7 @@ export function describe(model, g) {
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);
   if (g.lk) out.push(`lock ${Math.round((1 - g.lk) * 100)}% of the run from ${g.lkAt ?? 2}R`);
-  if (g.mo) out.push(`out when momentum turns (${g.mo}m)`);
+  out.push('out when the move has turned');
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };
 }
 

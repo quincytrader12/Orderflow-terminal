@@ -3,6 +3,7 @@
 import { Engine } from './concepts.mjs';
 import { Bot, engineKey } from './models.mjs';
 import { BotSim, FORGE_COSTS, warmFrom } from './sim.mjs';
+import { gaugeOf } from './gauge.mjs';
 
 const MIN = 60_000;
 
@@ -28,10 +29,16 @@ export function runBots(data, bots, { from = 0, to = data.t.length, costs = FORG
     const pair = { h: NaN, l: NaN, c: NaN };
     const hasPair = !!data.pc;
     const { t, o, h, l, c, v } = data;
+    const turn = gaugeOf(data);
+    const g = { L: 0, S: 0 };
     for (let x = 0; x < to; x++) {
       if (shouldStop && (x & 0x3fff) === 0 && shouldStop()) return null;
       const live = x >= from;
-      if (live) for (const r of run) if (r.sim.state !== 'flat') r.sim.bar(t[x], o[x], h[x], l[x], c[x]);
+      if (live) {
+        g.L = turn.L[x];
+        g.S = turn.S[x];
+        for (const r of run) if (r.sim.state !== 'flat') r.sim.bar(t[x], o[x], h[x], l[x], c[x], g);
+      }
       let p = null;
       if (hasPair && data.pc[x] > 0) {
         pair.h = data.ph[x];
