@@ -7895,6 +7895,9 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .forge-when-r.win em { color: var(--buy); }
 .forge-when-r.lose em { color: var(--sell); }
 .forge-when-r.few { opacity: 0.55; }
+.forge-lose { display: block; }
+.forge-lose .forge-when-r { grid-template-columns: minmax(0, 1fr) 72px 44px; }
+.forge-proof .forge-pat-kpi b { font-size: 12px; }
 .forge-pat-kpi > div.r2 { border-top: 1px solid var(--border); }
 .forge-pat-kpi > div.end { border-right: 0; }
 .forge-pat-kpi > div:last-child { border-right: 0; }

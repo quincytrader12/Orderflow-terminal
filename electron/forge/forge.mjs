@@ -15,7 +15,7 @@
 //
 // Hyperliquid keeps one position a coin: the Forge never trades a coin the swarm holds
 // live, and they keep off the Forge's.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, openSync, readSync, closeSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendFileSync, openSync, readSync, closeSync, statSync, promises as fsp } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { Engine } from './concepts.mjs';
@@ -23,7 +23,8 @@ import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESS
 import { BotSim, lifeOf, statsOf, FORGE_COSTS, HOUSE, PM } from './sim.mjs';
 import { COUNT, GAUGE_WARM, SIGNS, TurnLog, gaugeNow, signNames } from './gauge.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
-import { mergeBars, readRows, tailRows, barsFile, pairOf } from './bars.mjs';
+import { addPast, mergeBars, readRows, spanOf, tailRows, barsFile, pairOf } from './bars.mjs';
+import { EXAM, WEEK, examKey, weekGaps } from './exam.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
 import { Calendar, refreshCalendar, setNews } from './news.mjs';
@@ -160,6 +161,19 @@ const HISTORY = [
 ];
 /** the backfill goes back in blocks this long, each one joined to the start of the file (a cut-off download never leaves a hole) */
 const BACK_BLOCK = 3 * DAY;
+/** the exam's months: how far back they go (the exam, the fit, the engines' warm-up), in blocks this long */
+const PAST_SPAN = (EXAM.days + EXAM.fit + 9) * DAY;
+const PAST_BLOCK = 10 * DAY;
+/** a coin's share of them that an exam can do with (EXAM.cover) */
+const PAST_ENOUGH = 0.87;
+/** bots examined together, how often a bot on paper learns from its trades again, and how long a pass holds */
+const EXAM_BATCH = 16;
+const RELEARN_MS = 24 * HOUR;
+const EXAM_TTL = 30 * DAY;
+/** bots that failed the exam leave the desk until this many are left on it */
+const DESK_MIN = 8;
+/** a copy of the state that is certainly on the disk, this often: what a power cut can cost */
+const BACKUP_MS = 2 * MIN;
 /** a coin with nothing on disk starts with its newest days (the breeder starts on these; the rest follows behind) */
 const FIRST_DAYS = 4;
 
@@ -211,6 +225,7 @@ export class ForgeDesk {
     this.ccxt = ccxt;
     this.dir = dir;
     this.barsDir = join(dir, 'bars');
+    this.pastDir = join(dir, 'past');
     this.emit = emit;
     this.log = log;
     this.makeWorker = makeWorker;
@@ -248,6 +263,13 @@ export class ForgeDesk {
     this.turns = new TurnLog(s.turns);
     /** open paper trades kept through a change of settings: bot → coin → { sim, at } */
     this.heldSims = new Map();
+    /** the paper trades open when the app went, and the last minute each coin was played to: carried on from there */
+    this.openSaved = new Map((s.open ?? []).map((x) => [`${x.id}|${x.coin}`, x]));
+    this.seen = s.seen ?? {};
+    this.resumeTo = { ...this.seen };
+    this.examOut = null;
+    /** settings that failed the exam lately */
+    this.examFails = new Map();
     this.gauges = new Map();
     this.swaps = [];
     /** every model's paper trades so far (kept when its bots go): what the breeder weighs its islands by */
@@ -297,7 +319,7 @@ export class ForgeDesk {
     this.run = new Map();
     this.notes = [];
     this.timers = [];
-    this.history = { busy: false, at: 0, coins: {} };
+    this.history = { busy: false, at: 0, coins: {}, past: {} };
     this.reqSeq = 1;
     this.waiting = new Map();
     /** the optimisation running now on the breeder thread (the Optimisation desk shows it) */
@@ -327,11 +349,47 @@ export class ForgeDesk {
   // ----- state on disk
 
   load() {
-    try {
-      return JSON.parse(readFileSync(join(this.dir, 'forge.json'), 'utf8'));
-    } catch {
-      return {};
+    // the power can go in the middle of a write: the copy made just before then stands in
+    for (const f of ['forge.json', 'forge.backup.json']) {
+      try {
+        const s = JSON.parse(readFileSync(join(this.dir, f), 'utf8'));
+        if (s && typeof s === 'object') return s;
+      } catch {
+        // missing or cut off: the next one
+      }
     }
+    return {};
+  }
+
+  /** a copy of the state written through to the disk, off the app's own thread */
+  async backup() {
+    if (this.backing || !this.lastBody) return;
+    this.backing = true;
+    const body = this.lastBody;
+    this.lastBody = null;
+    const tmp = join(this.dir, 'forge.backup.tmp');
+    try {
+      const fh = await fsp.open(tmp, 'w');
+      try {
+        await fh.writeFile(body);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      await fsp.rename(tmp, join(this.dir, 'forge.backup.json'));
+    } catch (err) {
+      this.log('warn', 'Forge backup could not be written', err);
+    } finally {
+      this.backing = false;
+    }
+  }
+
+  /** the paper trades open or waiting to fill now */
+  openSims() {
+    const out = [...this.openSaved.values()];
+    for (const [id, r] of this.run)
+      for (const [coin, s] of r.sims) if (s.state !== 'flat' || s.ghosts.length) out.push({ id, coin, state: s.state, order: s.order, pos: s.pos, ghosts: s.ghosts });
+    return out;
   }
 
   /** one write for a burst of changes (a generation sending a dozen bots to paper at once) */
@@ -366,7 +424,10 @@ export class ForgeDesk {
         stats: this.stats,
         summary: this.summary,
         optLog: this.optLog,
+        open: this.openSims(),
+        seen: this.seen,
       });
+      this.lastBody = body;
       const tmp = join(this.dir, 'forge.json.tmp');
       writeFileSync(tmp, body);
       renameSync(tmp, join(this.dir, 'forge.json'));
@@ -391,6 +452,9 @@ export class ForgeDesk {
     this.say('starting: candles, the breeder and the bots on paper');
     // the bots on paper load a coin at a time between the app's other work (live ones first): a full desk warms
     // hundreds of engines on the stored minutes, which in one go would hold the app for seconds at start-up
+    // (until they have, the minutes since the app last ran wait: they are played to the bots, not skipped)
+    this.booting = this.deployed.some((d) => d.coins.length);
+    this.resumeTo = { ...this.seen };
     this.attachSoon([...this.deployed.filter((d) => d.mode === 'live'), ...this.deployed.filter((d) => d.mode !== 'live')]);
     this.syncFeeds();
     const every = (ms, fn) => {
@@ -417,6 +481,7 @@ export class ForgeDesk {
     // history: the basket's candles, and Hyperliquid's own candles over any gap in the live minutes
     every(10 * MIN, () => this.topUp());
     every(30 * MIN, () => this.flushAll());
+    every(BACKUP_MS, () => this.backup());
     every(10 * MIN, () => this.crowd.refresh(this.crowdCoins()));
     setTimeout(() => void this.crowd.refresh(this.crowdCoins()).catch(() => undefined), 20_000).unref?.();
     // the calendar: ForexFactory's week every four hours, the Fed's meetings daily (refreshCalendar keeps the pace)
@@ -484,6 +549,7 @@ export class ForgeDesk {
     return {
       paper: this.paperNews(),
       dir: this.barsDir,
+      past: this.pastDir,
       calendar: this.calFile,
       basket: Object.fromEntries((this.cfg.styles ?? []).map((s) => [s, this.cfg.basket[s] ?? []])),
       styles: this.cfg.styles,
@@ -504,6 +570,7 @@ export class ForgeDesk {
       this.worker = w;
       // a new thread has none of the old one's final checks: they are asked again
       this.finalsOut.clear();
+      this.examOut = null;
       w.on('message', (m) => this.onWorker(m));
       w.on('error', (err) => {
         this.say(`the breeder stopped (${err?.message ?? err}) — it restarts by itself`, 'warn');
@@ -557,6 +624,8 @@ export class ForgeDesk {
         this.job.steps = [...(this.job.steps ?? []), [m.step, this.now()]];
         this.emit('changed', { what: 'opt' });
       }
+    } else if (m.type === 'examined') {
+      this.onExams(m);
     } else if (m.type === 'finalProgress') {
       const d = this.deployed.find((x) => x.id === m.id);
       if (d && m.gKey === JSON.stringify(d.g)) {
@@ -666,8 +735,8 @@ export class ForgeDesk {
     const entry = { at: this.now(), id: d.id, name: d.name, ms: job ? this.now() - job.at : null, ...e };
     this.optLog.unshift(entry);
     if (this.optLog.length > OPT_LOG) this.optLog.length = OPT_LOG;
-    // a re-test and the final check before live leave the latest optimisation as it was
-    if (e.kind !== 'retest' && e.kind !== 'final') d.lastOpt = entry;
+    // a re-test, the exam and the final check before live leave the latest optimisation as it was
+    if (e.kind !== 'retest' && e.kind !== 'final' && (e.kind !== 'exam' || !d.lastOpt)) d.lastOpt = entry;
     return entry;
   }
 
@@ -742,7 +811,7 @@ export class ForgeDesk {
   optQueue() {
     const now = this.now();
     return this.deployed
-      .filter((d) => d.id !== this.job?.id)
+      .filter((d) => d.id !== this.job?.id && !this.held(d))
       .map((d) => ({ id: d.id, name: d.name, why: d.reoptWhy ?? (d.cycle?.state === 'learning' ? 'learning from its losses' : 'scheduled re-fit (every 6 h)'), dueAt: (d.retunedAt ?? 0) + RETUNE_MS, urgent: !!d.reoptWhy || (d.retunedAt ?? 0) === 0 }))
       .sort((a, b) => Number(b.urgent) - Number(a.urgent) || a.dueAt - b.dueAt)
       .map((x) => ({ ...x, dueIn: Math.max(0, x.dueAt - now) }));
@@ -776,6 +845,7 @@ export class ForgeDesk {
   }
 
   addCand(f, coins) {
+    if (this.examFails.has(examKey(f.g))) return;
     const key = this.keyOf(f.model, f.g);
     const had = this.cands.find((c) => c.key === key);
     const c = {
@@ -788,6 +858,7 @@ export class ForgeDesk {
       name: botName(f.model, f.g),
       stage: f.stage,
       report: slimReport(f.report),
+      exam: had?.exam ?? null,
       found: had?.found ?? this.now(),
       at: this.now(),
     };
@@ -804,8 +875,21 @@ export class ForgeDesk {
       this.cands.push(c);
       this.stats.found++;
     }
-    this.cands.sort((a, b) => b.score - a.score);
+    this.sortCands();
+  }
+
+  /** the found bots, those that passed their exam first; the list is kept to 300 */
+  sortCands() {
+    const ok = new Map(this.cands.map((c) => [c, Number(this.examOk(c))]));
+    this.cands.sort((a, b) => ok.get(b) - ok.get(a) || b.score - a.score);
     if (this.cands.length > 300) this.cands.length = 300;
+  }
+
+  /** two bots that made the same trades in their exam are one bot, whatever their settings say */
+  sameExam(a, b) {
+    const x = a.model === b.model && this.examOf(a);
+    const y = x && this.examOf(b);
+    return !!y && Math.abs(x.trades - y.trades) <= 0.03 * y.trades && Math.abs(x.avgR - y.avgR) < 0.02;
   }
 
   /** the bots waiting that may go on paper now, strongest first */
@@ -822,9 +906,135 @@ export class ForgeDesk {
       if (stageAt(c.stage) < stageAt(PAPER_FROM) || on.has(c.key) || pats.has(pk) || this.bench[pk]) continue;
       // dropped for failing re-optimisation: back only if the breeder found it again since
       if (this.dropped[c.key] && !(c.at > this.dropped[c.key])) continue;
+      // lost on the months it never saw; or not examined yet, and there is a full enough desk to wait for that
+      const e = this.examOf(c);
+      if (e?.state === 'failed' || (!e && this.examReady() && this.deployed.length >= this.cfg.chartsN)) continue;
       ok.push(c);
     }
-    return ok;
+    const first = (c) => Number(this.examOk(c));
+    return ok.sort((a, b) => first(b) - first(a) || b.score - a.score);
+  }
+
+  // ----- the exam: six months neither the fit nor the gauntlet saw (exam.mjs)
+
+  /** the exam of a bot's (or a found one's) present settings, or null */
+  examOf(x) {
+    return x.exam?.key && x.exam.key === examKey(x.g) ? x.exam : null;
+  }
+
+  examOk(x) {
+    return this.examOf(x)?.state === 'passed';
+  }
+
+  /** a bot that can no longer be proved with the settings it has: it failed its exam, or the final check after it */
+  dud(d) {
+    return this.examOf(d)?.state === 'failed' || (this.examOk(d) && this.finalOf(d).state === 'failed');
+  }
+
+  /** what a bot is held against on paper: its exam when it has passed one, else its test */
+  sheet(d) {
+    const e = this.examOk(d) ? this.examOf(d) : null;
+    return e ? { ...d.report, mcDD: Math.max(d.report?.mcDD ?? 0, e.maxDD ?? 0), all: { ...d.report?.all, trades: e.trades, winRate: e.winRate, avgR: e.avgR, pf: e.pf, t: e.t, perDay: e.perDay } } : d.report;
+  }
+
+  /** the share of the exam's months on disk (0 to 1) */
+  examShare() {
+    const xs = Object.values(this.history.past).filter((p) => p.share > 0 || !p.done);
+    return xs.length ? xs.reduce((a, p) => a + p.share, 0) / xs.length : 0;
+  }
+
+  /** enough coins of the basket have the months an exam reads */
+  examReady() {
+    if (!this.worker) return false;
+    const coins = [...new Set((this.cfg.styles ?? []).flatMap((s) => this.cfg.basket[s] ?? []))];
+    return coins.length > 0 && coins.filter((c) => (this.history.past[c]?.share ?? 0) >= PAST_ENOUGH).length >= coins.length * EXAM.coins;
+  }
+
+  /** the next bots to examine: those on paper first, then the ones found; and, once a day, what a bot can learn anew */
+  examChores(now = this.now()) {
+    if (this.examOut && now - this.examOut.at < HOUR) return;
+    if (!this.examReady() || now < (this.examAgain ?? 0)) return;
+    const due = (x) => !x.reoptWhy && !(now < (x.examTry ?? 0));
+    const stale = (x) => {
+      const e = this.examOf(x);
+      return !e || now - e.at > RELEARN_MS;
+    };
+    const list = [
+      ...this.deployed.filter((d) => due(d) && !this.examOf(d)),
+      ...this.cands.filter((c) => due(c) && !this.examOf(c) && stageAt(c.stage) >= stageAt(PAPER_FROM) && !this.deployed.some((d) => d.key === c.key)),
+      ...this.deployed.filter((d) => due(d) && this.examOf(d) && stale(d)),
+    ];
+    if (!list.length) return;
+    // the first in line, and those that read the same engine: they cost next to nothing more
+    const eng = engineKey(list[0].g);
+    list.splice(0, list.length, ...list.filter((x) => engineKey(x.g) === eng).slice(0, EXAM_BATCH));
+    const reqId = this.reqSeq++;
+    for (const x of list) x.examTry = now + HOUR;
+    this.examOut = { reqId, at: now, ids: list.map((x) => x.id) };
+    this.worker.postMessage({ type: 'exam', reqId, now, bots: list.map((x) => ({ id: x.id, model: x.model, style: x.style, g: x.g, coins: x.coins?.length ? x.coins : (this.cfg.basket[x.style] ?? []) })) });
+  }
+
+  onExams(m) {
+    if (this.examOut?.reqId === m.reqId) this.examOut = null;
+    if (m.why) {
+      // no memory or no history just now: asked again in ten minutes
+      this.examAgain = this.now() + 10 * MIN;
+      for (const x of [...this.deployed, ...this.cands]) if (m.ids?.includes(x.id)) x.examTry = 0;
+    }
+    for (const r of m.results ?? []) for (const x of [...this.deployed, ...this.cands]) if (x.id === r.id) this.applyExam(x, r);
+    // found, examined and failed: gone, and not examined again when the breeder comes back with it
+    const day = this.now();
+    for (const [k, at] of this.examFails) if (day - at > 3 * DAY) this.examFails.delete(k);
+    this.cands = this.cands.filter((c) => {
+      if (this.examOf(c)?.state !== 'failed') return true;
+      this.examFails.set(examKey(c.g), day);
+      return false;
+    });
+    this.sortCands();
+    this.examChores();
+    this.finalChores();
+    this.roster();
+    this.persistSoon();
+    this.emit('changed', { what: 'opt' });
+  }
+
+  applyExam(x, r) {
+    if (r.key !== examKey(x.g)) return;
+    const had = this.examOf(x);
+    const on = this.deployed.includes(x);
+    // a pass holds for a month: until then a new look only teaches
+    const keep = had?.state === 'passed' && this.now() - (had.first ?? had.at) < EXAM_TTL;
+    const e = keep ? { ...had, at: r.at, n: r.n, when: r.when, mistakes: r.mistakes, cut: r.cut } : { ...r, first: r.at };
+    delete e.id;
+    if (e.state !== 'passed') e.curve = [];
+    x.exam = e;
+    if (on && !keep) {
+      const words = `${e.trades} trades, ${fmtR(e.avgR)} R a trade, profit factor ${fmt(e.pf)}`;
+      this.logOpt(x, { kind: 'exam', why: 'six months it had never seen', outcome: `exam ${e.state === 'thin' ? 'too few trades' : e.state}`, passes: e.state === 'passed', changed: false, changes: '', before: null, after: null, stats: { trades: e.trades, winRate: e.winRate, avgR: e.avgR, pf: e.pf, t: e.t, maxDD: e.maxDD, perDay: e.perDay, sumR: e.sumR }, held: { trades: e.trades, avgR: e.avgR }, curve: e.curve, window: { from: e.from, split: e.from, to: e.to } });
+      this.say(`${x.name}: exam on six unseen months ${e.state === 'passed' ? 'passed' : e.state === 'failed' ? 'failed' : 'had too few trades to tell'} (${words})`);
+      if (e.state === 'passed') x.failedOpt = null;
+    }
+    this.takeCut(x, e.cut ?? null, on);
+  }
+
+  /** what a bot learned to leave out, from its own trades of the last 240 days */
+  takeCut(x, cut, on) {
+    if (JSON.stringify(cut) === JSON.stringify(x.g.cut ?? null)) return;
+    if (on && [...this.live.pos.values()].some((p) => p.id === x.id && p.state !== 'done')) return;
+    const words = lessonWords(cut);
+    const was = lessonWords(x.g.cut);
+    if (on) {
+      this.holdSims(x);
+      this.detach(x);
+    }
+    x.g = { ...x.g, cut };
+    x.key = this.keyOf(x.model, x.g);
+    if (!on) return;
+    x.params.push({ at: this.now(), g: x.g, why: words ? `learned where it loses: ${words}` : 'trades every session and day again: it no longer loses there', from: was });
+    if (x.params.length > 20) x.params.splice(1, x.params.length - 20);
+    this.attachLater(x);
+    this.syncFeeds();
+    this.say(`${x.name} learned from its own trades: ${words || 'no session or day to leave out'}`);
   }
 
   /**
@@ -834,15 +1044,17 @@ export class ForgeDesk {
   roster() {
     this.dedupe();
     if (!this.cfg.autoPaper) return;
-    const per = (m) => this.deployed.filter((d) => d.model === m).length;
+    const per = (m) => this.deployed.filter((d) => d.model === m && !this.dud(d)).length;
     const wait = this.waitingBots();
-    for (const want of [PAPER_WANT, PAPER_FROM]) {
-      const N = want === PAPER_WANT ? this.cfg.paperN : Math.min(this.cfg.paperN, this.cfg.chartsN);
+    // the ones that passed their exam first; then those that held up in their test; then any, up to the charts
+    for (const want of ['exam', PAPER_WANT, PAPER_FROM]) {
+      const N = want === PAPER_FROM ? Math.min(this.cfg.paperN, this.cfg.chartsN) : this.cfg.paperN;
       const pats = new Set(this.deployed.map((d) => patternKey(d.model, d.g)));
       for (const c of wait) {
         if (this.deployed.length >= N) break;
         const pk = patternKey(c.model, c.g);
-        if (stageAt(c.stage) < stageAt(want) || pats.has(pk) || per(c.model) >= this.cfg.perModel) continue;
+        if (this.deployed.some((d) => this.sameExam(c, d))) continue;
+        if ((want === 'exam' ? !this.examOk(c) : stageAt(c.stage) < stageAt(want)) || pats.has(pk) || per(c.model) >= this.cfg.perModel) continue;
         this.deploy(c, 'auto');
         pats.add(pk);
       }
@@ -867,26 +1079,38 @@ export class ForgeDesk {
       if (!this.mayDrop(d)) continue;
       const from = Math.max(d.at ?? 0, d.lessonAt ?? 0);
       const tr = this.tradesSince(d, from);
-      const why = failing(tr, d.report, (d.mins ?? 0) / 1440);
+      const why = failing(tr, this.sheet(d), (d.mins ?? 0) / 1440);
       if (!why || d.cycle?.state === 'learning') continue;
       // one chance to learn, when its losses clearly come from one direction, session or coin (cycle() asks)
       if (!d.lessonTried && this.worker && isLosing(rStats(tr)) && lessonFrom(tr, d)) continue;
       this.benchBot(d, why);
       out++;
     }
+    // a bot that cannot be proved makes room, unless paper is proving it anyway or the desk would be bare
+    for (const d of [...this.deployed].reverse()) {
+      if (out >= 4 || this.deployed.length <= DESK_MIN) break;
+      if (!this.dud(d) || !this.mayDrop(d) || d.confirmed) continue;
+      const life = this.lifeOf(d);
+      if (life.trades >= PROVING && life.sumR > 0) continue;
+      const e = this.examOf(d);
+      this.benchBot(d, e.state === 'failed' ? `failed its exam on six unseen months: ${fmtR(e.avgR)} R a trade over ${e.trades}` : 'failed the final check before live');
+      out++;
+    }
     if (out) return this.roster();
     if (this.deployed.length < this.cfg.paperN) return;
     this.swaps = this.swaps.filter((t) => now - t < HOUR);
     if (this.swaps.length >= SWAP.perHour) return;
-    const wait = this.waitingBots().filter((c) => stageAt(c.stage) >= stageAt(PAPER_WANT));
+    const wait = this.waitingBots().filter((c) => this.examOk(c) || stageAt(c.stage) >= stageAt(PAPER_WANT));
     if (!wait.length) return;
+    const ace = this.examOk(wait[0]);
     const weak = this.deployed
       .filter((d) => this.mayDrop(d) && !d.confirmed && !['probation', 'learning', 'reopt'].includes(d.cycle?.state))
       .filter((d) => {
         const life = this.lifeOf(d);
-        return life.trades >= SWAP.trades && !(life.sumR > 0);
+        // a bot that passed its exam takes the place of one that has not, unless that one is in profit
+        return !(life.sumR > 0) && (life.trades >= SWAP.trades || (ace && !this.examOk(d)));
       })
-      .sort((a, b) => this.strength(a) - this.strength(b))[0];
+      .sort((a, b) => Number(this.examOk(a)) - Number(this.examOk(b)) || this.strength(a) - this.strength(b))[0];
     if (!weak) return;
     const per = (m) => this.deployed.filter((d) => d !== weak && d.model === m).length;
     const next = wait.find((c) => per(c.model) < this.cfg.perModel);
@@ -945,6 +1169,7 @@ export class ForgeDesk {
       name: c.name,
       stage: c.stage,
       report: c.report,
+      exam: c.exam ?? null,
       at: this.now(),
       by,
       mode: 'paper',
@@ -1012,8 +1237,17 @@ export class ForgeDesk {
       E.users.add(d.id);
       r.keys.set(coin, key);
       r.bots.set(coin, new Bot(d.model, d.g));
-      r.sims.set(coin, this.heldSim(d, coin) ?? new BotSim({ costs: this.cfg.costs, keep: 50, verified: (n) => this.turns.verified(d.style, n), onTurn: (n, closed, held) => this.turns.add(d.style, n, closed, held) }));
+      r.sims.set(coin, this.heldSim(d, coin) ?? this.savedSim(d, coin, new BotSim({ costs: this.cfg.costs, keep: 50, verified: (n) => this.turns.verified(d.style, n), onTurn: (n, closed, held) => this.turns.add(d.style, n, closed, held) })));
     }
+  }
+
+  /** a bot's paper trade that was open when the app went, taken up where it was left */
+  savedSim(d, coin, sim) {
+    const k = `${d.id}|${coin}`;
+    const x = this.openSaved.get(k);
+    if (!x) return sim;
+    this.openSaved.delete(k);
+    return Object.assign(sim, { state: x.state, order: x.order ?? null, pos: x.pos ?? null, ghosts: x.ghosts ?? [] });
   }
 
   /** the open paper trades of a bot whose settings are about to change: they run to their own end */
@@ -1103,10 +1337,20 @@ export class ForgeDesk {
         // stopped part-way: nothing more to warm
         W.length = 0;
         this.rowCache = null;
+        this.booted();
       }
     };
     this.attachTimer = setTimeout(step, 0);
     this.attachTimer.unref?.();
+  }
+
+  /** every bot is loaded: the minutes missed since the app last ran are played to them now, in order */
+  booted() {
+    if (!this.booting) return;
+    this.booting = false;
+    // a trade of a bot that is no longer here
+    this.openSaved.clear();
+    this.drain();
   }
 
   /** a coin's stored minutes (from the load's cache while bots are loading) */
@@ -1181,8 +1425,11 @@ export class ForgeDesk {
     if (!w) return true;
     const { rows, pm } = w;
     let n = 0;
+    // at start-up only as far as the bots had seen: from there the minutes are played to them (onMinute)
+    const stop = this.booting && this.feeds.get(E.coin)?.resumed ? this.feeds.get(E.coin).resumed : Infinity;
     for (let i = w.i; i < rows.length; i += 6) {
       const t = rows[i];
+      if (t > stop) break;
       E.e.push(t, rows[i + 1], rows[i + 2], rows[i + 3], rows[i + 4], rows[i + 5], pm.get(t) ?? null);
       E.lastT = t;
       if ((++n & 127) === 0 && performance.now() >= until) {
@@ -1191,7 +1438,7 @@ export class ForgeDesk {
       }
     }
     for (const b of this.feeds.get(E.coin)?.done ?? [])
-      if (b.t > E.lastT) {
+      if (b.t > E.lastT && b.t <= stop) {
         E.e.push(b.t, b.o, b.h, b.l, b.c, b.v, this.pairBar(E.coin, b.t));
         E.lastT = b.t;
       }
@@ -1207,13 +1454,16 @@ export class ForgeDesk {
 
   /** a closed minute of a coin: every bot's paper fills, then the engines, then the bots' decisions */
   onMinute(coin, b) {
+    // minutes the bots had seen before the app went (their file ends earlier): the engines read them again, no more
+    const old = b.t <= (this.resumeTo[coin] ?? 0);
+    if (!old) this.seen[coin] = b.t;
     // the gauge is read only for a coin with a trade on
     const real = this.live.pos?.get(coin)?.state === 'open' && this.exNow() - (b.t + MIN) < FRESH_MS;
-    const on = real || this.deployed.some((d) => d.on !== false && this.run.get(d.id)?.sims.get(coin)?.state === 'in');
+    const on = !old && (real || this.deployed.some((d) => d.on !== false && this.run.get(d.id)?.sims.get(coin)?.state === 'in'));
     const g = on ? this.gaugeAt(coin, b.t) : null;
     if (real) this.live.minute?.(coin, b.c, g, (style, n) => this.turns.verified(style, n));
     for (const d of this.deployed) {
-      if (d.on === false) continue;
+      if (d.on === false || old) continue;
       const r = this.run.get(d.id);
       const sim = r?.sims.get(coin);
       if (!sim || (sim.state === 'flat' && !sim.ghosts.length)) continue;
@@ -1235,7 +1485,7 @@ export class ForgeDesk {
         const sim = r.sims.get(coin);
         // read on every bar, in a trade or not: what a model remembers must not depend on its open trade
         const ord = r.bots.get(coin).decide(E.e);
-        if (!ord || sim.state !== 'flat') continue;
+        if (!ord || old || sim.state !== 'flat') continue;
         if (d.g.wt && this.crowd.against(coin, ord.dir)) continue;
         sim.place(ord, b.t);
         if (d.mode === 'live' && this.exNow() - (b.t + MIN) < FRESH_MS) void this.liveEntry(d, coin, ord);
@@ -1298,6 +1548,19 @@ export class ForgeDesk {
   openFeed(coin) {
     const f = { coin, cur: null, last: NaN, lastT: lastRowTime(barsFile(this.barsDir, coin)), done: [], byT: new Map(), wait: [], hold: null, state: 'connecting', error: null, unsaved: [], downAt: this.now() };
     this.feeds.set(coin, f);
+    // the stored minutes the bots had not seen when the app went are played to them, then the feed fills in the rest
+    const seen = this.booting ? (this.resumeTo[coin] ?? 0) : 0;
+    if (seen > 0) f.resumed = Math.min(seen, f.lastT);
+    if (seen > 0 && f.lastT > seen && f.lastT - seen < 6 * DAY) {
+      const R = tailRows(barsFile(this.barsDir, coin), Math.ceil((f.lastT - seen) / MIN) + 5);
+      f.lastT = seen;
+      for (let i = 0; i < R.length; i += 6) if (R[i] > seen) this.pushDone(f, { t: R[i], o: R[i + 1], h: R[i + 2], l: R[i + 3], c: R[i + 4], v: R[i + 5] });
+      f.unsaved.length = 0;
+    } else if (f.lastT > seen) {
+      // away too long to play it through: what was open then is let go, not closed at today's price
+      f.resumed = 0;
+      for (const [k, x] of this.openSaved) if (x.coin === coin) this.openSaved.delete(k);
+    }
     try {
       this.ccxt.subscribe(
         `forge:${coin}`,
@@ -1515,7 +1778,7 @@ export class ForgeDesk {
    * test took. A long catch-up runs in short slices, so the app stays responsive.
    */
   drain() {
-    if (this.draining || this.drainTimer) return;
+    if (this.draining || this.drainTimer || this.booting) return;
     this.draining = true;
     const until = performance.now() + 12;
     let left = 0;
@@ -1767,9 +2030,51 @@ export class ForgeDesk {
         });
         await pause(200);
       }
+      // 3 · the months the exams read, behind everything else
+      await pool(coins, (coin) => this.pastUp(coin, this.now() + 8 * MIN), 3);
     } finally {
       this.history.busy = false;
       this.history.at = this.now();
+    }
+  }
+
+  /** a coin's exam months: what is missing up to the desk's own file, then further back, a block at a time */
+  async pastUp(coin, stopAt) {
+    const main = spanOf(barsFile(this.barsDir, coin));
+    const H = this.history.coins[coin];
+    if (!main.rows || !(H?.backDone || main.first <= this.now() - this.cfg.days * DAY + 2 * HOUR)) return;
+    const file = barsFile(this.pastDir, coin);
+    const want = this.now() - PAST_SPAN;
+    const P = (this.history.past[coin] ??= { share: 0, done: false, again: 0 });
+    const look = () => {
+      const s = spanOf(file);
+      const first = s.rows && s.last >= main.first - 30 * MIN ? s.first : main.first;
+      // the whole span is wanted; the exam is happy with a little less
+      P.share = Math.max(0, Math.min(1, (main.first - first) / Math.max(1, main.first - want)));
+      return s;
+    };
+    let s = look();
+    const get = async (from, to) => {
+      const r = await this.fromHistory(coin, H, from, Math.ceil((to - from) / MIN), stopAt);
+      const block = r.got.filter((b) => b.time >= from && b.time < to);
+      if (!block.length || r.got.partial || block[block.length - 1].time < to - 30 * MIN) return { ok: false, none: !block.length && !r.err };
+      addPast(this.pastDir, coin, block);
+      return { ok: true };
+    };
+    // the days that left the desk's own file since
+    if (s.rows && s.last < main.first - MIN) {
+      if (!(await get(s.last + MIN, main.first)).ok) return void look();
+      s = look();
+    }
+    while (this.cfg.on !== false && this.now() < stopAt && !P.done) {
+      const to = s.rows ? s.first : main.first;
+      if (to <= want + 2 * HOUR) break;
+      const r = await get(Math.max(want, to - PAST_BLOCK), to);
+      // no exchange has older minutes (listed since): not asked again until the app restarts
+      if (r.none) P.done = true;
+      if (!r.ok) break;
+      s = look();
+      this.emit('changed', { what: 'history' });
     }
   }
 
@@ -1779,7 +2084,7 @@ export class ForgeDesk {
     const now = this.now();
     // re-tune and re-test on the newest data, one bot at a time
     if (this.worker && this.waiting.size === 0) {
-      const due = this.deployed.filter((d) => now - (d.retunedAt ?? 0) > RETUNE_MS).sort((a, b) => (a.retunedAt ?? 0) - (b.retunedAt ?? 0))[0];
+      const due = this.deployed.filter((d) => now - (d.retunedAt ?? 0) > RETUNE_MS && !this.held(d)).sort((a, b) => (a.retunedAt ?? 0) - (b.retunedAt ?? 0))[0];
       if (due) {
         due.retunedAt = now;
         this.ask('retune', due);
@@ -1791,6 +2096,7 @@ export class ForgeDesk {
         }
       }
     }
+    this.examChores(now);
     this.finalChores(now);
     // the minutes each bot was really running here: the app's time off is not held against it
     for (const d of this.deployed) if (d.on !== false && d.coins.some((c) => this.feeds.get(c)?.state === 'open')) d.mins = (d.mins ?? 0) + 1;
@@ -1813,16 +2119,24 @@ export class ForgeDesk {
    * while a re-tune is waiting.
    */
   finalChores(now = this.now()) {
-    if (!this.worker || this.finalsOut.size || this.waiting.size || now - this.bootAt < 10 * 60_000) return;
+    if (!this.worker || this.finalsOut.size || now - this.bootAt < 10 * 60_000) return;
+    // a bot past its exam does not wait for the re-tests: its days on paper are running (the worker does those first)
+    const busy = this.waiting.size > 0;
     const due = this.deployed
-      .filter((d) => !d.failedOpt && d.lastOpt && d.lastOpt.passes !== false && d.lastRetune?.passes !== false)
+      .filter((d) => !busy || this.examOk(d))
+      .filter((d) => this.examOk(d) || (!d.failedOpt && d.lastOpt && d.lastOpt.passes !== false && d.lastRetune?.passes !== false))
       .filter((d) => {
         const f = this.finalOf(d);
         // a check that stopped is asked again after an hour
         return f.state === 'none' || f.state === 'queued' || (f.state === 'error' && now - (f.at ?? 0) > HOUR);
       })
-      .sort((a, b) => Number(b.mode === 'live') - Number(a.mode === 'live') || Number(!!b.confirmed) - Number(!!a.confirmed) || this.strength(b) - this.strength(a))[0];
+      .sort((a, b) => Number(b.mode === 'live') - Number(a.mode === 'live') || Number(!!b.confirmed) - Number(!!a.confirmed) || Number(this.examOk(b)) - Number(this.examOk(a)) || this.strength(b) - this.strength(a))[0];
     if (due) this.askFinal(due);
+  }
+
+  /** its settings are held: it passed its exam with them, and nothing asks for a change */
+  held(d) {
+    return this.examOk(d) && !d.reoptWhy && (d.retunedAt ?? 0) > 0;
   }
 
   applyRetune(id, res) {
@@ -1836,7 +2150,7 @@ export class ForgeDesk {
     // making money on trades nobody chose: the desk neither drops it for what an old history says nor, on a
     // scheduled re-fit, swaps the settings that are proving themselves
     const life = this.lifeOf(d);
-    const proving = life.trades >= PROVING && life.sumR > 0;
+    const proving = (life.trades >= PROVING && life.sumR > 0) || this.examOk(d);
     const kept = own || proving;
     const frozen = !!res.changed && res.passes !== false && proving && !why;
     if (frozen) {
@@ -1857,7 +2171,7 @@ export class ForgeDesk {
       curve: res.curve ?? [],
       window: res.window ?? null,
       report: res.report ?? null,
-      ...(frozen ? { note: 'in profit on paper: its settings stay while it proves itself' } : {}),
+      ...(frozen ? { note: 'its settings stay while it proves itself on paper' } : {}),
     });
     if (res.passes === false) {
       const best = res.best ? ` (best after re-fitting the execution to its pattern's newest statistics: ${res.best.trades} trades, ${fmtR(res.best.avgR)} R a trade, profit factor ${fmt(res.best.pf)}, t ${fmt(res.best.t)})` : '';
@@ -2007,6 +2321,26 @@ export class ForgeDesk {
 
   /** the gaps between a bot's paper record and confirmation (empty: confirmed) */
   gaps(d, life = this.confirmLife(d)) {
+    const e = this.examOf(d);
+    // the short way: its exam and final check on history, then four to seven days on paper that agree with them
+    if (e?.state === 'passed') {
+      const from = Math.max(this.records[d.id]?.from ?? d.at, d.settledAt ?? 0);
+      const out = weekGaps(e, this.tradesSince(d, from), (this.now() - from) / DAY);
+      const f = this.finalOf(d);
+      if (f.state === 'failed') out.unshift(this.finalGap(d));
+      else if (f.state !== 'passed') out.push(f.state === 'running' ? `final check ${f.done}/${f.of}` : 'final check queued');
+      return out;
+    }
+    // the long way, for a bot whose exam could not say: a paper record that proves it alone
+    const long = this.longGaps(d, life);
+    if (!long.length || !this.worker) return long;
+    if (e) return [e.state === 'failed' ? `failed its exam (${fmtR(e.avgR)} R a trade over ${e.trades}): a bot that passes takes its place` : `only ${e.trades} trades in its six months, too few to pass on`, ...long];
+    const share = this.examShare();
+    return [this.examReady() ? 'exam on six unseen months: queued' : `loading six months of history for its exam: ${Math.round(share * 100)}%`, `then ${WEEK.days} to ${WEEK.most} days on paper`];
+  }
+
+  /** a paper record that needs no exam (CONFIRM) */
+  longGaps(d, life) {
     const out = [];
     const need = CONFIRM[d.style] ?? CONFIRM.scalp;
     const stage = Math.max(stageAt(d.stage), stageAt(d.stageNow ?? d.stage));
@@ -2093,7 +2427,7 @@ export class ForgeDesk {
     if (!d) throw new Error('not on paper');
     if (mode === 'live') {
       // the last check before live: a bot whose latest optimisation failed does not go live
-      if (d.failedOpt || d.lastRetune?.passes === false) throw new Error(`${d.name} failed its latest optimisation — re-optimise it first`);
+      if (!this.examOk(d) && (d.failedOpt || d.lastRetune?.passes === false)) throw new Error(`${d.name} failed its latest optimisation — re-optimise it first`);
       // and its final check (permutation, noise, entry delay, jitter) must have passed for these settings
       const gap = this.finalGap(d);
       if (gap) {
@@ -2513,7 +2847,8 @@ export class ForgeDesk {
         stageNow: d.stageNow ?? null,
         test: d.report ?? null,
         testNow: d.reportNow ?? null,
-        pattern: d.patternNow ?? d.reportNow?.pattern ?? d.report?.pattern ?? null,
+        pattern: withWhen(d.patternNow ?? d.reportNow?.pattern ?? d.report?.pattern ?? null, this.examOf(d)),
+        exam: this.examView(d),
         at: d.at,
         by: d.by,
         mode: d.mode,
@@ -2549,7 +2884,7 @@ export class ForgeDesk {
       cands: this.cands.slice(0, 120).map((c) => ({ id: c.id, name: c.name, model: c.model, modelName: MODELS[c.model]?.title ?? c.model, style: c.style, stage: c.stage, test: c.report, found: c.found, words: describe(c.model, c.g).words, score: c.score, onPaper: this.deployed.some((d) => d.key === c.key), dropped: this.bench[patternKey(c.model, c.g)] ? this.bench[patternKey(c.model, c.g)].until - BENCH_MS : this.dropped[c.key] && !(c.at > this.dropped[c.key]) ? this.dropped[c.key] : null, coins: c.coins })),
       breeder: { on: !!this.worker, note: this.workerNote, pace: this.workerPace ?? this.cfg.pace, paused: this.pausedBy ?? null, heap: this.workerHeap, stats: this.stats, islands: this.summary },
       feeds: Object.fromEntries([...this.feeds.entries()].map(([c, f]) => [c, { state: f.state, error: f.error, last: f.last, lastT: f.lastT }])),
-      history: { busy: this.history.busy, coins: this.history.coins },
+      history: { busy: this.history.busy, coins: this.history.coins, exam: this.examShare() },
       news: this.calendar.status(this.now()),
       crowd: this.crowd.status(),
       live: { open: liveOpen, day: this.liveDay },
@@ -2560,6 +2895,21 @@ export class ForgeDesk {
       turns: this.turns.summary(),
       minTrades: MIN_TRADES,
       opt: this.optView(now),
+    };
+  }
+
+  /** the steps of a bot's proof, for its card */
+  examView(d) {
+    const e = this.examOf(d);
+    const from = Math.max(this.records[d.id]?.from ?? d.at, d.settledAt ?? 0);
+    return {
+      state: e?.state ?? 'none',
+      share: this.examShare(),
+      ready: this.examReady(),
+      ...(e ? { trades: e.trades, avgR: e.avgR, winRate: e.winRate, pf: e.pf, up: e.up, of: e.of, mistakes: e.mistakes, n: e.n, at: e.at } : {}),
+      days: Math.min(WEEK.most, Math.max(0, (this.now() - from) / DAY)),
+      paper: this.tradesSince(d, from).length,
+      need: { days: WEEK.days, most: WEEK.most, trades: WEEK.trades },
     };
   }
 
@@ -2660,6 +3010,12 @@ export function changes(a, b) {
 }
 
 /** a gauntlet report small enough to keep */
+/** a pattern's statistics with the record of the bot's own trades by session, day, side and coin, once it has one */
+function withWhen(p, e) {
+  if (!p || !e?.when?.length) return p;
+  return { ...p, when: [...(p.when ?? []).filter((x) => x.kind === 'momentum' || x.kind === 'week'), ...e.when] };
+}
+
 export function slimReport(r) {
   if (!r) return null;
   const s = (x) => (x ? { trades: x.trades, avgR: x.avgR, winRate: x.winRate, pf: x.pf, t: x.t, perDay: x.perDay, maxDD: x.maxDD, sumR: x.sumR, holdMin: x.holdMin } : null);

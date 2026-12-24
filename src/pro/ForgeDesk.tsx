@@ -159,7 +159,7 @@ export function ForgeDesk() {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · best on paper first · losers swapped every minute · re-fit 6 h · confirm: “${stageName(s.confirm.stage)}”, ${s.confirm.scalp.trades}+ trades / ${s.confirm.scalp.hours / 24} days${s.confirm.intraday.hours === s.confirm.scalp.hours ? "" : ` (intraday ${s.confirm.intraday.hours / 24})`}, PF ${s.confirm.pf}, t ${s.confirm.steps[0][1]} (${s.confirm.t} from ${s.confirm.steps[s.confirm.steps.length - 1][0]} trades)${s.turns?.n ? ` · reversals taken ${s.turns.n}, ${s.turns.savedR >= 0 ? "+" : "−"}${Math.abs(s.turns.savedR).toFixed(1)}R against holding` : ""}`
+          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · proof: six unseen months, final check, then 4 to 7 days on paper${(s.history.exam ?? 1) < 0.99 ? ` · exam history ${Math.round((s.history.exam ?? 0) * 100)}%` : ""}${s.turns?.n ? ` · reversals taken ${s.turns.n}, ${s.turns.savedR >= 0 ? "+" : "−"}${Math.abs(s.turns.savedR).toFixed(1)}R against holding` : ""}`
           : "Auto-paper off"}
       </div>
       {!s.deployed.length ? (
@@ -490,14 +490,14 @@ function proofWords(r: ForgeReport | null) {
   return out.join(" · ");
 }
 
-const WHEN_KIND: [ForgeWhen["kind"], string][] = [["momentum", "Momentum"], ["week", "Week"], ["side", "Side"], ["session", "Session"], ["day", "Weekday"]];
+const WHEN_KIND: [ForgeWhen["kind"], string][] = [["momentum", "Momentum"], ["week", "Week"], ["side", "Side"], ["session", "Session"], ["day", "Weekday"], ["coin", "Coin"]];
 const WHEN_NAME: Record<string, string> = { against: "Against it", mixed: "Mixed", with: "With it", calm: "Calm", wild: "Wild", long: "Long", short: "Short", asia: "Asia", london: "London", ny: "New York", late: "Late", "0": "Sun", "1": "Mon", "2": "Tue", "3": "Wed", "4": "Thu", "5": "Fri", "6": "Sat" };
 const WHEN_WORD: Record<ForgeWhen["v"], string> = { win: "Wins", lose: "Loses", even: "Even", few: "Few" };
 
 /** when the pattern wins, loses or breaks even */
 function WhenTable({ rows }: { rows: ForgeWhen[] }) {
   return (
-    <div className="forge-when" data-forge-when title="Every time the pattern showed up on the training window, with this bot's stop and target, before the momentum rule picks. Wins or Loses needs clear evidence; Even has the trades but no lean; Few has under 25.">
+    <div className="forge-when" data-forge-when title="Momentum and week: every time the pattern showed up, before the momentum rule picks. The rest: this bot's own trades over the last 240 days, updated daily. Wins or Loses needs clear evidence; Even has the trades but no lean; Few has too few to tell.">
       {WHEN_KIND.map(([kind, label]) => {
         const xs = rows.filter((x) => x.kind === kind);
         if (!xs.length) return null;
@@ -714,6 +714,59 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
   );
 }
 
+const MISTAKE: Record<string, [string, string]> = {
+  straight: ["Straight out", "never got half way to 1 R"],
+  stalled: ["Stalled", "got past half of 1 R, then lost"],
+  gave: ["Gave it back", "was 1 R or more up, and closed at a loss"],
+};
+const EXAM_WORD = { none: "Queued", passed: "Passed", failed: "Failed", thin: "Too few trades" } as const;
+
+/** how far a bot is with proving itself, and how it loses when it does */
+function ProofCard({ d }: { d: ForgeBot }) {
+  const e = d.exam;
+  if (!e) return null;
+  const fin = d.final?.state ?? "none";
+  const cells: [string, string, string, string][] = [
+    ["Exam", e.state === "none" && !e.ready ? `Loading ${pc(e.share)}` : EXAM_WORD[e.state], e.state === "passed" ? "up" : e.state === "failed" ? "down" : "", "its settings on six months they were never fitted on"],
+    ["Final", fin === "passed" ? "Passed" : fin === "failed" ? "Failed" : fin === "running" ? "Running" : "Queued", fin === "passed" ? "up" : fin === "failed" ? "down" : "", "entry a bar late, jittered settings, price noise, shuffled prices"],
+    ["On paper", `Day ${Math.min(e.need.most, Math.floor(e.days) + 1)}/${e.paper >= e.need.trades ? e.need.days : e.need.most}`, d.confirmed ? "up" : "", `${e.need.days} days with ${e.need.trades} trades, or ${e.need.most} days with one: time off is caught up, not lost`],
+  ];
+  if (e.trades !== undefined && e.state !== "none")
+    cells.push(
+      ["Trades", String(e.trades), "", ""],
+      ["Avg R", sR(e.avgR), tone(e.avgR ?? 0), "after fees and slippage"],
+      ["Months up", `${e.up} / ${e.of}`, "", ""],
+    );
+  const bad = (e.mistakes ?? []).filter((m) => m.n);
+  return (
+    <div className="forge-pat forge-proof" data-forge-proof>
+      <div className="forge-pat-h">Proof</div>
+      <div className="hft-book forge-pat-kpi" style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}>
+        {cells.map(([k, v, c, t], i) => (
+          <div key={k} title={t} className={`${i >= 3 ? "r2" : ""}${(i + 1) % 3 === 0 ? " end" : ""}`}>
+            <span>{k}</span>
+            <b className={c}>{v}</b>
+          </div>
+        ))}
+      </div>
+      {bad.length > 0 && (
+        <>
+          <div className="forge-pat-h forge-when-h">How it loses · share of trades</div>
+          <div className="forge-when forge-lose">
+            {bad.map((m) => (
+              <div key={m.id} className="forge-when-r" title={`${m.n} of ${e.n} trades: ${MISTAKE[m.id]?.[1] ?? ""}`}>
+                <span>{MISTAKE[m.id]?.[0] ?? m.id}</span>
+                <b className="mono down">{sR(m.sumR, 1)} R</b>
+                <i className="mono">{pc(m.share)}</i>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 function BotInfo({ d, stageName, onClose }: { d: ForgeBot; stageName: (id: string) => string; onClose: () => void }) {
   const r = d.testNow ?? d.test;
   return (
@@ -726,6 +779,7 @@ function BotInfo({ d, stageName, onClose }: { d: ForgeBot; stageName: (id: strin
         </button>
       </div>
       <p>{d.words}</p>
+      <ProofCard d={d} />
       <p>
         Test: <b>{stageName(d.stage)}</b>
         {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · trades {d.coins.join(", ")}

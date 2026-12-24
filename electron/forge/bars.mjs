@@ -1,7 +1,7 @@
 // The Forge's 1-minute candles on disk: one file per coin, rows of six little-endian doubles
 // (time, open, high, low, close, volume), in time order. The desk writes them (history once, then
 // Hyperliquid's own candles as they close); the breeder's thread reads them.
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, statSync, appendFileSync, openSync, readSync, closeSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync, truncateSync, appendFileSync, openSync, readSync, closeSync } from 'node:fs';
 import { endianness } from 'node:os';
 import { join } from 'node:path';
 
@@ -222,4 +222,73 @@ export function tailRows(file, n) {
   } catch {
     return new Float64Array(0);
   }
+}
+
+/**
+ * The months before the desk's own window, in a folder of their own (`dir`): the exam reads them, nothing else
+ * does. Minutes are only added after the end or before the start; what falls out of `keepDays` goes in one cut now
+ * and then, by bytes.
+ */
+export function addPast(dir, coin, bars, keepDays = 250, slack = 30) {
+  mkdirSync(dir, { recursive: true });
+  const file = barsFile(dir, coin);
+  const had = existsSync(file) ? statSync(file).size : 0;
+  // a write cut off part-way (the power went): the half row goes
+  if (had % 48) truncateSync(file, had - (had % 48));
+  if (had < 48) {
+    rmSync(file, { force: true });
+    return mergeBars(dir, coin, bars, 1e5);
+  }
+  const { first, last } = spanOf(file);
+  for (const list of [bars.filter((b) => b.time > last), bars.filter((b) => b.time < first)]) if (list.length) edgeMerge(file, list, 1e5);
+  const s = spanOf(file);
+  if (s.last - s.first > (keepDays + slack) * 86_400_000) {
+    const buf = readFileSync(file);
+    const from = s.last - keepDays * 86_400_000;
+    let k = 0;
+    while (k * 48 < buf.length && buf.readDoubleLE(k * 48) < from) k++;
+    writeFileSync(`${file}.tmp`, buf.subarray(k * 48));
+    renameSync(`${file}.tmp`, file);
+  }
+  return spanOf(file);
+}
+
+/** the first and last minute of a coin's file ({ first: 0, last: 0 } when there is none), without reading it all */
+export function spanOf(file) {
+  try {
+    const n = Math.floor(statSync(file).size / 48);
+    if (!n) return { rows: 0, first: 0, last: 0 };
+    const fd = openSync(file, 'r');
+    try {
+      const b = Buffer.alloc(16);
+      readSync(fd, b, 0, 8, 0);
+      readSync(fd, b, 8, 8, (n - 1) * 48);
+      return { rows: n, first: b.readDoubleLE(0), last: b.readDoubleLE(8) };
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return { rows: 0, first: 0, last: 0 };
+  }
+}
+
+/** a coin's minutes from `from` to its newest, the past joined to the desk's own file, as the engines read them */
+export function coinData(dir, past, coin, from) {
+  const joined = (c) => {
+    const a = readRows(barsFile(past, c));
+    const b = readRows(barsFile(dir, c));
+    const t0 = b.length ? b[0] : Infinity;
+    let i = 0;
+    while (i < a.length && a[i] < from) i += ROW;
+    let j = a.length;
+    while (j > i && a[j - ROW] >= t0) j -= ROW;
+    let k = 0;
+    while (k < b.length && b[k] < from) k += ROW;
+    const out = new Float64Array(j - i + b.length - k);
+    out.set(a.subarray(i, j));
+    out.set(b.subarray(k), j - i);
+    return out;
+  };
+  const rows = joined(coin);
+  return rows.length ? toData(rows, joined(pairOf(coin)), 1e4) : null;
 }

@@ -179,6 +179,7 @@ export class Breeder {
     // the last third (choosing the best of many brackets flatters the data it was chosen on)
     const tFit = w.tFrom + (w.tSplit - w.tFrom) * (2 / 3);
     const ready = [];
+    const whole = [];
     for (const group of groups.values()) {
       const got = scanMany(this.datas, group, { shouldStop });
       if (!got) return null;
@@ -189,9 +190,11 @@ export class Breeder {
           I.best = I.elite.length ? I.elite[0].score : -Infinity;
         } else I.tried++;
         const o = got.get(b.id);
+        const spec = b.g;
         const fit = o ? fitPattern(this.datas, o, b.g, b.model, this.style, { costs: this.costs, t0: w.tFrom, t1: tFit, minN: Math.max(5, Math.round(minN * (2 / 3))), quick: this.quick }) : null;
         if (!fit) {
           b.score = -Infinity;
+          if (o) this.forExam(b, spec, o, whole);
           continue;
         }
         b.g = fit.g;
@@ -217,12 +220,12 @@ export class Breeder {
         if (passesTrained(is, this.style) && valid) {
           ready.push(b);
           occ.set(b.id, o);
-        }
+        } else this.forExam(b, spec, o, whole);
       }
     }
     this.gen++;
     this.tested += kids.length;
-    const found = [];
+    const found = whole;
     if (!ready.length) return { gen: this.gen, tested: kids.length, found };
     // the bots past training are run through the real backtest (the occurrences were for the statistics)
     const res = runMany(this.datas, ready, { costs: this.costs, shouldStop });
@@ -237,6 +240,23 @@ export class Breeder {
       if (stageAt(j.stage) >= stageAt(minStage)) found.push({ ...b, stage: j.stage, report: j.report, trades: trades.slice(-200) });
     }
     return { gen: this.gen, tested: kids.length, found };
+  }
+
+  /**
+   * A bot the held-out days of its own sixty said no to is fitted on all sixty and sent to the exam (exam.mjs) if
+   * it pays there: twenty days say little (bots that held up on them did no better afterwards), six unseen months
+   * more. It is found about ten times as often, over many more models, and most of these fail the exam.
+   */
+  forExam(b, spec, o, out) {
+    const w = this.w;
+    const fit = fitPattern(this.datas, o, spec, b.model, this.style, { costs: this.costs, t0: w.tFrom, t1: w.tTo, minN: MIN_TRADES[this.style], quick: this.quick });
+    if (!fit) return;
+    const tr = replay(this.datas, o, fit.g, b.model, { costs: this.costs, t0: w.tFrom, t1: w.tTo });
+    const days = (w.tTo - w.tFrom) / 86_400_000;
+    const all = statsOf(tr, days);
+    if (!passesTrained(all, this.style)) return;
+    const part = (a, z) => statsOf(slice(tr, a, z), (z - a) / 86_400_000);
+    out.push({ id: b.id, model: b.model, style: this.style, g: fit.g, exam: true, stage: 'trained', report: { tested: Date.now(), is: part(w.tFrom, w.tSplit), oos: part(w.tSplit, w.tTo), all, pattern: fit.card }, trades: [] });
   }
 
   /** a summary of the islands for the desk */

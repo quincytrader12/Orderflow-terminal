@@ -12,6 +12,7 @@ import { scanMany, cardOf } from './patterns.mjs';
 import { runMany } from './backtest.mjs';
 import { newsFromFile } from './news.mjs';
 import { newFinal, finalStep } from './final.mjs';
+import { examine } from './exam.mjs';
 
 let cfg = null;
 let states = {};
@@ -110,6 +111,11 @@ function saveState(style, br) {
 async function serveQueue() {
   while (queue.length && !stop) {
     const q = queue.shift();
+    if (q.type === 'exam') {
+      serveExam(q);
+      await sleep(50);
+      continue;
+    }
     try {
       const b = basket(q.bot.style);
       const datas = q.bot.coins?.length ? new Map([...b.datas].filter(([c]) => q.bot.coins.includes(c))) : b.datas;
@@ -135,6 +141,19 @@ async function serveQueue() {
       post({ type: 'reqFailed', reqId: q.reqId, id: q.bot?.id, why: String(err?.message ?? err) });
     }
     await sleep(50);
+  }
+}
+
+/** a few bots on the six months before their fit; one coin's candles are in memory at a time */
+function serveExam(q) {
+  const ids = q.bots.map((b) => b.id);
+  try {
+    if (freemem() < (cfg.minFreeBytes ?? 200e6) + 150e6) return post({ type: 'examined', reqId: q.reqId, ids, results: [], why: 'memory' });
+    newsFromFile(cfg?.calendar);
+    const res = examine({ dir: cfg.dir, past: cfg.past, bots: q.bots, costs: cfg.costs, now: q.now, shouldStop: () => stop });
+    post({ type: 'examined', reqId: q.reqId, ids, results: [...(res ?? [])].map(([id, r]) => ({ id, ...r })), why: res ? null : 'stopped' });
+  } catch (err) {
+    post({ type: 'examined', reqId: q.reqId, ids, results: [], why: String(err?.message ?? err) });
   }
 }
 
@@ -212,7 +231,7 @@ async function loop() {
       let res = null;
       try {
         const br = breederFor(style, b);
-        res = br.step({ shouldStop: () => stop || queue.length > 0 });
+        res = br.step({ shouldStop: () => stop || queue.some((q) => q.type !== 'exam') });
         if (res) post({ type: 'gen', style, gen: res.gen, tested: res.tested, found: res.found, summary: br.summary(), state: saveState(style, br), ms: Date.now() - t0, coins: [...b.datas.keys()], heap: heap() });
       } catch (err) {
         post({ type: 'note', note: `a ${style} generation stopped (${err?.message ?? err})`, heap: heap() });
@@ -238,7 +257,7 @@ parentPort.on('message', (m) => {
   } else if (m.type === 'config') {
     cfg = { ...cfg, ...m.cfg };
     wake?.();
-  } else if (m.type === 'retune' || m.type === 'retest' || m.type === 'learn') {
+  } else if (m.type === 'retune' || m.type === 'retest' || m.type === 'learn' || m.type === 'exam') {
     queue.push(m);
     wake?.();
   } else if (m.type === 'final') {

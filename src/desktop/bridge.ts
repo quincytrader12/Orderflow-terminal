@@ -778,12 +778,33 @@ export interface ForgeStats {
 }
 /** a pattern's record under one condition; v: enough evidence to call it, or 'few' trades */
 export interface ForgeWhen {
-  kind: "momentum" | "week" | "session" | "day" | "side";
+  kind: "momentum" | "week" | "session" | "day" | "side" | "coin";
   id: string;
   n: number;
   avgR: number;
   win: number;
   v: "win" | "lose" | "even" | "few";
+}
+/** a bot's proof: the exam on six unseen months, then the days on paper (electron/forge/exam.mjs) */
+export interface ForgeExam {
+  /** none: not examined yet (share: how much of the history it needs is here); thin: too few trades to tell */
+  state: "none" | "passed" | "failed" | "thin";
+  share: number;
+  ready: boolean;
+  trades?: number;
+  avgR?: number;
+  winRate?: number;
+  pf?: number;
+  /** months in profit, of */
+  up?: number;
+  of?: number;
+  /** how its losing trades were lost, over n trades of the last 240 days */
+  mistakes?: { id: "straight" | "gave" | "stalled"; n: number; share: number; sumR: number }[];
+  n?: number;
+  at?: number;
+  days: number;
+  paper: number;
+  need: { days: number; most: number; trades: number };
 }
 /** how a bot's pattern repeats and resolves (patterns.mjs cardOf) */
 export interface ForgePattern {
@@ -865,6 +886,8 @@ export interface ForgeBot {
   testNow: ForgeReport | null;
   /** the pattern's statistics as of its latest re-fit or test */
   pattern?: ForgePattern | null;
+  exam?: ForgeExam | null;
+  final?: ForgeFinal;
   at: number;
   by: 'auto' | 'you';
   mode: 'paper' | 'live';
@@ -957,7 +980,7 @@ export interface ForgeView {
     islands: { scalp: ForgeIsland[]; intraday: ForgeIsland[] };
   };
   feeds: Record<string, { state: string; error: string | null; last: number; lastT: number }>;
-  history: { busy: boolean; coins: Record<string, { state: string; rows: number; error: string | null; at: number; first?: number; last?: number }> };
+  history: { busy: boolean; coins: Record<string, { state: string; rows: number; error: string | null; at: number; first?: number; last?: number }>; exam?: number };
   /** the economic calendar behind the news filter (electron/forge/news.mjs) */
   news?: { events: number; fomc: number; since: number | null; weeks: number; ffEvents: number; next: { t: number; title: string; ccy: string } | null; ffAt: number | null; fomcAt: number | null; error: string | null };
   /** how the accounts on Binance's perpetuals lean, against their own thirty days (crowd.mjs) */
