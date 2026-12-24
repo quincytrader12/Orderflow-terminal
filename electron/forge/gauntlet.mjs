@@ -36,8 +36,9 @@ export const stageAt = (s) => Math.max(0, STAGES.indexOf(s));
 const MIN = 60_000;
 const DAY = 86_400_000;
 
-export const MIN_TRADES = { scalp: 30, intraday: 15 };
-export const MIN_OOS = { scalp: 10, intraday: 5 };
+// (the momentum rule takes a few trades a bot a week: sim.mjs HOUSE.mom)
+export const MIN_TRADES = { scalp: 14, intraday: 12 };
+export const MIN_OOS = { scalp: 5, intraday: 4 };
 
 /** the windows of a history: warm-up, training, held out */
 export function windows(data, warmDays = 3) {

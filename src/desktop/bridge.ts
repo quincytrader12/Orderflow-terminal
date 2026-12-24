@@ -776,6 +776,15 @@ export interface ForgeStats {
   sumR: number | null;
   holdMin: number | null;
 }
+/** a pattern's record under one condition; v: enough evidence to call it, or 'few' trades */
+export interface ForgeWhen {
+  kind: "momentum" | "week" | "session" | "day" | "side";
+  id: string;
+  n: number;
+  avgR: number;
+  win: number;
+  v: "win" | "lose" | "even" | "few";
+}
 /** how a bot's pattern repeats and resolves (patterns.mjs cardOf) */
 export interface ForgePattern {
   /** independent instances, per week, share of weeks it showed up in */
@@ -798,8 +807,8 @@ export interface ForgePattern {
   /** every instance traded with the fitted execution */
   exp: { n: number; avgR: number | null; winRate: number | null; t: number | null };
   months: { up: number; of: number };
-  kz: { id: string; n: number; avgR: number | null }[];
-  bias: { id: string; n: number; avgR: number | null }[];
+  /** when it wins, loses or breaks even: every instance, before the momentum rule picks */
+  when?: ForgeWhen[];
   repeat?: { is: number; oos: number };
   oosEdge?: number | null;
   oosN?: number;

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { BotSim, managed, MAX_HOLD } from './sim.mjs';
+import { BotSim, FORGE_COSTS, managed, MAX_HOLD } from './sim.mjs';
 import { COUNT, TurnLog, gaugeNow, readGauge, signNames } from './gauge.mjs';
 
 const MIN = 60_000;
@@ -57,21 +57,21 @@ describe('position management', () => {
     expect((tr.t1 - tr.t0) / MIN).toBeLessThanOrEqual(MAX_HOLD + 1);
   });
 
-  /** a long from 100 (stop 99, target 110) that ran to +1 R; the next closes come with the gauge's reading */
+  /** a long from 100 (stop 99, target 110) that ran past +1 R; the next closes come with the gauge's reading */
   const ran = (o = {}) => {
     const s = new BotSim({ costs: COSTS, ...o });
     s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 600, ttl: T0 + 10 * MIN }, T0);
     let t = T0;
     const bar = (c, L = 0) => s.bar((t += MIN), c, c + 0.02, c - 0.02, c, { L, S: 63 });
     bar(100);
-    bar(100.9);
+    bar(101.2);
     return { s, bar };
   };
 
   it('a verified turn takes the profit that is there; a pause lets the trade run', () => {
     const { s, bar } = ran();
     // half given back but only three signs; all six signs but little given back: held
-    expect([bar(100.4, 0b000111), bar(100.6, 63)]).toEqual([null, null]);
+    expect([bar(100.4, 0b000111), bar(100.8, 63)]).toEqual([null, null]);
     const tr = bar(100.4, 0b001111);
     expect(tr.why).toBe('momentum');
     expect(tr.r).toBeCloseTo(0.4);
@@ -79,8 +79,9 @@ describe('position management', () => {
   });
 
   it('a turn never closes a trade at a loss, nor one that has not run', () => {
-    const { s, bar } = ran();
-    expect(bar(99.9, 63)).toBe(null);
+    // (4 bps in profit, but not after its fees)
+    const { s, bar } = ran({ costs: FORGE_COSTS });
+    expect(bar(100.04, 63)).toBe(null);
     expect(s.state).toBe('in');
     const n = new BotSim({ costs: COSTS });
     n.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 600, ttl: T0 + 10 * MIN }, T0);

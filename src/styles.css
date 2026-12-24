@@ -7886,15 +7886,18 @@ tr.bb2-together td { border-top: 1px solid var(--border); background: color-mix(
 .forge-pat-side > div { display: flex; flex-direction: column; gap: 1px; }
 .forge-pat-side b { font: 600 13px var(--mono, monospace); font-variant-numeric: tabular-nums; color: var(--text); }
 .forge-pat-side i { font-style: normal; font-size: 10.5px; }
-.forge-pat-ctx { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.forge-when-h { margin-top: 10px; }
+.forge-when { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 16px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel2); padding: 8px 12px; }
+.forge-when-r { display: grid; grid-template-columns: minmax(0, 1fr) 46px 36px 40px; align-items: baseline; gap: 6px; font-size: 11.5px; line-height: 19px; }
+.forge-when-r b, .forge-when-r i { text-align: right; font-style: normal; font-variant-numeric: tabular-nums; }
+.forge-when-r i { color: var(--muted); }
+.forge-when-r em { font-style: normal; font-size: 10px; text-align: right; color: var(--faint); }
+.forge-when-r.win em { color: var(--buy); }
+.forge-when-r.lose em { color: var(--sell); }
+.forge-when-r.few { opacity: 0.55; }
 .forge-pat-kpi > div.r2 { border-top: 1px solid var(--border); }
 .forge-pat-kpi > div.end { border-right: 0; }
 .forge-pat-kpi > div:last-child { border-right: 0; }
-.forge-pat-ctx > div { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: start; gap: 8px; }
-.forge-pat-ctx .forge-pat-k { margin: 5px 0 0; }
-.forge-pat-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.forge-pat-chip { display: inline-flex; align-items: baseline; gap: 6px; border: 1px solid var(--border); border-radius: 3px; padding: 2px 8px; font-size: 11.5px; background: var(--panel2); }
-.forge-pat-chip i { font-style: normal; font-size: 10.5px; color: var(--faint); }
 @container (max-width: 560px) { .forge-pat-row { grid-template-columns: 1fr; } .forge-pat-side { border-left: 0; padding-left: 0; } }
 
 /* Live desk: the bots trading live (Forge + HFT), the account, the connectors */

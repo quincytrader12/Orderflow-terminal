@@ -6,7 +6,7 @@
 // desk's. A bot whose paper record confirms its test is offered to you on Telegram; it goes live only
 // when you set it live AND arm the Forge.
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { desktop, type ForgeBot, type ForgeCand, type ForgeCfg, type ForgeGate, type ForgePattern, type ForgeReport, type ForgeStats, type ForgeView, type HftChart } from "../desktop/bridge";
+import { desktop, type ForgeBot, type ForgeCand, type ForgeCfg, type ForgeGate, type ForgePattern, type ForgeWhen, type ForgeReport, type ForgeStats, type ForgeView, type HftChart } from "../desktop/bridge";
 import { Popover } from "../ui/controls";
 import { StrategyCharts, CHART_TFS, type ChartSource } from "./HftCharts";
 import { MemGauge } from "./MemGauge";
@@ -202,7 +202,7 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
   const counts = s.stages.map((_st, i) => (i === 0 ? tested : s.cands.filter((c) => stageIdx(c.stage) >= i).length));
   const plain: Record<string, string> = {
     bred: "every bot the breeder ran over the history",
-    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold, breakeven) and conditions (sessions, bias, news) fitted from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — it fills an empty chart until a bot that also held up on unseen data takes the place",
+    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold, breakeven) and the conditions it clearly loses under left out, from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — it fills an empty chart until a bot that also held up on unseen data takes the place",
     holdout: "still in profit on the last 30% it never saw",
     steady: "every third of the history positive; still positive without its best day",
     costs: "still positive at three times the slippage and a dearer taker fee",
@@ -490,18 +490,37 @@ function proofWords(r: ForgeReport | null) {
   return out.join(" · ");
 }
 
-const KZ_NAME: Record<string, string> = { any: "Any time", london: "London", ny: "New York", londonNy: "London + NY", pm: "NY PM", all: "Killzones", noLunch: "No NY lunch" };
-const BIAS_NAME: Record<string, string> = { none: "No bias", htf: "HTF bias", day: "Daily bias", open: "Midnight open", trend: "With trend", moDisc: "Midnight-open discount", toTrend: "Stacked true opens", toDisc: "True-open discount" };
+const WHEN_KIND: [ForgeWhen["kind"], string][] = [["momentum", "Momentum"], ["week", "Week"], ["side", "Side"], ["session", "Session"], ["day", "Weekday"]];
+const WHEN_NAME: Record<string, string> = { against: "Against it", mixed: "Mixed", with: "With it", calm: "Calm", wild: "Wild", long: "Long", short: "Short", asia: "Asia", london: "London", ny: "New York", late: "Late", "0": "Sun", "1": "Mon", "2": "Tue", "3": "Wed", "4": "Thu", "5": "Fri", "6": "Sat" };
+const WHEN_WORD: Record<ForgeWhen["v"], string> = { win: "Wins", lose: "Loses", even: "Even", few: "Few" };
+
+/** when the pattern wins, loses or breaks even */
+function WhenTable({ rows }: { rows: ForgeWhen[] }) {
+  return (
+    <div className="forge-when" data-forge-when title="Every time the pattern showed up on the training window, with this bot's stop and target, before the momentum rule picks. Wins or Loses needs clear evidence; Even has the trades but no lean; Few has under 25.">
+      {WHEN_KIND.map(([kind, label]) => {
+        const xs = rows.filter((x) => x.kind === kind);
+        if (!xs.length) return null;
+        return (
+          <div key={kind} className="forge-when-g">
+            <span className="forge-pat-k">{label}</span>
+            {xs.map((x) => (
+              <div key={x.id} className={`forge-when-r ${x.v}`}>
+                <span>{WHEN_NAME[x.id] ?? x.id}</span>
+                <b className={`mono ${x.v === "win" ? "up" : x.v === "lose" ? "down" : ""}`}>{sR(x.avgR)}</b>
+                <i className="mono">{pc(x.win)}</i>
+                <em>{WHEN_WORD[x.v]}</em>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
 
 /** the pattern lab's statistics: how often the pattern repeats, how it resolves, where it works best */
 function PatternCard({ p }: { p: ForgePattern }) {
-  const ctx = (rows: { id: string; n: number; avgR: number | null }[]) =>
-    rows
-      .filter((x) => x.n >= 5 && x.avgR !== null)
-      .sort((a, b) => (b.avgR ?? 0) - (a.avgR ?? 0))
-      .slice(0, 5);
-  const kz = ctx(p.kz);
-  const bias = ctx(p.bias);
   const cells: [string, string, string, string][] = [
     ["Instances", p.n.toLocaleString("en-US"), "", "independent occurrences on the training window (a pattern still standing on the next bars is the same one)"],
     ["A week", f(p.perWeek, 1), "", "how often it repeats"],
@@ -517,7 +536,13 @@ function PatternCard({ p }: { p: ForgePattern }) {
   const cols = Math.ceil(cells.length / 2);
   return (
     <div className="forge-pat" data-forge-pattern>
-      <div className="forge-pat-h">Pattern statistics</div>
+      {p.when && p.when.length > 0 && (
+        <>
+          <div className="forge-pat-h">When it wins and loses</div>
+          <WhenTable rows={p.when} />
+        </>
+      )}
+      <div className="forge-pat-h forge-when-h">Pattern statistics</div>
       <div className="hft-book forge-pat-kpi" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
         {cells.map(([k, v, c, t], i) => (
           <div key={k} title={t} className={`${i >= cols ? "r2" : ""}${(i + 1) % cols === 0 ? " end" : ""}`}>
@@ -560,34 +585,6 @@ function PatternCard({ p }: { p: ForgePattern }) {
           </div>
         </div>
       </div>
-      {(kz.length > 0 || bias.length > 0) && (
-        <div className="forge-pat-ctx">
-          {kz.length > 0 && (
-            <div>
-              <span className="forge-pat-k">By session</span>
-              <div className="forge-pat-chips">
-                {kz.map((x) => (
-                  <span key={x.id} className="forge-pat-chip">
-                    {KZ_NAME[x.id] ?? x.id} <b className={`mono ${tone(x.avgR ?? 0)}`}>{sR(x.avgR)}</b> <i className="mono">n {x.n}</i>
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-          {bias.length > 0 && (
-            <div>
-              <span className="forge-pat-k">By bias</span>
-              <div className="forge-pat-chips">
-                {bias.map((x) => (
-                  <span key={x.id} className="forge-pat-chip">
-                    {BIAS_NAME[x.id] ?? x.id} <b className={`mono ${tone(x.avgR ?? 0)}`}>{sR(x.avgR)}</b> <i className="mono">n {x.n}</i>
-                  </span>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }
@@ -877,7 +874,7 @@ function ForgeSettings({ s, busy, onApply }: { s: ForgeView; busy: boolean; onAp
           <input className="ctl mono" value={chartsN} onChange={(e) => setChartsN(e.target.value)} style={{ width: 80 }} />
         </label>
         {G("riskUsd", "Live: most risk a trade, $ (1 R; a bot earns it with its record)")}
-        {G("maxUsd", "Live: largest position, $")}
+        {G("maxUsd", "Live: largest position, $ (Hyperliquid takes no order under $10)")}
         {G("maxOpen", "Live: positions open at once")}
         {G("sideR", "Live: most risk one way (all longs, or all shorts), R (0: off)")}
         {G("dayLossUsd", "Live: stop for the day at a loss of, $ (0: off)")}

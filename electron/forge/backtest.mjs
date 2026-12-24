@@ -48,9 +48,9 @@ export function runBots(data, bots, { from = 0, to = data.t.length, costs = FORG
       }
       if (!e.push(t[x], o[x], h[x], l[x], c[x], v ? v[x] : 0, p) || !live) continue;
       for (const r of run) {
-        if (r.sim.state !== 'flat') continue;
+        // read on every bar, in a trade or not: what a model remembers must not depend on its open trade
         const ord = r.bot.decide(e);
-        if (ord) r.sim.place(ord, t[x]);
+        if (ord && r.sim.state === 'flat') r.sim.place(ord, t[x]);
       }
     }
     for (const r of run) out.set(r.b.id, { trades: r.sim.trades, tot: r.sim.tot });

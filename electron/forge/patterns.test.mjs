@@ -44,9 +44,9 @@ function walk(days, r) {
 }
 
 /**
- * A flat market at 100 with a planted pattern every 3 hours: a long whose stop is 1 below (99). Price
- * first dips half a stop (99.5), then in 70% of them runs 2.2–3.5 stops its way; the other 30% fall
- * through the stop. Winners are planted in London, losers outside it.
+ * A flat market at 100 with a planted pattern every 3 hours: a long whose stop is 3 below (97). Price
+ * first dips half a stop, then in 70% of them runs 2.2–3.5 stops its way; the other 30% fall
+ * through the stop, and so does every one after 20:00 UTC.
  */
 function planted({ days = 30, every = 180, stopFrom = Infinity } = {}) {
   const r = rng(5);
@@ -54,13 +54,13 @@ function planted({ days = 30, every = 180, stopFrom = Infinity } = {}) {
   const d = { t: new Float64Array(n), o: new Float64Array(n).fill(100), h: new Float64Array(n).fill(100.002), l: new Float64Array(n).fill(99.998), c: new Float64Array(n).fill(100) };
   for (let i = 0; i < n; i++) d.t[i] = T0 + i * MIN;
   const occ = [];
-  const london = 1 << KZ_IDS.indexOf('london');
   const any = 1 << KZ_IDS.indexOf('any');
   for (let x = 1440; x + 120 < n; x += every) {
     if (d.t[x] >= stopFrom) break;
-    const win = r() < 0.7;
+    const win = r() < 0.7 && new Date(d.t[x]).getUTCHours() < 20;
     const peak = 2.2 + r() * 1.3;
-    const set = (i, px) => {
+    const set = (i, q) => {
+      const px = 100 + (q - 100) * 3;
       d.o[i] = d.c[i - 1];
       d.c[i] = px;
       d.h[i] = Math.max(d.o[i], px) + 0.002;
@@ -74,7 +74,7 @@ function planted({ days = 30, every = 180, stopFrom = Infinity } = {}) {
       set(x + 3, 98.6);
       for (let k = 1; k <= 10; k++) set(x + 3 + k, 98.6 + (1.4 * k) / 10);
     }
-    occ.push({ x, t: d.t[x] + MIN, tfMs: MIN, dir: 1, type: 'market', entry: 100, stop: 99, tgt: NaN, far: false, hold: NaN, atr: 0.4, lad: new Float64Array(0), kz: any | (win ? london : 0), bOk: 0, nb: 0, wk: 0 });
+    occ.push({ x, t: d.t[x] + MIN, tfMs: MIN, dir: 1, type: 'market', entry: 100, stop: 97, tgt: NaN, far: false, hold: NaN, atr: 0.4, lad: new Float64Array(0), kz: any, bOk: 0, nb: 0, wk: 0 });
   }
   return { datas: new Map([['X', d]]), occ: new Map([['X', occ]]) };
 }
@@ -160,16 +160,20 @@ describe('forge pattern lab', () => {
     expect(c.exp.avgR).toBeGreaterThan(0.5);
   });
 
-  it('fits the execution and the session from the statistics', () => {
+  it('fits the execution, and leaves out the session it always loses in', () => {
     const { datas, occ } = planted();
     const f = fitPattern(datas, occ, { ...SPEC, kz: 'ny', rr: 5, hold: 15, pad: 0.5 }, 'ict2022', 'scalp', { minN: 15 });
     expect(f).toBeTruthy();
-    // the winners were all in London: the session is kept, and the target is inside the run (2.2–3.5 stops)
-    expect(f.g.kz).toBe('london');
+    // it lost every time in the late session: left out, nothing else is; the target is inside the run (2.2–3.5 stops)
+    expect(f.g.cut).toEqual({ sess: ['late'] });
+    expect(f.g.kz).toBe('any');
+    const late = f.card.when.find((x) => x.id === 'late');
+    expect([late.v, late.win]).toEqual(['lose', 0]);
+    expect(f.card.when.find((x) => x.id === 'london').v).toBe('win');
     expect(f.g.tfix).toBe(true);
     if (f.g.tgt === 'rr') expect(f.g.rr).toBeLessThanOrEqual(2.5);
     expect(f.g.hold).toBeGreaterThanOrEqual(30);
-    expect(f.card.exp.avgR).toBeGreaterThan(1);
+    expect(f.card.exp.avgR).toBeGreaterThan(0.8);
     // the pattern genes are untouched
     expect(patternKey('ict2022', f.g)).toBe(patternKey('ict2022', SPEC));
   });

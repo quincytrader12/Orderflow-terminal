@@ -41,7 +41,7 @@ import { SCHOOL_MODELS, SCHOOL_DECIDE, schoolWords, OWN_TARGET, SCHOOL_SOURCES, 
 import { MORE_MODELS, MORE_DECIDE, moreWords, MORE_OWN_TARGET, MORE_SOURCES } from './schools2.mjs';
 import { MORE3_MODELS, MORE3_DECIDE, more3Words, MORE3_OWN_TARGET, MORE3_SOURCES } from './schools3.mjs';
 import { NEWS_LEVELS, NEWS_WORD, currentNews } from './news.mjs';
-import { MAX_RR, MAX_HOLD, PM, WAIT_MS } from './sim.mjs';
+import { MAX_RR, MAX_HOLD, MAX_RISK, CALM, PM, WAIT_MS } from './sim.mjs';
 
 const MIN = 60_000;
 
@@ -53,9 +53,10 @@ export const STRUCT = {
 const COMMON = {
   kz: KZ_IDS,
   bias: ['none', 'htf', 'day', 'open', 'trend', 'moDisc', 'toTrend', 'toDisc'],
-  tgt: ['liq', 'rr'],
-  rr: [1.5, 2, 2.5, 3, 4, 5],
-  minRR: [1, 1.5, 2, 3],
+  // a day's trade with a wide stop aims past any level nearby: its target is a multiple of the risk
+  tgt: ['rr'],
+  rr: [2, 2.5, 3, 4],
+  minRR: [1.5, 2, 3],
   pad: [0, 0.1, 0.25, 0.5],
   // the position manager is the same for every bot (sim.mjs PM): nothing to fit, nothing to overfit
   be: [PM.be],
@@ -63,17 +64,16 @@ const COMMON = {
   lkAt: [PM.lkAt],
   mo: [0],
   ttl: [2, 4, 8, 12],
-  // the smallest stop, in basis points: what keeps the fees a small share of the risk (a round trip is 3 to 7
-  // bps, so at most a tenth of a 70 bps stop). On 192 windows of 21 unseen days, bots fitted with these stops,
-  // resting entries and the larger trend (sim.mjs HOUSE) lost about half as much a trade as with the 30 to 100 bps
-  // stops alone: scalp -0.07 R against -0.13, intraday -0.06 against -0.12. Less lost, not yet a profit.
-  minStop: [70, 100, 150, 200],
+  // the smallest stop, in basis points: room for a day's trade, and the fees (3 to 7 bps a round trip) a small
+  // share of the risk. With a 1% stop the same trades lose in every period measured (sim.mjs HOUSE.mom)
+  minStop: [200, 300, 400],
   wknd: [true, false],
   // the economic calendar (news.mjs): no new entries within nwin minutes of an event of that level
   news: NEWS_LEVELS,
   nwin: [15, 30, 60],
 };
-const HOLD = { scalp: [15, 30, 60, 120, 240], intraday: [60, 120, 240, 360, 480] };
+// a momentum trade needs its day: held at most 4 hours it lost, 8 to 12 hours it made half as much
+const HOLD = { scalp: [1440], intraday: [1440] };
 const LIQ = ['any', 'session', 'swing', 'eq'];
 const SESSION_KINDS = new Set(['pdh', 'pdl', 'pwh', 'pwl', 'asiaH', 'asiaL', 'londonH', 'londonL', 'nyamH', 'nyamL', 'nypmH', 'nypmL', 'q90H', 'q90L', 'htfH', 'htfL']);
 
@@ -121,13 +121,16 @@ export function sessionOf(t) {
 export function blockedBy(no, dir, t) {
   if (!no) return false;
   if (no.dir && no.dir === dir) return true;
+  if (no.dow?.length && no.dow.includes(new Date(t).getUTCDay())) return true;
   return !!no.sess?.length && no.sess.includes(sessionOf(t));
 }
+export const DOW = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export function lessonWords(no) {
   if (!no) return '';
   const out = [];
   if (no.dir) out.push(no.dir > 0 ? 'no longs' : 'no shorts');
   if (no.sess?.length) out.push(`not in ${no.sess.map((s) => ({ asia: 'Asia', london: 'London', ny: 'New York', late: 'the late session' })[s] ?? s).join(' or ')}`);
+  if (no.dow?.length) out.push(`not on ${no.dow.map((d) => `${DOW[d]}s`).join(' or ')}`);
   return out.join(', ');
 }
 
@@ -220,15 +223,16 @@ export class Bot {
     const g = this.g;
     const ev = e.ev;
     if (!ev || !Number.isFinite(e.atr) || e.s.c.length < 30) return null;
-    if (!g.wknd && e.q?.weekend) return null;
     const o = this.setup(e);
-    if (!o) return null;
+    if (!o || (!g.wknd && e.q?.weekend)) return null;
     // what it learned from its losing trades
     if (g.no && blockedBy(g.no, o.dir, ev.t)) return null;
     // models with their own clock (the Silver Bullet hours, the opening ranges, the CRT candles) skip the killzone gene
     if (g.kz !== 'any' && !MODELS[this.model]?.ownTime && !e.inKz(g.kz)) return null;
     if (g.bias !== 'none' && e.bias(g.bias) !== o.dir) return null;
     if (g.wt && !withTrend(e, o.dir)) return null;
+    if (g.mom && !withMomentum(momentumOf(e, o.dir), g.mom)) return null;
+    if (g.cut && blockedBy(g.cut, o.dir, ev.t)) return null;
     // bots bred before the news genes have none: off
     if (g.news && g.news !== 'off' && (e.news ?? currentNews()).blocks(ev.t, g.news, g.nwin ?? 30)) return null;
     return finish(e, g, o);
@@ -240,6 +244,16 @@ export function withTrend(e, dir) {
   const s = e.trendSide();
   return s === null || s === dir;
 }
+
+/** how many of the momentum signs agree with the trade (−1 not known yet), and whether the week is calm enough */
+export function momentumOf(e, dir) {
+  const m = e.momentum();
+  if (!m) return { n: -1, calm: true };
+  let n = 0;
+  for (let x = dir > 0 ? m.L : m.S; x; x >>= 1) n += x & 1;
+  return { n, calm: m.vol < CALM };
+}
+export const withMomentum = (m, need) => m.n < 0 || (m.n >= need && m.calm);
 
 /** stop padding, minimum stop, the target, the reward the target must offer, the order's life */
 function finish(e, g, o) {
@@ -258,7 +272,7 @@ function finish(e, g, o) {
   const minRisk = (entry * g.minStop) / 1e4;
   if ((entry - stop) * dir < minRisk) stop = entry - dir * minRisk;
   const risk = (entry - stop) * dir;
-  if (!(risk > 0) || risk / entry > 0.03) return null;
+  if (!(risk > 0) || risk / entry > MAX_RISK) return null;
   // tfix: the pattern lab found a fixed target (liquidity or a multiple of R) better than the model's own
   let target = g.tfix ? NaN : o.far ? entry + dir * risk * MAX_RR : o.target;
   if (!(target > 0) || (target - entry) * dir <= 0) {
@@ -278,7 +292,8 @@ function finish(e, g, o) {
     entry,
     stop,
     target,
-    hold: Number.isFinite(o.hold) ? Math.max(5, Math.min(MAX_HOLD, o.hold)) : Math.min(MAX_HOLD, g.hold),
+    // a momentum trade needs its day: a model's own shorter hold is for bots without the rule
+    hold: Number.isFinite(o.hold) && !g.mom ? Math.max(5, Math.min(MAX_HOLD, o.hold)) : Math.min(MAX_HOLD, g.hold),
     ttl: e.ev.t + (rest ? Math.max(WAIT_MS, e.tfMs) : g.ttl * e.tfMs),
     be: g.be,
     lk: g.lk ?? 0,
@@ -617,9 +632,10 @@ export function describe(model, g) {
   }
   if (KZW[g.kz] && !m?.ownTime) out.push(KZW[g.kz]);
   if (BIASW[g.bias]) out.push(BIASW[g.bias]);
-  if (g.wt) out.push('only with the larger trend');
+  if (g.mom) out.push(`only when ${g.mom} of 7 momentum signs agree, in a calm week`);
+  else if (g.wt) out.push('only with the larger trend');
   if (NEWS_WORD[g.news]) out.push(`${NEWS_WORD[g.news]} (±${g.nwin ?? 30}m)`);
-  if (g.tfix || (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model))) out.push(`${g.tfix ? 'target (fitted, not the model’s) ' : ''}${g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`}`);
+  if (g.tfix || (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model))) out.push(`${g.mom ? 'target ' : g.tfix ? 'target (fitted, not the model’s) ' : ''}${g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`}`);
   if (g.pad) out.push(`stop ${g.pad} ATR past the pattern`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
   if (g.be) out.push(`BE at ${g.be}R`);

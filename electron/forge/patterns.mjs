@@ -21,10 +21,10 @@
 // The bracket evaluator below fills orders exactly as the bar simulator (sim.mjs) does — the tests check
 // the two agree trade for trade — so the statistics are of trades the bot can really make.
 import { Engine } from './concepts.mjs';
-import { Bot, MODELS, geneSpace, engineKey, blockedBy, withTrend } from './models.mjs';
+import { Bot, MODELS, geneSpace, engineKey, blockedBy, sessionOf, withTrend, momentumOf } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, HOUSE, WAIT_MS, PM, managed, fading, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD } from './sim.mjs';
+import { FORGE_COSTS, HOUSE, WAIT_MS, PM, managed, fading, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD, MAX_RISK } from './sim.mjs';
 import { COUNT, gaugeOf } from './gauge.mjs';
 
 const MIN = 60_000;
@@ -32,7 +32,7 @@ const DAY = 86_400_000;
 const WEEK = 7 * DAY;
 
 /** the genes the lab fits from the pattern's statistics; the breeder breeds only the others (the pattern) */
-export const FIT_KEYS = new Set(['pad', 'minStop', 'tgt', 'rr', 'minRR', 'be', 'lk', 'lkAt', 'mo', 'ttl', 'hold', 'tfix', 'kz', 'bias', 'news', 'nwin', 'wknd', 'wait', 'wt']);
+export const FIT_KEYS = new Set(['pad', 'minStop', 'tgt', 'rr', 'minRR', 'be', 'lk', 'lkAt', 'mo', 'ttl', 'hold', 'tfix', 'kz', 'bias', 'news', 'nwin', 'wknd', 'wait', 'wt', 'mom', 'cut']);
 export const BIAS_KINDS = ['htf', 'day', 'open', 'trend', 'moDisc', 'toTrend', 'toDisc'];
 const NEWS_WINS = [15, 30, 60];
 const NEWS_OPTS = NEWS_LEVELS.filter((x) => x !== 'off').flatMap((lv) => NEWS_WINS.map((w) => [lv, w]));
@@ -72,6 +72,7 @@ function record(e, o, x) {
   BIAS_KINDS.forEach((b, k) => {
     if (e.bias(b) === dir) bOk |= 1 << k;
   });
+  const mo = momentumOf(e, dir);
   const book = e.news ?? currentNews();
   let nb = 0;
   NEWS_OPTS.forEach(([lv, w], k) => {
@@ -95,6 +96,9 @@ function record(e, o, x) {
     nb,
     wk: e.q?.weekend ? 1 : 0,
     tr: withTrend(e, dir) ? 1 : 0,
+    // the momentum signs that agree (−1: not known yet) and whether the week is calm enough
+    ms: mo.n,
+    calm: mo.calm ? 1 : 0,
   };
 }
 
@@ -201,7 +205,7 @@ function bracket(oc, p) {
   const minRisk = (entry * p.minStop) / 1e4;
   if ((entry - stop) * dir < minRisk) stop = entry - dir * minRisk;
   const risk = (entry - stop) * dir;
-  if (!(risk > 0) || risk / entry > 0.03) return null;
+  if (!(risk > 0) || risk / entry > MAX_RISK) return null;
   let target = p.tfix ? NaN : oc.far ? entry + dir * risk * MAX_RR : oc.tgt;
   if (!(target > 0) || (target - entry) * dir <= 0) {
     if (p.tgt === 'liq') {
@@ -218,7 +222,7 @@ function bracket(oc, p) {
   const rr = ((target - entry) * dir) / risk;
   if (rr < p.minRR) return null;
   if (rr > MAX_RR) target = entry + dir * risk * MAX_RR;
-  const hold = Number.isFinite(oc.hold) ? Math.max(5, Math.min(MAX_HOLD, oc.hold)) : Math.min(MAX_HOLD, p.hold);
+  const hold = Number.isFinite(oc.hold) && !p.day ? Math.max(5, Math.min(MAX_HOLD, oc.hold)) : Math.min(MAX_HOLD, p.hold);
   return { stop, target, hold, ttl: ttlOf(oc, p) };
 }
 
@@ -356,7 +360,7 @@ export function playMany(data, oc, ps, C = FORGE_COSTS) {
   const minRisk = (entry * p0.minStop) / 1e4;
   if ((entry - stop) * dir < minRisk) stop = entry - dir * minRisk;
   const risk = (entry - stop) * dir;
-  if (!(risk > 0) || risk / entry > 0.03) return out;
+  if (!(risk > 0) || risk / entry > MAX_RISK) return out;
   // each bracket's target (bracket() without the stop part)
   const tg = ps.map((p) => {
     let target = p.tfix ? NaN : oc.far ? entry + dir * risk * MAX_RR : oc.tgt;
@@ -377,7 +381,7 @@ export function playMany(data, oc, ps, C = FORGE_COSTS) {
     return rr > 8 ? entry + dir * risk * 8 : target;
   });
   if (tg.every((x) => Number.isNaN(x))) return out;
-  const hold = Number.isFinite(oc.hold) ? Math.max(5, Math.min(1440, oc.hold)) : p0.hold;
+  const hold = Number.isFinite(oc.hold) && !p0.day ? Math.max(5, Math.min(MAX_HOLD, oc.hold)) : Math.min(MAX_HOLD, p0.hold);
   const mkt = oc.type === 'market' && !p0.wait;
   const f = fillOf(data, oc, ttlOf(oc, p0), C, mkt);
   if (!f || f.y < 0) return out;
@@ -465,18 +469,18 @@ function pathOf(data, oc, p, C) {
 
 /** a bot's execution genes as a bracket */
 export function paramsOf(g) {
-  return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4, lk: g.lk ?? 0, lkAt: g.lkAt ?? 2, mo: g.mo ?? 0, wait: !!g.wait };
+  return { pad: g.pad ?? 0, minStop: g.minStop ?? 10, tfix: !!g.tfix, tgt: g.tgt ?? 'rr', rr: g.rr ?? 2, minRR: g.minRR ?? 1, be: g.be ?? 0, hold: g.hold ?? 60, ttl: g.ttl ?? 4, lk: g.lk ?? 0, lkAt: g.lkAt ?? 2, mo: g.mo ?? 0, wait: !!g.wait, day: !!g.mom };
 }
-const pkey = (p) => `${p.raw ? 'raw|' : ''}${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}|${p.wait ? 1 : 0}`;
+const pkey = (p) => `${p.raw ? 'raw|' : ''}${p.pad}|${p.minStop}|${p.tfix ? 1 : 0}|${p.tgt}|${p.rr}|${p.minRR}|${p.be}|${p.hold}|${p.ttl}|${p.lk ?? 0}|${p.lkAt ?? 2}|${p.mo ?? 0}|${p.wait ? 1 : 0}${p.day ? 'd' : ''}`;
 
 /** a bot's gates as bit positions in an occurrence's masks */
 export function gateOf(g, model) {
   const kzK = MODELS[model]?.ownTime || !g.kz || g.kz === 'any' ? -1 : KZ_IDS.indexOf(g.kz);
   const bK = !g.bias || g.bias === 'none' ? -1 : BIAS_KINDS.indexOf(g.bias);
   const nK = !g.news || g.news === 'off' ? -1 : NEWS_OPTS.findIndex(([lv, w]) => lv === g.news && w === (g.nwin ?? 30));
-  return { kzK, bK, nK, wk: !!g.wknd, no: g.no ?? null, wt: !!g.wt };
+  return { kzK, bK, nK, wk: !!g.wknd, no: g.no ?? null, cut: g.cut ?? null, wt: !!g.wt, mom: g.mom ?? 0 };
 }
-const passes = (oc, G) => (!G.wt || oc.tr !== 0) && (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
+const passes = (oc, G) => (!G.wt || oc.tr !== 0) && (!G.mom || !(oc.ms >= 0) || (oc.ms >= G.mom && !!oc.calm)) && (!G.cut || !blockedBy(G.cut, oc.dir, oc.t)) && (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
 
 /**
  * The pattern's independent instances in [t0, t1): occurrences that pass the gates, one per run — a
@@ -571,7 +575,7 @@ export class Lab {
     const groups = new Map();
     for (const p of ps) {
       if (p.mo || (!p.raw && (p.be || p.lk))) continue;
-      const k = `${p.pad}|${p.minStop}|${p.hold}|${p.ttl}|${p.wait ? 1 : 0}`;
+      const k = `${p.pad}|${p.minStop}|${p.hold}|${p.ttl}|${p.wait ? 1 : 0}${p.day ? 'd' : ''}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(p);
     }
@@ -612,11 +616,19 @@ export class Lab {
     }
     return { r, t };
   }
+
+  /** the same, each with its occurrence */
+  each(ins, p) {
+    this.rs(ins, p);
+    const m = this.memo.get(pkey(p));
+    return ins.map((it) => ({ oc: it.oc, r: m.get(it.oc) })).filter((x) => x.r !== null);
+  }
 }
 
-/** the target choices: the model's own (if it gives one), the next liquidity, or a multiple of R */
+/** the target choices: under the momentum rule a multiple of R; without it also the model's own and the next liquidity */
 export function targets(sp, hasOwn) {
   const out = [];
+  if (HOUSE.mom) return sp.rr.map((k) => ({ fam: 'rr', tfix: true, tgt: 'rr', rr: k, minRR: sp.minRR[0] }));
   if (hasOwn) for (const m of sp.minRR) out.push({ fam: 'own', tfix: false, tgt: 'liq', minRR: m, rr: 2 });
   for (const m of sp.minRR) out.push({ fam: 'liq', tfix: true, tgt: 'liq', minRR: m, rr: 2 });
   for (const k of sp.rr) out.push({ fam: 'rr', tfix: true, tgt: 'rr', rr: k, minRR: sp.minRR[0] });
@@ -681,6 +693,85 @@ function plateauPick(lab, ins, base, axes, minN) {
   return { best, cells, nbsOf };
 }
 
+/** a condition is left out when its trades do worse than the rest by this t, in both halves of the time */
+export const COND = { t: 3, minN: 25, wins: 1.5 };
+
+/** mean and its error, days drawn together (trades of one day move together) */
+function byDay(ts, rs) {
+  const n = rs.length;
+  if (!n) return { n: 0, avg: NaN, se: Infinity };
+  const avg = mean(rs);
+  const days = new Map();
+  for (let k = 0; k < n; k++) {
+    const d = Math.floor(ts[k] / DAY);
+    days.set(d, (days.get(d) ?? 0) + rs[k] - avg);
+  }
+  let ss = 0;
+  for (const v of days.values()) ss += v * v;
+  return { n, avg, se: Math.sqrt(ss) / n };
+}
+
+/**
+ * The slices a pattern's trades are read by. The side is shown but never left out: over sixty days it only says
+ * which way the market went, and the momentum rule already takes the side the market is on.
+ */
+const SLICES = [
+  ...['asia', 'london', 'ny', 'late'].map((k) => ({ kind: 'session', id: k, test: (oc) => sessionOf(oc.t) === k, apply: (g) => ({ cut: { ...g.cut, sess: [...(g.cut?.sess ?? []), k] } }) })),
+  ...[1, 2, 3, 4, 5, 6, 0].map((k) => ({ kind: 'day', id: String(k), test: (oc) => new Date(oc.t).getUTCDay() === k, apply: (g) => ({ cut: { ...g.cut, dow: [...(g.cut?.dow ?? []), k] } }) })),
+  ...[1, -1].map((k) => ({ kind: 'side', id: k > 0 ? 'long' : 'short', test: (oc) => oc.dir === k })),
+];
+const NEWS_SLICES = NEWS_OPTS.map(([lv, w], k) => ({ kind: 'news', id: `${lv}|${w}`, test: (oc) => (oc.nb & (1 << k)) !== 0, apply: (g) => (g.news === 'off' ? { news: lv, nwin: w } : {}) }));
+
+/** the conditions a pattern clearly loses under, worst first */
+function conditions(lab, ins, p, t0, t1, sessions) {
+  const a = lab.each(ins, p);
+  const lo = Number.isFinite(t0) ? t0 : Math.min(...a.map((x) => x.oc.t));
+  const hi = Number.isFinite(t1) ? t1 : Math.max(...a.map((x) => x.oc.t));
+  const mid = (lo + hi) / 2;
+  const bad = [];
+  let tried = 0;
+  for (const s of [...SLICES, ...NEWS_SLICES]) {
+    if (!s.apply || (s.kind === 'session' && !sessions)) continue;
+    tried++;
+    const x = a.filter((y) => s.test(y.oc));
+    const y = a.filter((z) => !s.test(z.oc));
+    if (x.length < COND.minN || y.length < COND.minN) continue;
+    const st = (l) => byDay(l.map((z) => z.oc.t), l.map((z) => z.r));
+    const X = st(x);
+    const Y = st(y);
+    const t = (X.avg - Y.avg) / Math.hypot(X.se, Y.se);
+    const half = (f) => st(x.filter(f)).avg < st(y.filter(f)).avg;
+    if (X.avg < 0 && t <= -COND.t && half((z) => z.oc.t < mid) && half((z) => z.oc.t >= mid)) bad.push({ ...s, t });
+  }
+  bad.sort((q, r) => q.t - r.t);
+  return { bad, tried };
+}
+
+/**
+ * When and why the pattern wins, loses or breaks even: every instance, whatever the gates, under the bot's
+ * bracket, by the momentum behind it, the week, the session, the weekday and the side.
+ * v: 'win' | 'lose' | 'even' (enough trades, no lean) | 'few'
+ */
+export function whenOf(lab, ins, p) {
+  const a = lab.each(ins, p);
+  const row = (kind, id, test) => {
+    const x = a.filter((y) => test(y.oc));
+    if (!x.length) return null;
+    const s = byDay(x.map((y) => y.oc.t), x.map((y) => y.r));
+    const z = s.avg / s.se;
+    return { kind, id, n: s.n, avgR: +s.avg.toFixed(3), win: +(x.filter((y) => y.r > 0).length / s.n).toFixed(3), v: s.n < COND.minN ? 'few' : z >= COND.wins ? 'win' : z <= -COND.wins ? 'lose' : 'even' };
+  };
+  const ms = (lo, hi) => (oc) => oc.ms >= lo && oc.ms <= hi;
+  return [
+    row('momentum', 'against', ms(0, 2)),
+    row('momentum', 'mixed', ms(3, 4)),
+    row('momentum', 'with', ms(5, 7)),
+    row('week', 'calm', (oc) => oc.ms >= 0 && !!oc.calm),
+    row('week', 'wild', (oc) => oc.ms >= 0 && !oc.calm),
+    ...SLICES.map((s) => row(s.kind, s.id, s.test)),
+  ].filter(Boolean);
+}
+
 /**
  * Fit a pattern's execution and conditions from its statistics on [t0, t1).
  * @param spec  the pattern's genes (its execution genes are ignored and replaced)
@@ -694,13 +785,13 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   // every configuration the fit looks at: what the deflated Sharpe and the haircut count as tries
   let tried = 0;
   const cool = 3 * (spec.tf ?? 1);
-  let gates = { kz: 'any', bias: 'none', news: 'off', nwin: 30, wknd: true, wt: HOUSE.wt };
+  let gates = { kz: 'any', bias: 'none', news: 'off', nwin: 30, wknd: true, wt: HOUSE.wt, mom: HOUSE.mom, cut: null };
   let ins = instances(occ, gateOf(gates, model), t0, t1, cool);
   if (ins.length < minN) return null;
   const hasOwn = ins.filter((it) => it.oc.far || (it.oc.tgt > 0 && (it.oc.tgt - it.oc.entry) * it.oc.dir > 0)).length >= 0.3 * ins.length;
   const T = targets(sp, hasOwn);
   const anyLimit = ins.some((it) => it.oc.type === 'limit');
-  let ex = { be: PM.be, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: PM.lk, lkAt: PM.lkAt, mo: 0, wait: HOUSE.wait };
+  let ex = { be: PM.be, hold: sp.hold[Math.floor(sp.hold.length / 2)], ttl: anyLimit ? 4 : sp.ttl[0], lk: PM.lk, lkAt: PM.lkAt, mo: 0, wait: HOUSE.wait, day: !!HOUSE.mom };
   // the first pick of the stop and the target reads the raw pattern (no management: one walk prices every
   // target); the second, after the hold and the management are fitted, reads it as it will trade
   const stopTarget = (raw) =>
@@ -727,38 +818,14 @@ export function fitPattern(datas, occ, spec, model, style, { costs = FORGE_COSTS
   // what the best of hundreds of tries gives on noise) — its hold, conditions and management are not worth fitting
   const rough = cell.t;
   if (quick !== null && !(rough > quick)) return null;
-  let p = { ...cell.p, raw: false, be: ex.be, lk: ex.lk, lkAt: ex.lkAt, mo: ex.mo, wait: ex.wait };
-  // the conditions: a session, a bias, a news filter or no weekends is kept only when the pattern
-  // resolves clearly better under it, on enough of its instances
-  const n0 = ins.length;
-  const score = (G) => {
-    const i2 = instances(occ, gateOf(G, model), t0, t1, cool);
-    tried++;
-    const a = lab.rs(i2, p).r;
-    return { t: tStat(a, minN), n: a.length };
-  };
-  let cur = score(gates);
-  const dims = [
-    MODELS[model]?.ownTime ? [] : sp.kz.map((v) => ({ kz: v })),
-    sp.bias.map((v) => ({ bias: v })),
-    [{ news: 'off' }, ...NEWS_OPTS.map(([lv, w]) => ({ news: lv, nwin: w }))],
-    [{ wknd: true }, { wknd: false }],
-  ];
-  for (const opts of dims) {
-    let pick = null;
-    let best = cur;
-    for (const o of opts) {
-      const G = { ...gates, ...o };
-      const s = score(G);
-      if (s.n >= Math.max(minN, 0.3 * n0) && s.t > best.t + 0.15 + 0.1 * Math.abs(best.t)) {
-        best = s;
-        pick = G;
-      }
-    }
-    if (pick) {
-      gates = pick;
-      cur = best;
-    }
+  let p = { ...cell.p, raw: false, be: ex.be, lk: ex.lk, lkAt: ex.lkAt, mo: ex.mo, wait: ex.wait, day: ex.day };
+  // the conditions this pattern loses under, found on all of its instances with the larger trend (many more than
+  // the momentum rule lets through) and left out only on strong evidence
+  const found = conditions(lab, instances(occ, gateOf({ ...gates, mom: 0 }, model), t0, t1, cool), p, t0, t1, !MODELS[model]?.ownTime);
+  tried += found.tried;
+  for (const c of found.bad) {
+    const G = { ...gates, ...c.apply(gates) };
+    if (instances(occ, gateOf(G, model), t0, t1, cool).length >= Math.max(minN, 0.6 * ins.length)) gates = G;
   }
   ins = instances(occ, gateOf(gates, model), t0, t1, cool);
   if (ins.length < minN) return null;
@@ -812,15 +879,6 @@ export function cardOf(datas, occ, g, model, style, { costs = FORGE_COSTS, t0, t
     const m = Math.floor((t - lo) / (30 * DAY));
     months.set(m, (months.get(m) ?? 0) + a.r[k]);
   });
-  // where it works best: each session and each bias, everything else as fitted
-  const ctx = (key, vals) =>
-    vals
-      .map((v) => {
-        const x = L.rs(instances(occ, gateOf({ ...g, [key]: v }, model), t0, t1, cool), p).r;
-        return { id: v, n: x.length, avgR: x.length ? +mean(x).toFixed(3) : null };
-      })
-      .filter((x) => x.n > 0);
-  const sp = geneSpace(model, style);
   const r3 = (x) => (Number.isFinite(x) ? +x.toFixed(3) : null);
   return {
     n: ins.length,
@@ -836,8 +894,7 @@ export function cardOf(datas, occ, g, model, style, { costs = FORGE_COSTS, t0, t
     to1: r3(quant(won.map((x) => x.to1), 0.5)),
     exp: { n: a.r.length, avgR: r3(mean(a.r)), winRate: r3(a.r.length ? a.r.filter((x) => x > 0).length / a.r.length : NaN), t: r3(tStat(a.r, 2)) },
     months: { up: [...months.values()].filter((x) => x > 0).length, of: months.size },
-    kz: MODELS[model]?.ownTime ? [] : ctx('kz', sp.kz),
-    bias: ctx('bias', sp.bias),
+    when: whenOf(L, instances(occ, gateOf({ wknd: true }, model), t0, t1, cool), p),
   };
 }
 

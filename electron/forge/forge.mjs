@@ -131,7 +131,7 @@ export const LOSING = { trades: 12, avgR: -0.08, t: -1 };
  * with no lesson that holds, it is re-optimised. Then it is on probation: `trades` more paper trades (or
  * `days`), and if it is still losing it is dropped and the strongest bot waiting takes its place.
  */
-export const CYCLE = { trades: 8, days: 2, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
+export const CYCLE = { trades: 8, days: 7, minSlice: 5, sliceR: -0.2, gapR: 0.4 };
 /** two bots whose last this many paper trades are the same (coin, time, side) are one bot twice */
 export const DUP_TRADES = 5;
 /** optimisations kept on the Optimisation desk's log */
@@ -262,6 +262,7 @@ export class ForgeDesk {
     if ((s.cfgV ?? 1) < 6) this.houseRules();
     if ((s.cfgV ?? 1) < 7) this.raiseBar();
     if ((s.cfgV ?? 1) < 8) this.oneManager();
+    if ((s.cfgV ?? 1) < 9) this.houseRules();
     this.offers = s.offers ?? {};
     this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
     this.dailySent = s.dailySent ?? '';
@@ -347,7 +348,7 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 8,
+        cfgV: 9,
         cfg: this.cfg,
         dropped: this.dropped,
         bench: this.bench,
@@ -690,19 +691,24 @@ export class ForgeDesk {
   }
 
   /**
-   * v6: the rules every bot trades by now (sim.mjs HOUSE): entries that rest, and only with the larger trend.
-   * On paper: they apply at once and the bot is re-fitted next. Found but not on paper: dropped (they were
-   * tested without them; the breeder re-fits their patterns). A live bot keeps its rules until its own re-fit.
+   * v6, v9: the rules every bot trades by now (sim.mjs HOUSE): entries that rest, only with the larger trend, and
+   * (v9) only with the momentum signs behind it, with a wide stop and a day to work. On paper: they apply at once
+   * and the bot is re-fitted next; its record stays, and it is judged on the trades it makes from here if they are
+   * better. Found but not on paper: dropped (they were tested without them; the breeder re-fits their patterns).
+   * A live bot keeps its rules until its own re-fit.
    */
   houseRules() {
-    const old = (g) => !!g && ((HOUSE.wait && !g.wait) || (HOUSE.wt && !g.wt) || (g.minStop ?? MIN_STOP) < MIN_STOP);
+    const old = (g) => !!g && ((HOUSE.wait && !g.wait) || (HOUSE.wt && !g.wt) || (HOUSE.mom && !g.mom) || (g.minStop ?? MIN_STOP) < MIN_STOP);
     this.cands = this.cands.filter((c) => !old(c.g));
     for (const d of this.deployed) {
       if (d.mode === 'live' || !old(d.g)) continue;
       const was = d.g;
       d.g = { ...was, wait: HOUSE.wait, wt: HOUSE.wt, minStop: Math.max(was.minStop ?? MIN_STOP, MIN_STOP) };
+      // the filters fitted on too few trades go; the target, the hold and the stop are those of the momentum rule
+      if (HOUSE.mom) Object.assign(d.g, { mom: HOUSE.mom, minStop: 300, hold: 1440, tfix: true, tgt: 'rr', rr: 3, minRR: 1.5, kz: 'any', bias: 'none', news: 'off', cut: null });
       d.key = this.keyOf(d.model, d.g);
-      (d.params ??= []).push({ at: this.now(), g: d.g, why: 'cheaper entries, only with the larger trend', from: changes(was, d.g) });
+      (d.params ??= []).push({ at: this.now(), g: d.g, why: 'only with momentum behind it, a wider stop and a day to work', from: changes(was, d.g) });
+      d.lessonAt = this.now();
       d.retunedAt = 0;
       d.reoptWhy = 'new trading rules';
     }
@@ -1157,7 +1163,7 @@ export class ForgeDesk {
     };
     const lo = firstAt(since);
     // the larger trend looks back a week: the minutes before the warm-up go to it alone
-    for (let i = firstAt(since - (8 - warmDays) * DAY); i < lo; i++) e.trendPush(rows[i * 6 + 4], rows[i * 6 + 5]);
+    for (let i = firstAt(since - (8 - warmDays) * DAY); i < lo; i++) e.trendPush(rows[i * 6 + 4], rows[i * 6 + 5], rows[i * 6 + 2], rows[i * 6 + 3], rows[i * 6]);
     E.warm = { rows, pm: this.pairMap(coin, since), i: lo * 6 };
     this.engines.set(key, E);
     // while the desk loads, the warm-up runs in slices (attachSoon); otherwise at once
@@ -1227,9 +1233,9 @@ export class ForgeDesk {
         const r = this.run.get(id);
         if (!d || !r || d.on === false || r.keys.get(coin) !== key) continue;
         const sim = r.sims.get(coin);
-        if (sim.state !== 'flat') continue;
+        // read on every bar, in a trade or not: what a model remembers must not depend on its open trade
         const ord = r.bots.get(coin).decide(E.e);
-        if (!ord) continue;
+        if (!ord || sim.state !== 'flat') continue;
         if (d.g.wt && this.crowd.against(coin, ord.dir)) continue;
         sim.place(ord, b.t);
         if (d.mode === 'live' && this.exNow() - (b.t + MIN) < FRESH_MS) void this.liveEntry(d, coin, ord);
@@ -2501,7 +2507,7 @@ export class ForgeDesk {
         style: d.style,
         coins: d.coins,
         tf: d.g?.tf ?? null,
-        words: [describe(d.model, d.g).words, lessonWords(d.g.no)].filter(Boolean).join(' · '),
+        words: [describe(d.model, d.g).words, lessonWords(d.g.cut), lessonWords(d.g.no)].filter(Boolean).join(' · '),
         source: SOURCES[d.model] ?? '',
         stage: d.stage,
         stageNow: d.stageNow ?? null,
@@ -2572,7 +2578,7 @@ export class ForgeDesk {
           model: d.model,
           style: d.style,
           coins: d.coins,
-          words: [describe(d.model, d.g).words, lessonWords(d.g.no)].filter(Boolean).join(' · '),
+          words: [describe(d.model, d.g).words, lessonWords(d.g.cut), lessonWords(d.g.no)].filter(Boolean).join(' · '),
           confirmed: !!d.confirmed,
           gaps: this.gaps(d, this.confirmLife(d, life)),
           pinned: !!d.pinned,
@@ -2646,7 +2652,7 @@ const fmtGene = (v) => (v && typeof v === 'object' ? JSON.stringify(v) : String(
 const fmtR = (x) => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${x.toFixed(2)}` : '—');
 
 /** what changed between two gene sets, in words */
-const GENE_WORD = { lk: 'profit lock', lkAt: 'lock from R', mo: 'momentum exit (min)', be: 'breakeven at R', rr: 'R:R', minRR: 'min R:R', tgt: 'target', pad: 'stop pad', minStop: 'min stop', hold: 'max hold (min)', ttl: 'entry wait (min)', kz: 'killzone', bias: 'bias', news: 'news filter', wknd: 'weekends', wait: 'resting entry', wt: 'with the larger trend' };
+const GENE_WORD = { lk: 'profit lock', lkAt: 'lock from R', mo: 'momentum exit (min)', be: 'breakeven at R', rr: 'R:R', minRR: 'min R:R', tgt: 'target', pad: 'stop pad', minStop: 'min stop', hold: 'max hold (min)', ttl: 'entry wait (min)', kz: 'killzone', bias: 'bias', news: 'news filter', wknd: 'weekends', wait: 'resting entry', wt: 'with the larger trend', mom: 'momentum signs', cut: 'left out' };
 export function changes(a, b) {
   const out = [];
   for (const k of Object.keys(b)) if (JSON.stringify(a?.[k]) !== JSON.stringify(b[k])) out.push(`${GENE_WORD[k] ?? k} ${fmtGene(a?.[k])} → ${fmtGene(b[k])}`);

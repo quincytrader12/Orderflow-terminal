@@ -21,11 +21,21 @@ const MIN = 60_000;
  *          is missed if price never comes: +0.04 R a trade, the ones that run away without it counted
  *   wt     trades only with the larger trend: the side of the day's volume-weighted price and of the price
  *          a week ago (concepts.mjs Engine.trendSide): a quarter to a half less lost a trade
- * What did not help there, and so is not here: trading only quiet, wild, trending or ranging days, and trading
- * only when several models point the same way.
- * They are fixed, not fitted: a bot carries them in its genes (g.wait, g.wt), so an older bot trades as it was tested.
+ *   mom    trades only when at least this many of seven momentum signs agree with the trade (concepts.mjs
+ *          Engine.momentum) and the week is calm (CALM), with a stop of 2 to 4% and up to a day to work. On five
+ *          separate periods (2018 to 2026, ten coins, one of them kept unseen until the rule was fixed) the same
+ *          patterns made -0.05 R a trade with tight stops and short holds, and about +0.04 R with this: in profit
+ *          in four of the five and flat in the other (2021 to mid 2023), with an error of about 0.015. Fitted on 60
+ *          days and traded on the 30 after: +0.03, with an error of 0.026. Random entries under the same
+ *          signs do about as well: the conditions are the edge, the pattern picks the moment. Funding, about
+ *          0.002 R a trade, is not in it.
+ * What did not hold on every period, and so is not here: sessions, weekdays, volume, trading only when several
+ * models point the same way.
+ * They are fixed, not fitted: a bot carries them in its genes (g.wait, g.wt, g.mom), so an older bot trades as it was tested.
  */
-export const HOUSE = { wait: true, wt: true };
+export const HOUSE = { wait: true, wt: true, mom: 5 };
+/** a week that moved more than this a day (bps) is too wild for the momentum rule */
+export const CALM = 280;
 export const WAIT_MS = 10 * MIN;
 
 /**
@@ -46,7 +56,9 @@ export const STOPS = new Set(['stop', 'breakeven', 'profit lock']);
 
 /** the furthest a target may sit (R) and the longest a trade may be held (minutes): no bot holds for days */
 export const MAX_RR = 5;
-export const MAX_HOLD = 480;
+export const MAX_HOLD = 1440;
+/** the widest stop, as a share of the price */
+export const MAX_RISK = 0.05;
 
 /**
  * The position manager every trade gets, the same in the backtest, on paper and live. It gives the trade room
@@ -55,12 +67,11 @@ export const MAX_HOLD = 480;
  *   the lock    from `lkAt` R the stop follows, keeping half of the run
  *   the turn    in profit after its costs, having run `arm` R and given back `gave` of it, with at least `signs`
  *               of the gauge's six signs against it (gauge.mjs): out at that minute's close
- * Measured on 78,000 trades of unseen months (2023 to 2025), against a breakeven, lock and momentum average
- * fitted per bot: more trades reach their target (4 and 6% of scalps and intraday trades, from 2 and 4), fewer of
- * those that had run half an R end in the red (18 and 13%, from 23), and the average trade is the same within
- * 0.004 R. It keeps profits steadier; it is not an edge of its own.
+ * Measured with the momentum rule's wide stops on five separate periods (2018 to 2026): turning at 1 R keeps the
+ * average trade within 0.004 R of holding on and wins 48 trades in 100 instead of 41; turning at half an R wins 60
+ * but gives up half of the profit. It makes the record steadier; it is not an edge of its own.
  */
-export const PM = { be: 1, lk: 0.5, lkAt: 2, arm: 0.5, gave: 0.5, signs: 4 };
+export const PM = { be: 1, lk: 0.5, lkAt: 2, arm: 1, gave: 0.5, signs: 4 };
 export function managed(q) {
   // the optimiser's raw read of a pattern (patterns.mjs fitPattern's first pick) only
   return q.raw ? { be: 0, lk: 0, lkAt: 2, pm: false } : { be: PM.be, lk: PM.lk, lkAt: PM.lkAt, pm: true };

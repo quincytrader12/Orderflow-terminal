@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Engine } from './concepts.mjs';
 import { runMany } from './backtest.mjs';
-import { randomGenes, MIN_STOP } from './models.mjs';
+import { randomGenes, MIN_STOP, momentumOf, withMomentum } from './models.mjs';
 import { scanMany, replay, play, playMany, fitPattern, patternKey, paramsOf } from './patterns.mjs';
 import { BotSim } from './sim.mjs';
 import { Crowd, leanOf, CROWD } from './crowd.mjs';
@@ -23,7 +23,7 @@ function rng(seed) {
     return s / 4294967296;
   };
 }
-function walk(days, r) {
+function walk(days, r, wild = 0.003) {
   const n = 1440 * days;
   const d = {};
   for (const k of ['t', 'o', 'h', 'l', 'c', 'v', 'ph', 'pl', 'pc']) d[k] = new Float64Array(n);
@@ -33,7 +33,7 @@ function walk(days, r) {
   for (let i = 0; i < n; i++) {
     if (i % 240 === 0) drift = (r() - 0.5) * 0.0006;
     const o = p;
-    const c = o * (1 + drift + (r() - 0.5) * 0.003);
+    const c = o * (1 + drift + (r() - 0.5) * wild);
     d.t[i] = T0 + i * MIN;
     d.o[i] = o;
     d.c[i] = c;
@@ -123,6 +123,52 @@ describe('the rules every bot trades by', () => {
     expect(sim.tot).toMatchObject({ filled: 0, expired: 1 });
   });
 
+  it('the momentum signs: against a straight reading, and the gate that asks for five of them', () => {
+    const r = rng(8);
+    const d = walk(16, r, 0.002);
+    const e = new Engine({ tf: 5, htf: 60 });
+    const DAY_M = 1440;
+    let known = 0;
+    let open = 0;
+    for (let x = 0; x < d.t.length; x++) {
+      e.push(d.t[x], d.o[x], d.h[x], d.l[x], d.c[x], d.v[x]);
+      if (x === 3 * DAY_M - 2) expect(e.momentum()).toBe(null);
+      if (x < 8 * DAY_M || x % 101 || x % 5 !== 4) continue;
+      const mv = (n) => {
+        let s = 0;
+        for (let k = x - n + 1; k <= x; k++) s += Math.abs(Math.log(d.c[k] / d.c[k - 1]));
+        return s;
+      };
+      const z = mv(DAY_M) / 38;
+      const back = (n) => Math.log(d.c[x] / d.c[x - n]) / z;
+      let pv = 0;
+      let sv = 0;
+      for (let k = x - (x % DAY_M); k <= x; k++) {
+        pv += d.c[k] * d.v[k];
+        sv += d.v[k];
+      }
+      let hi = 0;
+      let lo = Infinity;
+      for (let k = x - DAY_M + 1; k <= x; k++) {
+        hi = Math.max(hi, d.h[k]);
+        lo = Math.min(lo, d.l[k]);
+      }
+      const pos = (d.c[x] - lo) / (hi - lo);
+      const long = [e.trendSide() === 1, back(60) > 0.13, back(240) > 0.2, back(DAY_M - 1) > 0.6, Math.log(d.c[x] / d.c[x - 4 - 5 * 2015]) / z / 2.6 > 0.75, Math.log(d.c[x] / (pv / sv)) / z > 0.16, pos > 0.67];
+      const m = e.momentum();
+      expect([0, 1, 2, 3, 4, 5, 6].map((k) => !!(m.L & (1 << k)))).toEqual(long);
+      expect(m.L & m.S).toBe(0);
+      expect(m.vol).toBeCloseTo((mv(7 * DAY_M) / 7 / 38) * 1e4, 3);
+      known++;
+      const q = momentumOf(e, 1);
+      expect(q.n).toBe(long.filter(Boolean).length);
+      if (withMomentum(q, 5)) open++;
+    }
+    expect(known).toBeGreaterThan(15);
+    expect(open).toBeLessThan(known);
+    expect([withMomentum({ n: 5, calm: true }, 5), withMomentum({ n: 4, calm: true }, 5), withMomentum({ n: 7, calm: false }, 5), withMomentum({ n: -1, calm: true }, 5)]).toEqual([true, false, false, true]);
+  });
+
   it('the larger trend: not known for three days, then the side of the day and the week', () => {
     const e = new Engine({ tf: 5, htf: 60 });
     let p = 100;
@@ -159,11 +205,11 @@ describe('the rules every bot trades by', () => {
 
   it('the fit gives every new bot the rules, and they are not part of what names its pattern', () => {
     const r = rng(9);
-    const datas = new Map([['A', walk(20, r)]]);
+    const datas = new Map([['A', walk(30, r, 0.002)], ['B', walk(30, r, 0.002)]]);
     const g = { ...randomGenes('turtle', 'scalp', rng(2)), tf: 5, htf: 60, level: 'any', confirm: 'raid' };
     const occ = scanMany(datas, [{ id: 'x', model: 'turtle', g }]);
     const f = fitPattern(datas, occ.get('x'), g, 'turtle', 'scalp', { minN: 5, card: false });
-    expect(f.g).toMatchObject({ wait: true, wt: true });
+    expect(f.g).toMatchObject({ wait: true, wt: true, mom: 5, hold: 1440 });
     expect(f.g.minStop).toBeGreaterThanOrEqual(MIN_STOP);
     expect(patternKey('turtle', f.g)).toBe(patternKey('turtle', g));
     // an older bot carries neither: it trades as it was tested
@@ -368,11 +414,11 @@ describe('the desk', () => {
   it('an older desk: paper bots take the rules and are re-fitted next, untested finds go, a live bot is left alone', () => {
     const { fd } = desk();
     const g = { tf: 5, htf: 60, minStop: 30 };
-    fd.cands = [{ id: 'c1', g }, { id: 'c2', g: { ...g, minStop: MIN_STOP, wait: true, wt: true } }];
+    fd.cands = [{ id: 'c1', g }, { id: 'c2', g: { ...g, minStop: MIN_STOP, wait: true, wt: true, mom: 5 } }];
     fd.deployed = [bot('p', { mode: 'paper', g, retunedAt: T0 }), bot('l', { g })];
     fd.houseRules();
     expect(fd.cands.map((c) => c.id)).toEqual(['c2']);
-    expect(fd.deployed[0].g).toMatchObject({ wait: true, wt: true, minStop: MIN_STOP });
+    expect(fd.deployed[0].g).toMatchObject({ wait: true, wt: true, mom: 5, minStop: 300, hold: 1440, rr: 3 });
     expect(fd.deployed[0].retunedAt).toBe(0);
     expect(fd.deployed[0].params.at(-1).from).toMatch(/resting entry/);
     expect(fd.deployed[1].g).toBe(g);

@@ -61,6 +61,12 @@ const push = (s, b) => {
 
 const DAY_MIN = 1440;
 const WEEK_5 = (7 * DAY_MIN) / 5;
+const DAY_5 = 288;
+/** a day's minute moves add up to about this many times its usual move from end to end */
+const DAY_SIGMA = 38;
+/** how far each sign must lean (hour, 4 hours, day, week, day's average price: shares of a day's usual move; place in the range) */
+const MOM_AT = [0.13, 0.2, 0.6, 0.75, 0.16, 0.67];
+export const MOM_SIGNS = ['trend', 'hour', '4 hours', 'day', 'week', 'average price', 'range'];
 
 /**
  * @param o.tf      the bots' timeframe, minutes (1, 3, 5, 15)
@@ -168,7 +174,7 @@ export class Engine {
   push(t, o, h, l, c, v = 0, pair = null) {
     if (!(h >= l) || !(c > 0)) return false;
     this.n1++;
-    this.trendPush(c, v);
+    this.trendPush(c, v, h, l, t);
     this.minute(t, o, h, l, c, pair);
     let closed = false;
     const b = bucketOf(t, this.tfMs, this.anchor);
@@ -206,10 +212,36 @@ export class Engine {
     return closed;
   }
 
-  /** one minute for the larger trend: the day's volume-weighted price and the price a week ago (every fifth minute kept) */
-  trendPush(c, v = 0) {
-    const T = (this.tr ??= { n: 0, c: new Float64Array(DAY_MIN), v: new Float32Array(DAY_MIN), wk: new Float64Array(WEEK_5), pv: 0, sv: 0, last: NaN });
+  /**
+   * One minute for the larger trend and the momentum signs: the last day's volume-weighted price, the price a week
+   * ago (every fifth minute kept), how much the price moves (the sum of its minute moves, over a day and a week),
+   * the last day's range (by five minutes) and the volume-weighted price since midnight UTC.
+   */
+  trendPush(c, v = 0, h = c, l = c, t = NaN) {
+    const T = (this.tr ??= { n: 0, c: new Float64Array(DAY_MIN), v: new Float32Array(DAY_MIN), wk: new Float64Array(WEEK_5), pv: 0, sv: 0, last: NaN, a: new Float64Array(DAY_MIN), a24: 0, ab: new Float64Array(WEEK_5), a7: 0, hi: new Float64Array(DAY_5), lo: new Float64Array(DAY_5), day: NaN, dpv: 0, dsv: 0, sg: null, sgAt: -1 });
     const j = T.n % DAY_MIN;
+    const mv = T.last > 0 && c > 0 ? Math.abs(Math.log(c / T.last)) : 0;
+    T.a24 += mv - T.a[j];
+    T.a[j] = mv;
+    const five = Math.floor(T.n / 5);
+    if (T.n % 5 === 0) {
+      T.a7 -= T.ab[five % WEEK_5];
+      T.ab[five % WEEK_5] = 0;
+      T.hi[five % DAY_5] = h;
+      T.lo[five % DAY_5] = l;
+    }
+    T.ab[five % WEEK_5] += mv;
+    T.a7 += mv;
+    if (h > T.hi[five % DAY_5]) T.hi[five % DAY_5] = h;
+    if (l < T.lo[five % DAY_5]) T.lo[five % DAY_5] = l;
+    const day = Math.floor(t / 86_400_000);
+    if (day !== T.day) {
+      T.day = day;
+      T.dpv = 0;
+      T.dsv = 0;
+    }
+    T.dpv += c * v;
+    T.dsv += v;
     T.pv -= T.c[j] * T.v[j];
     T.sv -= T.v[j];
     T.c[j] = c;
@@ -227,7 +259,45 @@ export class Engine {
         T.pv += T.c[k] * T.v[k];
         T.sv += T.v[k];
       }
+      T.a24 = T.a.reduce((a, x) => a + x, 0);
+      T.a7 = T.ab.reduce((a, x) => a + x, 0);
     }
+  }
+
+  /**
+   * The seven momentum signs on this minute (sim.mjs HOUSE.mom), against how much the coin usually moves in a day:
+   * the larger trend, the last hour, 4 hours, day and week, the price against the day's volume-weighted price, and
+   * its place in the last day's range. { L, S }: a mask of the signs that agree with a long, and with a short;
+   * vol: how much it moved a day over the last week, in bps. Null while not known yet (three days).
+   */
+  momentum() {
+    const T = this.tr;
+    if (!T || T.n < 3 * DAY_MIN || !(T.a24 > 0)) return null;
+    if (T.sgAt === T.n) return T.sg;
+    const c = T.last;
+    const z = T.a24 / DAY_SIGMA;
+    const ago = (m) => Math.log(c / T.c[(T.n - 1 - m) % DAY_MIN]) / z;
+    const five = Math.floor((T.n - 1) / 5);
+    const day0 = T.c[T.n % DAY_MIN];
+    const wk = five + 1 >= WEEK_5 ? T.wk[(five + 1) % WEEK_5] : T.wk[0];
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let k = 0; k < DAY_5; k++) {
+      if (T.hi[k] > hi) hi = T.hi[k];
+      if (T.lo[k] < lo) lo = T.lo[k];
+    }
+    const pos = hi > lo ? (c - lo) / (hi - lo) : 0.5;
+    const x = [ago(60), ago(240), Math.log(c / day0) / z, Math.log(c / wk) / z / 2.6, T.dsv > 0 ? Math.log(c / (T.dpv / T.dsv)) / z : 0];
+    const side = this.trendSide();
+    const mask = (dir) => {
+      let m = side === dir ? 1 : 0;
+      for (let k = 0; k < 5; k++) if (x[k] * dir > MOM_AT[k]) m |= 2 << k;
+      if ((dir > 0 ? pos : 1 - pos) > MOM_AT[5]) m |= 64;
+      return m;
+    };
+    T.sg = { L: mask(1), S: mask(-1), vol: ((T.a7 / Math.min(7, T.n / DAY_MIN)) * 1e4) / DAY_SIGMA };
+    T.sgAt = T.n;
+    return T.sg;
   }
 
   /**
