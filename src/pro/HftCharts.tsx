@@ -136,9 +136,10 @@ function FormingCandle({ ch, bar, cx, bw, y, PW, R, H, T, B }: { ch: HftChart; b
   const live = useLivePrice(ch.unit === "R" ? ch.coin : undefined);
   const [t, o, h0, l0, c0] = bar;
   const c = live ?? c0;
-  // the furthest it has been since the last full read
-  const far = useRef({ t: 0, h: -Infinity, l: Infinity });
-  if (far.current.t !== t) far.current = { t, h: -Infinity, l: Infinity };
+  // the furthest it has been since the last full read: of this coin's candle, not of the one shown before it
+  const far = useRef({ k: "", h: -Infinity, l: Infinity });
+  const k = `${ch.id}|${ch.coin}|${ch.tf ?? ""}|${t}`;
+  if (far.current.k !== k) far.current = { k, h: -Infinity, l: Infinity };
   far.current.h = Math.max(far.current.h, h0, c);
   far.current.l = Math.min(far.current.l, l0, c);
   const inside = (v: number) => Math.max(T, Math.min(H - B, y(v)));

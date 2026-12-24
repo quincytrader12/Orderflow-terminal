@@ -25,6 +25,7 @@ import { GAUGE_WARM, GONE, gaugeNow, signNames } from './gauge.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
 import { addPast, mergeBars, readRows, spanOf, tailRows, barsFile, pairOf } from './bars.mjs';
 import { EXAM, WEEK, examKey, weekGaps } from './exam.mjs';
+import { pickOne } from './one.mjs';
 import { ForgeLive, hlSymbol } from './live.mjs';
 import { tapText } from './cards.mjs';
 import { Calendar, refreshCalendar, setNews } from './news.mjs';
@@ -124,6 +125,8 @@ const CAND_TTL = 7 * DAY;
 const PAIR_WAIT = 4000;
 /** a live entry is only sent on a minute that closed this recently (never while catching up on missed ones) */
 const FRESH_MS = 90_000;
+/** how long a setup waits for the bot's other coins to finish the same minute, so that the strongest is taken */
+const PICK_MS = 2000;
 /** a paper record this poor asks for a re-optimisation now rather than at the next 6-hour round */
 export const LOSING = { trades: 12, avgR: -0.08, t: -1 };
 /**
@@ -933,7 +936,10 @@ export class ForgeDesk {
   /** what a bot is held against on paper: its exam when it has passed one, else its test */
   sheet(d) {
     const e = this.examOk(d) ? this.examOf(d) : null;
-    return e ? { ...d.report, mcDD: Math.max(d.report?.mcDD ?? 0, e.maxDD ?? 0), all: { ...d.report?.all, trades: e.trades, winRate: e.winRate, avgR: e.avgR, pf: e.pf, t: e.t, perDay: e.perDay } } : d.report;
+    // how often it should trade is with one position at a time (one.mjs); a test counts its pattern on every coin
+    const perDay = e?.one ? e.one.n / EXAM.days : (e ?? d.report?.all)?.perDay / Math.max(1, d.coins?.length ?? 1);
+    if (!e) return d.report?.all ? { ...d.report, all: { ...d.report.all, perDay } } : d.report;
+    return { ...d.report, mcDD: Math.max(d.report?.mcDD ?? 0, e.maxDD ?? 0), all: { ...d.report?.all, trades: e.trades, winRate: e.winRate, avgR: e.avgR, pf: e.pf, t: e.t, perDay } };
   }
 
   /** the share of the exam's months on disk (0 to 1) */
@@ -1455,6 +1461,8 @@ export class ForgeDesk {
     // minutes the bots had seen before the app went (their file ends earlier): the engines read them again, no more
     const old = b.t <= (this.resumeTo[coin] ?? 0);
     if (!old) this.seen[coin] = b.t;
+    // a setup still waiting from an earlier minute is placed before this one is played
+    for (const [id, r] of this.run) if (r.pick && r.pick.t < b.t) this.settle(id);
     // the gauge is read only for a coin with a trade on
     const held = this.live.pos?.get(coin)?.state === 'open';
     const real = held && this.exNow() - (b.t + MIN) < FRESH_MS;
@@ -1485,12 +1493,52 @@ export class ForgeDesk {
         const sim = r.sims.get(coin);
         // read on every bar, in a trade or not: what a model remembers must not depend on its open trade
         const ord = r.bots.get(coin).decide(E.e);
-        if (!ord || old || sim.state !== 'flat') continue;
+        if (!ord || old || sim.state !== 'flat' || this.inTrade(id)) continue;
         if (d.g.wt && this.crowd.against(coin, ord.dir)) continue;
-        sim.place(ord, b.t);
-        if (d.mode === 'live' && this.exNow() - (b.t + MIN) < FRESH_MS) void this.liveEntry(d, coin, ord);
+        if (r.pick?.t !== b.t) r.pick = { t: b.t, list: [] };
+        r.pick.list.push({ coin, ord, q: E.e.strength(ord.dir) });
       }
     }
+    for (const [id, r] of this.run) {
+      if (r.pick?.t !== b.t) continue;
+      if (this.allRead(r, b.t)) this.settle(id);
+      else if (!r.pick.timer) {
+        const P = r.pick;
+        P.timer = setTimeout(() => this.run.get(id)?.pick === P && this.settle(id), PICK_MS);
+        P.timer.unref?.();
+      }
+    }
+  }
+
+  // ----- one position a bot (one.mjs): its coins move together, so it takes one setup, the strongest
+
+  /** the bot has an order or a position, on paper or on the exchange */
+  inTrade(id) {
+    for (const s of this.run.get(id)?.sims.values() ?? []) if (s.state !== 'flat') return true;
+    return this.live.open.some((p) => p.id === id);
+  }
+
+  /** every coin the bot trades has finished the minute at t (one whose feed is down is not waited for) */
+  allRead(r, t) {
+    for (const c of r.sims.keys()) {
+      const E = this.engines.get(r.keys.get(c));
+      if (E && !E.warm && E.lastT < t && this.feeds.get(c)?.state === 'open') return false;
+    }
+    return true;
+  }
+
+  /** the strongest of the setups that showed on one minute becomes the bot's order; the others are let go */
+  settle(id) {
+    const r = this.run.get(id);
+    const P = r?.pick;
+    if (!P) return;
+    r.pick = null;
+    clearTimeout(P.timer);
+    const d = this.deployed.find((x) => x.id === id);
+    if (!d || d.on === false || this.inTrade(id)) return;
+    const x = pickOne(P.list);
+    if (!x || !r.sims.get(x.coin)?.place(x.ord, P.t)) return;
+    if (d.mode === 'live' && this.exNow() - (P.t + MIN) < FRESH_MS) void this.liveEntry(d, x.coin, x.ord);
   }
 
   paperTrade(d, coin, tr) {
@@ -2528,6 +2576,8 @@ export class ForgeDesk {
     const risk = this.riskFor(d);
     const why = this.othersHold(coin)
       ? `the swarm holds ${coin} live — the Forge keeps off it`
+      : this.live.open.some((p) => p.id === d.id)
+        ? 'it already has a live position: one at a time'
       : this.live.holds(coin)
         ? `a Forge position on ${coin} is already open`
         : this.live.open.length >= g.maxOpen
@@ -2827,6 +2877,16 @@ export class ForgeDesk {
     return { trend: (m & GONE) === GONE ? 'gone' : m ? 'weak' : 'with', signs: signNames(m) };
   }
 
+  /** where an open position stands: its R now and whether its profit is locked (the real one's, when there is one) */
+  runOf(id, coin, P) {
+    const L = this.live.pos?.get(coin);
+    const real = L && L.id === id && L.state === 'open' && L.entryPx > 0;
+    const px = this.feeds.get(coin)?.last;
+    const [entry, stop0, dir, locked] = real ? [L.entryPx, L.stop0, L.dir, L.locked] : [P.entry, P.stop0, P.dir, P.locked];
+    const risk = Math.abs(entry - stop0);
+    return { r: px > 0 && risk > 0 ? +(((px - entry) * dir) / risk).toFixed(2) : null, locked: !!locked };
+  }
+
   /** everything the Forge window shows */
   view() {
     const now = this.now();
@@ -2834,7 +2894,7 @@ export class ForgeDesk {
       const life = this.lifeOf(d);
       const lrec = this.records[`${d.id}:live`];
       const r = this.run.get(d.id);
-      const openOn = r ? [...r.sims.entries()].filter(([, s]) => s.state === 'in').map(([c, s]) => ({ coin: c, dir: s.pos.dir })) : [];
+      const openOn = r ? [...r.sims.entries()].filter(([, s]) => s.state === 'in').map(([c, s]) => ({ coin: c, dir: s.pos.dir, ...this.runOf(d.id, c, s.pos) })) : [];
       const resting = r ? [...r.sims.entries()].filter(([, s]) => s.state === 'pending').map(([c]) => c) : [];
       return {
         id: d.id,
@@ -2908,7 +2968,7 @@ export class ForgeDesk {
       state: e?.state ?? 'none',
       share: this.examShare(),
       ready: this.examReady(),
-      ...(e ? { trades: e.trades, avgR: e.avgR, winRate: e.winRate, pf: e.pf, up: e.up, of: e.of, mistakes: e.mistakes, n: e.n, at: e.at } : {}),
+      ...(e ? { trades: e.trades, avgR: e.avgR, winRate: e.winRate, pf: e.pf, up: e.up, of: e.of, one: e.one, mistakes: e.mistakes, n: e.n, at: e.at } : {}),
       days: Math.min(WEEK.most, Math.max(0, (this.now() - from) / DAY)),
       paper: this.tradesSince(d, from).length,
       need: { days: WEEK.days, most: WEEK.most, trades: WEEK.trades },

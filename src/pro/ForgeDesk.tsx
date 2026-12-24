@@ -695,7 +695,7 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
       <div className="hft-win-status">
         <span className={`hft-dot ${d.on ? (d.mode === "live" && s.armed ? "live" : "on") : ""}`} />
         <span className="hft-win-state">
-          {d.by === "auto" ? "chosen by the Forge" : "put on paper by you"} · {d.openOn.length ? d.openOn.map((o) => `${o.dir > 0 ? "long" : "short"} ${o.coin}`).join(", ") : d.resting.length ? `resting on ${d.resting.join(", ")}` : "waiting for a setup"}
+          {d.by === "auto" ? "chosen by the Forge" : "put on paper by you"} · {d.openOn.length ? d.openOn.map((o) => `${o.dir > 0 ? "long" : "short"} ${o.coin}${o.r == null ? "" : ` ${sR(o.r)}R`}${o.locked ? " locked" : ""}`).join(", ") : d.resting.length ? `resting on ${d.resting.join(", ")}` : "waiting for a setup"}
           {d.lastRetune ? ` · re-tuned ${ago(d.lastRetune.at)}` : ""}
         </span>
         <span className="grow" />
@@ -733,8 +733,8 @@ function ProofCard({ d }: { d: ForgeBot }) {
   ];
   if (e.trades !== undefined && e.state !== "none")
     cells.push(
-      ["Trades", String(e.trades), "", ""],
-      ["Avg R", sR(e.avgR), tone(e.avgR ?? 0), "after fees and slippage"],
+      ["Trades", String(e.trades), "", `its pattern on every coin${e.one ? `; one position at a time: ${e.one.n}` : ""}`],
+      ["Avg R", sR(e.avgR), tone(e.avgR ?? 0), `after fees and slippage${e.one?.n ? `; one position at a time: ${sR(e.one.avgR)}` : ""}`],
       ["Months up", `${e.up} / ${e.of}`, "", ""],
     );
   const bad = (e.mistakes ?? []).filter((m) => m.n);
@@ -782,7 +782,7 @@ function BotInfo({ d, stageName, onClose }: { d: ForgeBot; stageName: (id: strin
       <ProofCard d={d} />
       <p>
         Test: <b>{stageName(d.stage)}</b>
-        {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · trades {d.coins.join(", ")}
+        {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · one position at a time, the strongest setup on {d.coins.join(", ")}
       </p>
       {r && <p className="muted">{proofWords(r)}</p>}
       {(d.pattern ?? r?.pattern) && <PatternCard p={(d.pattern ?? r?.pattern)!} />}

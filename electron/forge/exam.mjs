@@ -14,6 +14,7 @@ import { coinData } from './bars.mjs';
 import { scanMany, replay } from './patterns.mjs';
 import { MODELS, SESSIONS, sessionOf } from './models.mjs';
 import { statsOf } from './sim.mjs';
+import { offersOf, takeOne } from './one.mjs';
 
 const DAY = 86_400_000;
 
@@ -130,6 +131,8 @@ export function examine({ dir, past, bots, costs, now = Date.now(), shouldStop =
   const t1 = now - EXAM.fit * DAY;
   const t0 = t1 - EXAM.days * DAY;
   const trades = new Map(bots.map((b) => [b.id, []]));
+  // the same months as the bot trades them: one position at a time over all its coins (one.mjs)
+  const offers = new Map(bots.map((b) => [b.id, []]));
   const seen = new Set();
   const all = [...new Set(bots.flatMap((b) => b.coins))];
   for (const coin of all) {
@@ -143,7 +146,9 @@ export function examine({ dir, past, bots, costs, now = Date.now(), shouldStop =
     if (!occ) return null;
     for (const b of list) {
       const o = occ.get(b.id);
-      if (o) trades.get(b.id).push(...replay(one, o, b.g, b.model, { costs, t0, t1: now }));
+      if (!o) continue;
+      trades.get(b.id).push(...replay(one, o, b.g, b.model, { costs, t0, t1: now }));
+      offers.get(b.id).push(...offersOf(data, o.get(coin), b.g, b.model, coin, { costs, t0, t1 }));
     }
   }
   const out = new Map();
@@ -158,7 +163,9 @@ export function examine({ dir, past, bots, costs, now = Date.now(), shouldStop =
     const months = new Map();
     for (const x of ex) months.set(Math.floor((x.t0 - t0) / (30 * DAY)), (months.get(Math.floor((x.t0 - t0) / (30 * DAY))) ?? 0) + x.r);
     const res = { trades: s.trades, winRate: s.winRate, avgR: s.avgR, sumR: s.sumR, sd: s.sdR, pf: s.pf, t: d.t, maxDD: s.maxDD, perDay: s.perDay };
+    const asOne = byDay(takeOne(offers.get(b.id)).filter((x) => x.t1 <= t1));
     out.set(b.id, {
+      one: { n: asOne.n, avgR: asOne.n ? +asOne.avg.toFixed(3) : null },
       key: examKey(b.g),
       state: verdict(res),
       at: now,

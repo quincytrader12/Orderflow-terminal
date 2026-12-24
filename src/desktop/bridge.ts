@@ -798,6 +798,8 @@ export interface ForgeExam {
   /** months in profit, of */
   up?: number;
   of?: number;
+  /** the same months traded one position at a time over all its coins, as it trades now */
+  one?: { n: number; avgR: number | null };
   /** how its losing trades were lost, over n trades of the last 240 days */
   mistakes?: { id: "straight" | "gave" | "stalled"; n: number; share: number; sumR: number }[];
   n?: number;
@@ -912,7 +914,8 @@ export interface ForgeBot {
   lessons?: { at: number; words: string }[];
   /** pinned, yours or live, and no longer passing re-optimisation: kept, with this warning */
   failedOpt?: { at: number; why: string } | null;
-  openOn: { coin: string; dir: number }[];
+  /** its open position (r: where it stands in R; locked: its stop is in profit) */
+  openOn: { coin: string; dir: number; r?: number | null; locked?: boolean }[];
   resting: string[];
   score: number;
   g: Record<string, number | string | boolean>;
