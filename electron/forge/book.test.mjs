@@ -20,13 +20,14 @@ describe('the book: one bot’s positions managed together', () => {
     expect(bookRule(pos(), [], 99, C)).toBe(null);
     expect(bookRule(pos(), [pos({ peak: 0.6 }), pos()], 99, C)).toBe(null);
     expect(bookRule(lockedAt(0.6), [lockedAt(0.5)], 102, C)).toBe(null);
-    // one that already lost more than the book kept: nothing to protect
-    expect(bookRule(pos({ got: -1 }), [lockedAt(0.6)], 99, C)).toBe(null);
+    // one was cut and cost more than the lock keeps: the next still gets no more than the least room
+    expect((bookRule(pos({ got: -1 }), [lockedAt(0.6)], 100, C).stop - 100) / 2).toBeCloseTo(-BOOK.room);
+    // nothing kept and nothing locked: a losing book is left to its own stops
+    expect(bookRule(pos({ got: -1 }), [pos()], 99, C)).toBe(null);
   });
 
   it('one locks: the others may lose their share of it and no more, and one already further under goes', () => {
     const x = bookRule(pos(), [lockedAt(0.6)], 100, C);
-    expect(x.locked).toBe(false);
     const lv = (x.stop - 100) / 2;
     expect(lv).toBeLessThan(-BOOK.room);
     expect(lv).toBeGreaterThan(-0.6);
@@ -38,10 +39,7 @@ describe('the book: one bot’s positions managed together', () => {
     expect((100 - s.stop) / 2).toBeCloseTo(lv, 2);
   });
 
-  it('one that ran well itself may no longer lose, and a stop is never moved back', () => {
-    const x = bookRule(pos({ peak: 0.62 }), [lockedAt(0.3)], 101, C);
-    expect(x.locked).toBe(true);
-    expect(x.stop).toBeGreaterThan(100);
+  it('a stop is never moved back', () => {
     expect(bookRule(pos({ stop: 99.8 }), [lockedAt(0.6), pos(), pos()], 100, C)).toBe(null);
   });
 });
@@ -79,18 +77,18 @@ describe('on paper', () => {
     expect(['SOL', 'XRP', 'DOGE'].map((c) => x.sim(c).pos.stop)).toEqual([98, 98, 98]);
     x.minute({ BTC: 103.2, SOL: 100.2, XRP: 98.9, DOGE: 101.3 });
     expect(x.sim('BTC').pos.locked).toBe(true);
-    // XRP was further under than its share: gone at once; SOL gets little room; DOGE, which ran 0.65 R, may not lose
+    // XRP was further under than its share: gone at once; SOL and DOGE get little room
     expect(x.sim('XRP').state).toBe('flat');
     expect(x.closed()[0]).toMatchObject({ coin: 'XRP', why: 'risk cut' });
     expect(x.sim('SOL').pos.stop).toBeGreaterThan(99);
-    expect(x.sim('DOGE').pos).toMatchObject({ locked: true });
+    expect(x.sim('DOGE').pos.stop).toBeGreaterThan(99);
     // everything falls: BTC pays, and the book ends in profit
     x.minute({ BTC: 98, SOL: 98, XRP: 98, DOGE: 98 });
     expect(x.closed().length).toBe(4);
     x.fd.stop();
   });
 
-  it('the whole move fades slowly: the bot ends in profit, and a coin bought after the lock is held to it too', () => {
+  it('the whole move fades slowly: the bot ends about even, not two stops down, and a coin bought after the lock is held to it too', () => {
     const x = desk();
     for (const c of ['BTC', 'XRP']) x.open(c);
     x.minute({ BTC: 100, XRP: 100, SOL: 100 });
@@ -99,7 +97,8 @@ describe('on paper', () => {
     for (let k = 0; k <= 60; k++) x.minute({ BTC: 104 - k * 0.1, XRP: 100.4 - k * 0.05, SOL: 100 - k * 0.05 });
     expect(x.closed().length).toBe(3);
     expect(x.closed().find((t) => t.coin === 'SOL')).toMatchObject({ why: 'risk cut' });
-    expect(x.closed().reduce((a, t) => a + t.r, 0)).toBeGreaterThan(0);
+    // (without the book: +1 R on BTC, and a full stop on each of the others)
+    expect(x.closed().reduce((a, t) => a + t.r, 0)).toBeGreaterThan(-0.1);
     x.fd.stop();
   });
 

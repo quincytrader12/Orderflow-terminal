@@ -1513,7 +1513,7 @@ export class ForgeDesk {
     if (P !== was || P.pm === false) return null;
     const x = bookRule(P, sibs, b.c, sim.c);
     if (x?.out) return sim.exit(b.c, b.t, x.out, false);
-    if (x) Object.assign(P, { stop: x.stop, locked: x.locked, cutTo: true });
+    if (x) Object.assign(P, { stop: x.stop, cutTo: true });
     return null;
   }
 

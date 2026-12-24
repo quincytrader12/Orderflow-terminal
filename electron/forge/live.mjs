@@ -267,14 +267,13 @@ export class ForgeLive {
     const w = p.want;
     if (!w) return;
     if ((w.stop - p.stop) * p.dir <= 0) return void (p.want = null);
-    if ((px - w.stop) * p.dir <= 0) return this.closeAt(p, secret, w.locked ? 'profit lock' : 'risk cut');
+    if ((px - w.stop) * p.dir <= 0) return this.closeAt(p, secret, 'risk cut');
     const first = !p.cutTo;
     if (!(await this.moveStop(p, secret, w.stop, px, 'the book'))) return;
     p.want = null;
     p.cutTo = true;
-    p.locked = p.locked || w.locked;
     const lv = ((w.stop - p.entryPx) * p.dir) / risk;
-    if (first) this.say(`${p.coin}: ${p.name} has profit kept on another coin — this one's stop is now ${w.stop.toPrecision(6)} (${lv > 0 ? '+' : ''}${lv.toFixed(2)}R)`);
+    if (first) this.say(`${p.coin}: ${p.name} has profit kept on another coin — this one's stop is now ${w.stop.toPrecision(6)} (${lv.toFixed(2)}R)`);
     this.onMoved();
   }
 
