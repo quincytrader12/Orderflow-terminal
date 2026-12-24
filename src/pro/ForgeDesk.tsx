@@ -694,9 +694,10 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
       <StrategyCharts id={d.id} note={note} source={source} tfs={CHART_TFS} tf0={d.tf} coins={d.coins} equity={false} overlay={info ? <BotInfo d={d} stageName={stageName} onClose={() => setInfo(false)} /> : null} />
       <div className="hft-win-status">
         <span className={`hft-dot ${d.on ? (d.mode === "live" && s.armed ? "live" : "on") : ""}`} />
-        <span className="hft-win-state">
-          {d.by === "auto" ? "chosen by the Forge" : "put on paper by you"} · {d.openOn.length ? d.openOn.map((o) => `${o.dir > 0 ? "long" : "short"} ${o.coin}${o.r == null ? "" : ` ${sR(o.r)}R`}${o.locked ? " locked" : ""}`).join(", ") : d.resting.length ? `resting on ${d.resting.join(", ")}` : "waiting for a setup"}
-          {d.lastRetune ? ` · re-tuned ${ago(d.lastRetune.at)}` : ""}
+        <span className="hft-win-state" title={d.openOn.length ? openWords(d.openOn) : undefined} data-forge-open>
+          {d.openOn.length ? openWords(d.openOn) : `${d.by === "auto" ? "chosen by the Forge" : "put on paper by you"} · `}
+          {d.openOn.length ? "" : d.resting.length ? `resting on ${d.resting.join(", ")}` : "waiting for a setup"}
+          {d.lastRetune && !d.openOn.length ? ` · re-tuned ${ago(d.lastRetune.at)}` : ""}
         </span>
         <span className="grow" />
         <label className="check" title="Pin: the desk never drops it">
@@ -713,6 +714,14 @@ function BotCard({ d, s, busy, act, source, stageName }: { d: ForgeBot; s: Forge
     </div>
   );
 }
+
+/** every coin the bot is in, by side, with its R now: "Long BTC +0.64 locked · SOL −0.10" */
+const openWords = (on: ForgeBot["openOn"]) =>
+  [1, -1]
+    .map((dir) => ({ dir, list: on.filter((o) => o.dir === dir) }))
+    .filter((x) => x.list.length)
+    .map((x) => `${x.dir > 0 ? "Long" : "Short"} ${x.list.map((o) => `${o.coin}${o.r == null ? "" : ` ${sR(o.r)}`}${o.locked ? " locked" : ""}`).join(" · ")}`)
+    .join(" · ");
 
 const MISTAKE: Record<string, [string, string]> = {
   straight: ["Straight out", "never got half way to 1 R"],
