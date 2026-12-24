@@ -52,7 +52,7 @@ export function warmFrom(t, warmDays = 3) {
 }
 
 /** exits that are stop orders: a gap through them fills at the open */
-export const STOPS = new Set(['stop', 'profit lock']);
+export const STOPS = new Set(['stop', 'profit lock', 'risk cut']);
 
 /** the furthest a target may sit (R) and the longest a trade may be held (minutes): no bot holds for days */
 export const MAX_RR = 5;
@@ -218,7 +218,7 @@ export class BotSim {
   /** an open position through one minute: how it closes, or null (its best run is noted) */
   step(P, t, o, h, l, c) {
     const thr = this.c.thrBps / 1e4;
-    if (P.dir > 0 ? l <= P.stop : h >= P.stop) return { px: P.stop, why: P.locked ? 'profit lock' : 'stop', maker: false, open: o };
+    if (P.dir > 0 ? l <= P.stop : h >= P.stop) return { px: P.stop, why: P.locked ? 'profit lock' : P.cutTo ? 'risk cut' : 'stop', maker: false, open: o };
     if (P.dir > 0 ? h >= P.target * (1 + thr) : l <= P.target * (1 - thr)) return { px: P.target, why: 'target', maker: true };
     if (t + MIN >= P.until) return { px: c, why: 'time', maker: false };
     const fav = P.risk > 0 ? (P.dir > 0 ? h - P.entry : P.entry - l) / P.risk : 0;

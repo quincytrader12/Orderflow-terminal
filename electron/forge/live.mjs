@@ -9,9 +9,12 @@
 // is checked against the exchange before anything else happens.
 
 import { managed, lockOf, behind, verdictOf, costR, MAX_HOLD } from './sim.mjs';
+import { bookRule, joinBook, payBook } from './book.mjs';
 const MIN = 60_000;
 /** the stop is moved once the lock has risen this much (R): not an order for every tick */
 export const LOCK_STEP = 0.1;
+/** a stop the book asks for (book.mjs) is moved when it is at least this much closer (R) */
+const BOOK_STEP = 0.02;
 /** an entry filled in part waits this long for the rest, then what filled is protected */
 export const PART_MS = 15_000;
 const DONE = new Set(['closed', 'canceled', 'cancelled', 'expired', 'rejected']);
@@ -212,7 +215,7 @@ export class ForgeLive {
     if (s && s.status === 'closed') {
       await this.cancelBoth(p, secret, p.stopId);
       p.stopHit = true;
-      return this.finish(p, s.average || p.stop, p.locked ? 'profit lock' : 'stop', false);
+      return this.finish(p, s.average || p.stop, p.locked ? 'profit lock' : p.cutTo ? 'risk cut' : 'stop', false);
     }
     if (t && t.status === 'closed') {
       await this.cancelBoth(p, secret, p.tgtId);
@@ -243,7 +246,7 @@ export class ForgeLive {
     // the profit lock (sim.mjs lockOf): the exchange's own stop follows the run, so the profit is kept there
     const keep = lockOf(p.peak ?? 0, Math.abs(p.target - p.entryPx) / risk);
     const lvl = p.entryPx + p.dir * risk * keep;
-    if (!(keep > 0) || (lvl - p.stop) * p.dir < risk * LOCK_STEP) return;
+    if (!(keep > 0) || (lvl - p.stop) * p.dir < risk * LOCK_STEP) return this.stepBook(p, secret, px, risk);
     // price is already behind what should be locked: closed there and then
     if (run <= keep) return this.closeAt(p, secret, behind(run));
     const first = !p.locked;
@@ -252,6 +255,27 @@ export class ForgeLive {
       if (first) this.say(`${p.coin}: ${p.name} has run ${p.peak.toFixed(2)}R — +${keep.toFixed(2)}R locked, its stop on the exchange is now ${lvl.toPrecision(6)}`);
       this.onMoved();
     }
+  }
+
+  /** the bot's other open positions the same way, as book.mjs reads them */
+  sibs(p) {
+    return [...this.pos.values()].filter((x) => x !== p && x.id === p.id && x.dir === p.dir && x.entryPx > 0 && (x.state === 'open' || x.state === 'protecting'));
+  }
+
+  /** the stop the book asked for on the last closed minute (see minute()), moved on the exchange */
+  async stepBook(p, secret, px, risk) {
+    const w = p.want;
+    if (!w) return;
+    if ((w.stop - p.stop) * p.dir <= 0) return void (p.want = null);
+    if ((px - w.stop) * p.dir <= 0) return this.closeAt(p, secret, w.locked ? 'profit lock' : 'risk cut');
+    const first = !p.cutTo;
+    if (!(await this.moveStop(p, secret, w.stop, px, 'the book'))) return;
+    p.want = null;
+    p.cutTo = true;
+    p.locked = p.locked || w.locked;
+    const lv = ((w.stop - p.entryPx) * p.dir) / risk;
+    if (first) this.say(`${p.coin}: ${p.name} has profit kept on another coin — this one's stop is now ${w.stop.toPrecision(6)} (${lv > 0 ? '+' : ''}${lv.toFixed(2)}R)`);
+    this.onMoved();
   }
 
   /**
@@ -272,7 +296,13 @@ export class ForgeLive {
     const now = ((b.c - p.entryPx) * p.dir) / risk;
     const cost = costR(p.entryPx, risk, p.maker, { ...this.fees, slipBps: this.slipBps });
     p.exitNow = verdictOf(now, p.peak, Math.abs(p.target - p.entryPx) / risk, (b.t - opened) / MIN, p.dir > 0 ? g.L : g.S, cost) || p.exitNow;
-    return !!p.exitNow;
+    if (p.exitNow) return true;
+    // managed with the bot's other positions the same way (book.mjs), as on paper
+    const view = (x) => ({ ...x, entry: x.entryPx });
+    const x = bookRule(view(p), this.sibs(p).map(view), b.c, { ...this.fees, slipBps: this.slipBps });
+    if (x?.out) p.exitNow = x.out;
+    else if (x && (x.stop - p.stop) * p.dir >= risk * BOOK_STEP) p.want = x;
+    return !!(p.exitNow || p.want);
   }
 
   /** closed at market: the position first, its stop and target after, so it is never without a stop if the close fails */
@@ -353,6 +383,7 @@ export class ForgeLive {
       }
     }
     p.state = 'open';
+    joinBook(p, this.sibs(p));
     this.say(`${p.coin}: ${p.name} is in — ${p.dir > 0 ? 'long' : 'short'} ${p.filled} at ${p.entryPx}, stop ${p.stop} and target ${p.target} rest on the exchange`);
   }
 
@@ -370,6 +401,7 @@ export class ForgeLive {
     const net = gross - fee;
     const usd = (net / 1e4) * p.entryPx * p.filled;
     const tr = { id: p.id, name: p.name, coin: p.coin, dir: p.dir, t0: p.at, t1: this.now(), entry: p.entryPx, exit, size: p.filled, gross, net, usd, r: p.riskUsd > 0 ? usd / p.riskUsd : 0, why, live: true, peak: +(p.peak ?? 0).toFixed(2) };
+    payBook(this.sibs(p), tr.r);
     this.onClosed(tr);
     void this.measure(p, exitPx, makerOut).catch(() => undefined);
     return tr;

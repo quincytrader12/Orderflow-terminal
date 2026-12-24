@@ -301,26 +301,6 @@ export class Engine {
   }
 
   /**
-   * How strongly the coin is moving the trade's way, in days' worth of its usual move: the last 4 hours, day and
-   * week, and (counted twice) the distance from the day's volume-weighted price. A bot whose setup shows on several
-   * coins takes the one where this is highest (one.mjs). Null while not known yet (three days).
-   */
-  strength(dir) {
-    const T = this.tr;
-    if (!T || T.n < 3 * DAY_MIN || !(T.a7 > 0) || !(T.sv > 0)) return null;
-    const day = T.a7 / Math.min(7, T.n / DAY_MIN) / DAY_SIGMA;
-    const five = Math.floor((T.n - 1) / 5);
-    const wk = five + 1 >= WEEK_5 ? T.wk[(five + 1) % WEEK_5] : T.wk[0];
-    const wkDays = Math.min(7, T.n / DAY_MIN);
-    const c = T.last;
-    const h4 = Math.log(c / T.c[(T.n - 241) % DAY_MIN]) * Math.sqrt(6);
-    const d1 = Math.log(c / T.c[T.n % DAY_MIN]);
-    const w = Math.log(c / wk) / Math.sqrt(wkDays);
-    const vw = Math.log(c / (T.pv / T.sv));
-    return (dir * (h4 + d1 + w + 2 * vw)) / day / 4;
-  }
-
-  /**
    * The larger trend's side: 1 when price is above both the day's volume-weighted price and the price a week
    * ago (or the oldest known, from three days), −1 below both, 0 when they disagree, null when not known yet.
    */

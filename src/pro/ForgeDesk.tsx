@@ -733,8 +733,8 @@ function ProofCard({ d }: { d: ForgeBot }) {
   ];
   if (e.trades !== undefined && e.state !== "none")
     cells.push(
-      ["Trades", String(e.trades), "", `its pattern on every coin${e.one ? `; one position at a time: ${e.one.n}` : ""}`],
-      ["Avg R", sR(e.avgR), tone(e.avgR ?? 0), `after fees and slippage${e.one?.n ? `; one position at a time: ${sR(e.one.avgR)}` : ""}`],
+      ["Trades", String(e.trades), "", ""],
+      ["Avg R", sR(e.avgR), tone(e.avgR ?? 0), "after fees and slippage"],
       ["Months up", `${e.up} / ${e.of}`, "", ""],
     );
   const bad = (e.mistakes ?? []).filter((m) => m.n);
@@ -782,7 +782,7 @@ function BotInfo({ d, stageName, onClose }: { d: ForgeBot; stageName: (id: strin
       <ProofCard d={d} />
       <p>
         Test: <b>{stageName(d.stage)}</b>
-        {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · one position at a time, the strongest setup on {d.coins.join(", ")}
+        {d.stageNow && d.stageNow !== d.stage ? ` · on the newest data: ${stageName(d.stageNow)}` : ""} · trades {d.coins.join(", ")}
       </p>
       {r && <p className="muted">{proofWords(r)}</p>}
       {(d.pattern ?? r?.pattern) && <PatternCard p={(d.pattern ?? r?.pattern)!} />}

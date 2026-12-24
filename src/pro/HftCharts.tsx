@@ -34,10 +34,13 @@ function stopWord(p: NonNullable<HftChart["pos"]>) {
   const kept = r0 > 0 && p.stop !== undefined ? ((p.stop - p.entry) * p.dir) / r0 : 0;
   if (kept > 0.005) return `LOCK +${kept.toFixed(2)}R`;
   if (r0 > 0 && Math.abs(kept) <= 0.005) return "BREAKEVEN";
+  // brought closer because the bot has kept profit on another coin (electron/forge/book.mjs)
+  if (kept > -0.985) return `STOP −${Math.abs(kept).toFixed(2)}R`;
   return "STOP";
 }
+const isStop = (p: NonNullable<HftChart["pos"]>) => stopWord(p).startsWith("STOP");
 /** what the position manager (electron/forge/sim.mjs PM) is doing with the trade */
-const stopTip = (p: NonNullable<HftChart["pos"]>) => `Best run ${signed(p.peak ?? 0, 2)}R. Profit is locked from +0.75R, tighter as the target nears.`;
+const stopTip = (p: NonNullable<HftChart["pos"]>) => `Best run ${signed(p.peak ?? 0, 2)}R. Profit is locked from +0.75R, tighter as the target nears; the bot's other coins then get less room.`;
 const TREND = { with: ["With it", ""], weak: ["Weakening", ""], gone: ["Gone", "down"] } as const;
 const SIGN = { day: "price is past the day's average", push: "the last 4 hours moved against it", tired: "price slipped behind its 4-hour average" } as Record<string, string>;
 const trendTip = (g: NonNullable<NonNullable<HftChart["pos"]>["gauge"]>) => `${g.signs.length ? g.signs.map((x) => SIGN[x] ?? x).join("; ") : "Nothing against the trade"}. When the trend is gone, profit is banked and an old loser is cut.`;
@@ -330,8 +333,8 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
             <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.entry)} y2={yIn(ch.pos.entry)} className={ch.pos.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeWidth={1.3} />
             {ch.pos.stop !== undefined && Number.isFinite(ch.pos.stop) && (
               <g data-hft-stop>
-                {!off(ch.pos.stop) && <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.stop)} y2={y(ch.pos.stop)} className={stopWord(ch.pos) === "STOP" ? "hft-s-loss" : "hft-s-win"} strokeDasharray="5 3" />}
-                <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.stop, ch.pos.dir > 0)} className={`hft-tick ${stopWord(ch.pos) === "STOP" ? "hft-f-loss" : "hft-f-win"}`}>
+                {!off(ch.pos.stop) && <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.stop)} y2={y(ch.pos.stop)} className={isStop(ch.pos) ? "hft-s-loss" : "hft-s-win"} strokeDasharray="5 3" />}
+                <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.stop, ch.pos.dir > 0)} className={`hft-tick ${isStop(ch.pos) ? "hft-f-loss" : "hft-f-win"}`}>
                   {stopWord(ch.pos)} {priceFmt(ch.pos.stop)}
                   {away(ch.pos.stop)}
                 </text>
@@ -500,7 +503,7 @@ function PositionStrip({ ch, last: read }: { ch: HftChart; last: number | null }
             <i className={`hft-rail-now ${cls}`} style={{ left: at(openR) }} />
           </span>
         )}
-        <span className={`hft-now-stop ${stopWord(p) === "STOP" ? "" : "safe"}`} title={stopTip(p)}>
+        <span className={`hft-now-stop ${isStop(p) ? "" : "safe"}`} title={stopTip(p)}>
           {stopWord(p)}
         </span>
       </div>

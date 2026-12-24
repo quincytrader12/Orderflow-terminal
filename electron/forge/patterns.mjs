@@ -99,8 +99,6 @@ function record(e, o, x) {
     // the momentum signs that agree (−1: not known yet) and whether the week is calm enough
     ms: mo.n,
     calm: mo.calm ? 1 : 0,
-    // how strongly the coin moves the trade's way (null: not known yet)
-    q: e.strength(dir),
   };
 }
 
@@ -486,11 +484,6 @@ export function gateOf(g, model) {
   return { kzK, bK, nK, wk: !!g.wknd, no: g.no ?? null, cut: g.cut ?? null, wt: !!g.wt, mom: g.mom ?? 0 };
 }
 const passes = (oc, G) => (!G.wt || oc.tr !== 0) && (!G.mom || !(oc.ms >= 0) || (oc.ms >= G.mom && !!oc.calm)) && (!G.cut || !blockedBy(G.cut, oc.dir, oc.t)) && (!G.no || !blockedBy(G.no, oc.dir, oc.t)) && (G.kzK < 0 || (oc.kz & (1 << G.kzK)) !== 0) && (G.bK < 0 || (oc.bOk & (1 << G.bK)) !== 0) && (G.nK < 0 || (oc.nb & (1 << G.nK)) === 0) && (G.wk || !oc.wk);
-/** the bot's gates as a test of an occurrence */
-export function passesAll(g, model) {
-  const G = gateOf(g, model);
-  return (oc) => passes(oc, G);
-}
 
 /**
  * The pattern's independent instances in [t0, t1): occurrences that pass the gates, one per run — a
