@@ -80,10 +80,12 @@ export const FORGE_DEFAULTS = {
  * after every trade up to the 60th: a bot losing 0.06 R a trade passes 1.8 times in 100, one that breaks even 4.6,
  * one making 0.2 R 54 (after about 36 trades), one making 0.3 R 85 (after about 31). Waiting for 40 trades and t 2
  * whatever the record passed 1.5, 3.9, 52 and 84: a strong record need not wait, so fewer trades ask for a higher t.
+ * What it does not show: on real prices (1466 bots fitted on 60 days, 2023 to 2025) the 56 that passed made no more
+ * afterwards than the rest, about -0.06 R a trade. Seven days show that a bot runs as it should, not that it has an edge.
  */
 export const CONFIRM = {
-  scalp: { trades: 20, hours: 3 * 24 },
-  intraday: { trades: 20, hours: 5 * 24 },
+  scalp: { trades: 20, hours: 7 * 24 },
+  intraday: { trades: 20, hours: 7 * 24 },
   pf: 1.25,
   /** the t a record of this many trades must show */
   steps: [
