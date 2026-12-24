@@ -2,12 +2,18 @@
 // post-only limit at its price, or an immediate order); the moment it fills, the stop and the target go
 // to the exchange as reduce-only orders — a stop-market at the stop and a resting limit at the target —
 // so the position is protected by the exchange itself, whether or not Novus Ordo is running. Every few
-// seconds the book is checked: one side filled → the other is cancelled; the longest hold passed → both
-// cancelled and the position closed; the breakeven rule moves the stop. Positions are saved, and on
-// start-up each one is checked against the exchange before anything else happens.
+// seconds the book is checked: one side filled → the other is cancelled; the longest hold passed → the
+// position closed. The position manager is the paper desk's own (sim.mjs PM): as a trade runs, the stop order on
+// the exchange itself is moved to lock the profit, so what is locked stays locked with the app, the internet or the
+// power gone; a spent move is banked and a dead loser cut at market. Positions are saved, and on start-up each one
+// is checked against the exchange before anything else happens.
 
-import { managed, fading, PM, MAX_HOLD } from './sim.mjs';
-import { COUNT } from './gauge.mjs';
+import { managed, lockOf, behind, verdictOf, costR, MAX_HOLD } from './sim.mjs';
+const MIN = 60_000;
+/** the stop is moved once the lock has risen this much (R): not an order for every tick */
+export const LOCK_STEP = 0.1;
+/** an entry filled in part waits this long for the rest, then what filled is protected */
+export const PART_MS = 15_000;
 const DONE = new Set(['closed', 'canceled', 'cancelled', 'expired', 'rejected']);
 
 /** the price the test would have had at the exit: the stop's or the target's own, else the price then */
@@ -22,16 +28,18 @@ export const hlSymbol = (coin) => `${coin}/USDC:USDC`;
  * @param o.onClosed  (trade) => void: a live trade finished
  * @param o.onCost    ({ id, coin, real, assumed, riskBps }) => void: what a finished trade really cost, in bps of its size
  * @param o.onMissed  ({ id, coin }) => void: an entry that never filled
+ * @param o.onMoved   () => void: the orders of a position changed on the exchange (save it now)
  * @param o.say       (text, level) => void
  */
 export class ForgeLive {
-  constructor({ ccxt, secretOf = () => '', priceOf = () => NaN, onClosed = () => {}, onCost = () => {}, onMissed = () => {}, say = () => {}, now = Date.now, fees = { makerBps: 1.5, takerBps: 4.5 }, slipBps = 1, settleMs = 4000 } = {}) {
+  constructor({ ccxt, secretOf = () => '', priceOf = () => NaN, onClosed = () => {}, onCost = () => {}, onMissed = () => {}, onMoved = () => {}, say = () => {}, now = Date.now, fees = { makerBps: 1.5, takerBps: 4.5 }, slipBps = 1, settleMs = 4000 } = {}) {
     this.ccxt = ccxt;
     this.secretOf = secretOf;
     this.priceOf = priceOf;
     this.onClosed = onClosed;
     this.onCost = onCost;
     this.onMissed = onMissed;
+    this.onMoved = onMoved;
     this.slipBps = slipBps;
     this.settleMs = settleMs;
     this.say = say;
@@ -54,14 +62,14 @@ export class ForgeLive {
 
   restore(list = []) {
     // a position from before the position manager gets it too
-    for (const p of list) if (p && p.coin && p.state !== 'done') this.pos.set(p.coin, p.pm === undefined ? { ...p, ...managed({}), mo: undefined } : p);
+    for (const p of list) if (p && p.coin && p.state !== 'done') this.pos.set(p.coin, p.pm === undefined ? { ...p, ...managed({}) } : p);
   }
   snapshot() {
     return this.open.map((p) => ({ ...p }));
   }
 
   /**
-   * Send a bot's entry. `ord` is its paper order ({ dir, type, entry, stop, target, hold, ttl, be }),
+   * Send a bot's entry. `ord` is its paper order ({ dir, type, entry, stop, target, hold, ttl }),
    * `riskUsd` the dollars lost if the stop is hit, `maxUsd` the most the position may be worth.
    */
   async enter(d, coin, ord, { riskUsd, maxUsd, postOnly = true }) {
@@ -92,13 +100,14 @@ export class ForgeLive {
       stop: ord.stop,
       stop0: ord.stop,
       target: ord.target,
-      // every trade is managed (sim.mjs PM): the same breakeven, lock and turn as on paper
+      // every trade is managed (sim.mjs PM): the same as on paper
       ...managed(ord),
       style: d.style ?? 'scalp',
-      beDone: false,
       peak: 0,
       locked: false,
-      exitNow: false,
+      exitNow: '',
+      /** stops replaced by a better one whose cancel has not gone through yet */
+      stale: [],
       riskUsd,
       size,
       filled: 0,
@@ -182,8 +191,10 @@ export class ForgeLive {
         this.onMissed({ id: p.id, coin: p.coin });
         return;
       }
-      if (now >= p.ttl) {
-        // the order's life is over: cancelled — what filled before that is kept and protected
+      if (p.filled > 0) p.partAt ??= now;
+      if (now >= p.ttl || (p.partAt && now - p.partAt >= PART_MS)) {
+        // the order's life is over, or part of it filled and the rest does not come: cancelled — what filled is
+        // kept and protected
         await this.ccxt.cancelOrder(secret, p.entryId, sym).catch(() => undefined);
         const again = await this.ccxt.orderStatus(secret, p.entryId, sym).catch(() => st);
         p.filled = Math.max(p.filled, again.filled ?? 0);
@@ -199,12 +210,12 @@ export class ForgeLive {
     // the stop or the target filled?
     const [s, t] = await Promise.all([p.stopId ? this.ccxt.orderStatus(secret, p.stopId, sym).catch(() => null) : null, p.tgtId ? this.ccxt.orderStatus(secret, p.tgtId, sym).catch(() => null) : null]);
     if (s && s.status === 'closed') {
-      if (p.tgtId) await this.ccxt.cancelOrder(secret, p.tgtId, sym).catch(() => undefined);
+      await this.cancelBoth(p, secret, p.stopId);
       p.stopHit = true;
-      return this.finish(p, s.average || p.stop, p.locked ? 'profit lock' : p.beDone && p.stop === p.entryPx ? 'breakeven' : 'stop', false);
+      return this.finish(p, s.average || p.stop, p.locked ? 'profit lock' : 'stop', false);
     }
     if (t && t.status === 'closed') {
-      if (p.stopId) await this.ccxt.cancelOrder(secret, p.stopId, sym).catch(() => undefined);
+      await this.cancelBoth(p, secret, p.tgtId);
       return this.finish(p, t.average || p.target, 'target', true);
     }
     // the position is gone on the exchange (closed by hand, or liquidated): stop watching it
@@ -213,69 +224,104 @@ export class ForgeLive {
       await this.cancelBoth(p, secret);
       return this.finish(p, this.priceOf(p.coin), 'closed on the exchange', false);
     }
-    // the longest hold
-    if (now >= p.until) {
-      await this.cancelBoth(p, secret);
-      await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short');
-      return this.finish(p, this.priceOf(p.coin), 'time', false);
+    // the longest hold; or the manager's decision on a closed minute (see minute())
+    if (now >= p.until) return this.closeAt(p, secret, 'time');
+    if (p.exitNow) return this.closeAt(p, secret, typeof p.exitNow === 'string' ? p.exitNow : 'profit banked');
+    // the position is still on, and its stop or its target is not (cancelled by hand, or by the exchange): put back
+    if (held > 0 && ((s && DONE.has(s.status)) || (t && DONE.has(t.status)))) {
+      if (s && DONE.has(s.status)) p.stopId = null;
+      if (t && DONE.has(t.status)) p.tgtId = null;
+      this.say(`${p.coin}: ${p.stopId ? 'the target' : 'the stop'} was gone from the exchange — placed again`, 'warn');
+      return this.protect(p, secret);
     }
+    if (p.stale?.length) await this.dropStale(p, secret);
     const px = this.priceOf(p.coin);
     const risk = Math.abs(p.entryPx - p.stop0);
-    // the move has turned (decided on a closed minute, see minute()): the profit taken at market
-    if (p.exitNow) {
-      await this.cancelBoth(p, secret);
-      await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short');
-      return this.finish(p, px || p.entryPx, 'momentum', false);
-    }
-    if (!(px > 0) || !(risk > 0)) return;
-    const fav = ((px - p.entryPx) * p.dir) / risk;
-    if (fav > (p.peak ?? 0)) p.peak = fav;
-    // breakeven: the stop to the entry once price has run `be` R
-    if (p.be > 0 && !p.beDone && p.peak >= p.be) {
-      p.beDone = true;
-      if ((p.entryPx - p.stop) * p.dir > 0) await this.moveStop(p, secret, p.entryPx, px, 'breakeven');
-    }
-    // the profit lock: once it has run `lkAt` R, the stop follows the run, giving back at most `lk` of it
-    // (moved in steps of a quarter R, not on every tick)
-    if (p.lk > 0 && p.peak >= p.lkAt) {
-      const lvl = p.entryPx + p.dir * risk * p.peak * (1 - p.lk);
-      if ((lvl - p.stop) * p.dir >= risk * 0.25 && (px - lvl) * p.dir > 0) {
-        if (await this.moveStop(p, secret, lvl, px, 'the profit lock')) p.locked = true;
-      }
+    if (p.pm === false || !(px > 0) || !(risk > 0)) return;
+    const run = ((px - p.entryPx) * p.dir) / risk;
+    if (run > (p.peak ?? 0)) p.peak = run;
+    // the profit lock (sim.mjs lockOf): the exchange's own stop follows the run, so the profit is kept there
+    const keep = lockOf(p.peak ?? 0, Math.abs(p.target - p.entryPx) / risk);
+    const lvl = p.entryPx + p.dir * risk * keep;
+    if (!(keep > 0) || (lvl - p.stop) * p.dir < risk * LOCK_STEP) return;
+    // price is already behind what should be locked: closed there and then
+    if (run <= keep) return this.closeAt(p, secret, behind(run));
+    const first = !p.locked;
+    if (await this.moveStop(p, secret, lvl, px, 'the profit lock')) {
+      p.locked = true;
+      if (first) this.say(`${p.coin}: ${p.name} has run ${p.peak.toFixed(2)}R — +${keep.toFixed(2)}R locked, its stop on the exchange is now ${lvl.toPrecision(6)}`);
+      this.onMoved();
     }
   }
 
   /**
-   * A closed minute on a coin with the gauge's reading ({ L, S }, gauge.mjs): the paper simulator's turn, on the
-   * real position — in profit after its costs, half of its run given back, and enough signs against it.
-   * `verified(style, signs)`: the desk's record of what such turns were worth. The next pass closes it.
+   * A closed minute on a coin ({ t, h, l, c }) with the gauge's reading ({ L, S }, gauge.mjs): the paper simulator's
+   * decision on the real position. The minutes missed while the app was away (`fresh` false) only tell how far the
+   * trade ran. True when it is to be closed: the next pass does it.
    */
-  minute(coin, close, g = null, verified = () => true) {
+  minute(coin, b, g = null, fresh = true) {
     const p = this.pos.get(coin);
-    if (!g || !p || p.state !== 'open' || p.pm === false || !(close > 0) || !(p.entryPx > 0)) return;
+    if (!p || p.state !== 'open' || p.pm === false || !(b?.c > 0) || !(p.entryPx > 0)) return false;
     const risk = Math.abs(p.entryPx - p.stop0);
-    const n = COUNT[p.dir > 0 ? g.L : g.S];
-    const move = (close - p.entryPx) * p.dir;
-    if (!(risk > 0) || n < PM.signs || !fading(p.peak ?? 0, move / risk)) return;
-    const cost = ((p.maker ? this.fees.makerBps : this.fees.takerBps) + this.fees.takerBps + this.slipBps) / 1e4;
-    if (move > p.entryPx * cost && verified(p.style ?? 'scalp', n)) p.exitNow = true;
+    const opened = p.until - p.hold * MIN;
+    // a minute that began before the entry says nothing about the trade's run
+    if (!(risk > 0) || b.t < opened) return false;
+    const best = ((p.dir > 0 ? b.h : b.l) - p.entryPx) * p.dir;
+    if (best / risk > (p.peak ?? 0)) p.peak = best / risk;
+    if (!fresh || !g) return false;
+    const now = ((b.c - p.entryPx) * p.dir) / risk;
+    const cost = costR(p.entryPx, risk, p.maker, { ...this.fees, slipBps: this.slipBps });
+    p.exitNow = verdictOf(now, p.peak, Math.abs(p.target - p.entryPx) / risk, (b.t - opened) / MIN, p.dir > 0 ? g.L : g.S, cost) || p.exitNow;
+    return !!p.exitNow;
+  }
+
+  /** closed at market: the position first, its stop and target after, so it is never without a stop if the close fails */
+  async closeAt(p, secret, why) {
+    const sym = hlSymbol(p.coin);
+    const side = p.dir > 0 ? 'long' : 'short';
+    try {
+      await this.ccxt.closePosition(secret, sym, side);
+    } catch (err) {
+      // nothing left to close is as good as closed; anything else is tried again on the next pass
+      if ((await this.ccxt.positionContracts(secret, sym, side).catch(() => null)) !== 0) throw err;
+    }
+    await this.cancelBoth(p, secret);
+    return this.finish(p, this.priceOf(p.coin), why, false);
   }
 
   /** the stop moved on the exchange: the new one placed before the old one goes, never none */
   async moveStop(p, secret, level, px, what) {
     const sym = hlSymbol(p.coin);
-    const old = p.stopId;
     try {
       const r = await this.ccxt.placeOrder(secret, { symbol: sym, side: p.dir > 0 ? 'sell' : 'buy', type: 'stop-market', triggerPrice: level, size: p.filled, sizeMode: 'base', reduceOnly: true, refPx: px }, { hft: true });
+      if (p.stopId) (p.stale ??= []).push(p.stopId);
       p.stopId = r.id;
       p.stop = level;
-      if (old) await this.ccxt.cancelOrder(secret, old, sym).catch(() => undefined);
-      return true;
+      p.moveError = null;
     } catch (err) {
-      // the old stop stays: the position is never left without one
-      this.say(`${p.coin}: could not move the stop for ${what} (${err?.message ?? err}) — the previous stop stays`, 'warn');
+      // the old stop stays: the position is never left without one. Tried again every pass, said once
+      const text = String(err?.message ?? err);
+      if (p.moveError !== text) this.say(`${p.coin}: could not move the stop for ${what} (${text}) — the previous stop stays, trying again`, 'warn');
+      p.moveError = text;
       return false;
     }
+    await this.dropStale(p, secret);
+    return true;
+  }
+
+  /** the replaced stops cancelled; one that could not be is tried again on the next pass */
+  async dropStale(p, secret) {
+    const sym = hlSymbol(p.coin);
+    const left = [];
+    for (const id of p.stale ?? []) {
+      try {
+        await this.ccxt.cancelOrder(secret, id, sym);
+      } catch {
+        const st = await this.ccxt.orderStatus(secret, id, sym).catch(() => null);
+        if (!st || !DONE.has(st.status)) left.push(id);
+      }
+    }
+    p.stale = left;
   }
 
   /** the stop and target on the exchange; if the stop cannot be placed, the position is closed at once */
@@ -283,7 +329,7 @@ export class ForgeLive {
     const sym = hlSymbol(p.coin);
     p.state = 'protecting';
     if (!(p.entryPx > 0)) p.entryPx = this.priceOf(p.coin);
-    p.until = this.now() + p.hold * 60_000;
+    if (!(p.until > 0)) p.until = this.now() + p.hold * MIN;
     const exitSide = p.dir > 0 ? 'sell' : 'buy';
     const px = this.priceOf(p.coin) || p.entryPx;
     if (!p.stopId) {
@@ -292,8 +338,8 @@ export class ForgeLive {
         p.stopId = r.id;
       } catch (err) {
         this.say(`${p.coin}: the stop could not be placed (${err?.message ?? err}) — closing the position now`, 'warn');
-        await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short').catch(() => undefined);
-        return this.finish(p, this.priceOf(p.coin), 'no stop: closed', false);
+        // (a close that fails is thrown: the next pass tries the stop, then the close, again)
+        return this.closeAt(p, secret, 'no stop: closed');
       }
     }
     if (!p.tgtId) {
@@ -310,9 +356,10 @@ export class ForgeLive {
     this.say(`${p.coin}: ${p.name} is in — ${p.dir > 0 ? 'long' : 'short'} ${p.filled} at ${p.entryPx}, stop ${p.stop} and target ${p.target} rest on the exchange`);
   }
 
-  async cancelBoth(p, secret) {
+  /** its stop, its target and any stop it replaced; `done`: the one that filled */
+  async cancelBoth(p, secret, done = null) {
     const sym = hlSymbol(p.coin);
-    for (const id of [p.stopId, p.tgtId]) if (id) await this.ccxt.cancelOrder(secret, id, sym).catch(() => undefined);
+    for (const id of new Set([p.stopId, p.tgtId, ...(p.stale ?? [])])) if (id && id !== done) await this.ccxt.cancelOrder(secret, id, sym).catch(() => undefined);
   }
 
   finish(p, exitPx, why, makerOut) {
@@ -363,18 +410,16 @@ export class ForgeLive {
       const sym = hlSymbol(p.coin);
       try {
         if (p.entryId && p.state === 'entering') await this.ccxt.cancelOrder(secret, p.entryId, sym).catch(() => undefined);
-        await this.cancelBoth(p, secret);
         const st = p.entryId ? await this.ccxt.orderStatus(secret, p.entryId, sym).catch(() => null) : null;
-        if ((st?.filled ?? p.filled) > 0) await this.ccxt.closePosition(secret, sym, p.dir > 0 ? 'long' : 'short').catch(() => undefined);
         if (p.filled > 0 || st?.filled > 0) {
-          p.filled = p.filled || st.filled;
+          p.filled = Math.max(p.filled, st?.filled ?? 0);
           if (!(p.entryPx > 0)) p.entryPx = st?.average || this.priceOf(p.coin);
-          this.finish(p, this.priceOf(p.coin), 'kill switch', false);
+          await this.closeAt(p, secret, 'kill switch');
         } else p.state = 'done';
         this.pos.delete(p.coin);
         n++;
       } catch (err) {
-        this.say(`${p.coin}: kill switch could not close it (${err?.message ?? err}) — close it on Hyperliquid`, 'error');
+        this.say(`${p.coin}: kill switch could not close it (${err?.message ?? err}) — its stop stays on the exchange; close it on Hyperliquid`, 'error');
       }
     }
     return n;

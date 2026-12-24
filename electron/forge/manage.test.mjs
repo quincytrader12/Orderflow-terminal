@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import { BotSim, FORGE_COSTS, managed, MAX_HOLD } from './sim.mjs';
-import { COUNT, TurnLog, gaugeNow, readGauge, signNames } from './gauge.mjs';
+import { BotSim, FORGE_COSTS, PM, lockOf, managed, MAX_HOLD } from './sim.mjs';
+import { DAY_BIT, GONE, TIRED_BIT, gaugeNow, readGauge, signNames } from './gauge.mjs';
+import { play } from './patterns.mjs';
 
 const MIN = 60_000;
 const T0 = Date.UTC(2026, 5, 1);
@@ -33,18 +34,118 @@ describe('position management', () => {
     expect(tr.peak).toBeGreaterThanOrEqual(8);
   });
 
-  it('the stop goes to breakeven once the trade has run 1 R', () => {
-    expect(managed({ be: 1.5, lk: 0.3 })).toEqual({ be: 1, lk: 0.5, lkAt: 2, pm: true });
-    expect(managed({ raw: true })).toEqual({ be: 0, lk: 0, lkAt: 2, pm: false });
-    const s = new BotSim({ costs: COSTS });
-    s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 102, hold: 600, ttl: T0 + 10 * MIN, be: 0 }, T0);
-    let t = T0;
-    s.bar((t += MIN), 100, 100.1, 99.95, 100); // filled at 100
-    s.bar((t += MIN), 100, 101.2, 100, 101.1); // runs 1.2 R: the stop to the entry
-    s.bar((t += MIN), 101.1, 101.1, 99.5, 99.6); // all the way back
-    const tr = s.trades.at(-1);
-    expect(['breakeven', 'profit lock']).toContain(tr.why);
-    expect(tr.r).toBeGreaterThanOrEqual(0);
+  it('the lock: from 0.75 R the stop keeps part of the run, more of it the nearer the target', () => {
+    expect([managed({}), managed({ raw: true })]).toEqual([{ pm: true }, { pm: false }]);
+    expect(lockOf(0.74, 3)).toBe(0);
+    expect(lockOf(0.75, 3)).toBeCloseTo(0.3);
+    expect(lockOf(1.8, 3)).toBeCloseTo(0.9); // 60% of the way
+    expect(lockOf(2.7, 3)).toBeCloseTo(2.295); // 90% of the way
+    // it only ever rises
+    for (const rr of [1.5, 2, 3, 5]) for (let p = 0.75, was = 0; p < rr; p += 0.01) expect(lockOf(p, rr)).toBeGreaterThan(was), (was = lockOf(p, rr));
+  });
+
+  /** a trade from its entry, stop and target through [high, low, close] minutes */
+  const trade = (dir, entry, stop, target, bars, { mask = () => 0, costs = COSTS } = {}) => {
+    const s = new BotSim({ costs });
+    s.place({ dir, type: 'market', entry, stop, target, hold: 1440, ttl: T0 + 10 * MIN }, T0);
+    s.bar(T0 + MIN, entry, entry, entry, entry);
+    let prev = entry;
+    bars.forEach(([h, l, c], k) => {
+      const m = mask(k);
+      if (s.state === 'in') s.bar(T0 + (k + 2) * MIN, prev, h, l, c, { L: m, S: m });
+      prev = c;
+    });
+    return { s, tr: s.trades.at(-1), P: s.pos };
+  };
+
+  it('a long that ran 1.21 R of its 2 R and turned back keeps 0.6 R (it used to keep nothing but its entry)', () => {
+    const e = 48689;
+    const R = (50637 - e) / 2;
+    const { tr, P } = trade(1, e, e - R, 50637, [[e + 0.8 * R, e, e + 0.75 * R], [e + 1.21 * R, e + 0.7 * R, e + 1.15 * R], [e + 1.15 * R, e + 0.5 * R, e + 0.55 * R]]);
+    expect(P).toBe(null);
+    expect(tr.why).toBe('profit lock');
+    expect(tr.r).toBeCloseTo(0.605, 2);
+  });
+
+  it('a long that blew off to 0.95 R of its 3 R and fell all the way back keeps 0.38 R (it used to risk the full stop)', () => {
+    const e = 61.14;
+    const R = e - 59.31;
+    const { tr } = trade(1, e, 59.31, 66.65, [[e + 0.95 * R, e, e + 0.9 * R], [e + 0.9 * R, e + 0.05 * R, e + 0.09 * R]]);
+    expect(tr.why).toBe('profit lock');
+    expect(tr.r).toBeCloseTo(0.38, 2);
+    // the same spike and fall inside one minute: out at that minute's close, not left to the first stop
+    const w = trade(1, e, 59.31, 66.65, [[e + 0.95 * R, e, e + 0.09 * R]]).tr;
+    expect([w.why, +w.r.toFixed(2)]).toEqual(['profit lock', 0.09]);
+  });
+
+  it('a short is managed the same way', () => {
+    const { tr } = trade(-1, 100, 102, 94, [[100, 98, 98.1], [99.9, 98.1, 99.8]]);
+    expect([tr.why, +tr.r.toFixed(2)]).toEqual(['profit lock', 0.4]);
+  });
+
+  it('a spent move is banked: a run of half an R once both trend signs are gone, in profit after its costs', () => {
+    const up = [[100.6, 100, 100.5], [100.5, 100.3, 100.4]];
+    // one sign is a pause: held
+    expect(trade(1, 100, 99, 103, up, { mask: () => DAY_BIT }).s.state).toBe('in');
+    const { tr } = trade(1, 100, 99, 103, up, { mask: (k) => (k ? GONE : 0) });
+    expect([tr.why, +tr.r.toFixed(2)]).toEqual(['profit banked', 0.4]);
+    // not one that has not run, nor one whose profit the fees would eat
+    expect(trade(1, 100, 99, 103, [[100.4, 100, 100.3]], { mask: () => GONE }).s.state).toBe('in');
+    expect(trade(1, 100, 99, 103, [[100.6, 100, 100.05]], { mask: () => GONE, costs: FORGE_COSTS }).s.state).toBe('in');
+  });
+
+  it('near its target and slipping behind its 4-hour average: enough profit, taken', () => {
+    const run = [[102.3, 100, 102.2], [102.2, 101.9, 102]];
+    expect(trade(1, 100, 99, 103, run).s.state).toBe('in');
+    const { tr } = trade(1, 100, 99, 103, run, { mask: (k) => (k ? TIRED_BIT : 0) });
+    expect([tr.why, +tr.r.toFixed(2)]).toEqual(['profit banked', 2]);
+    // the same sign early in a trade is no reason to leave
+    expect(trade(1, 100, 99, 103, [[101.2, 100, 101.1]], { mask: () => TIRED_BIT }).s.state).toBe('in');
+  });
+
+  it('an old loser whose trend has gone is cut for part of the risk; a young one, or one with its trend, is given its room', () => {
+    const slow = Array.from({ length: 400 }, () => [99.7, 99.4, 99.5]);
+    const { tr } = trade(1, 100, 99, 103, slow, { mask: () => GONE });
+    expect([tr.why, +tr.r.toFixed(2), (tr.t1 - tr.t0) / MIN]).toEqual(['loss cut', -0.5, PM.ctM + 1]);
+    expect(trade(1, 100, 99, 103, slow.slice(0, 300), { mask: () => GONE }).s.state).toBe('in');
+    expect(trade(1, 100, 99, 103, slow, { mask: () => TIRED_BIT }).s.state).toBe('in');
+  });
+
+  it('the breeder’s fast walk closes every trade as the paper simulator does, to the last digit', () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) - 0.5;
+    const n = 9000;
+    const d = { t: new Float64Array(n), o: new Float64Array(n), h: new Float64Array(n), l: new Float64Array(n), c: new Float64Array(n), v: new Float64Array(n) };
+    let px = 100;
+    for (let i = 0; i < n; i++) {
+      d.t[i] = T0 + i * MIN;
+      d.o[i] = px;
+      px *= 1 + rnd() * 0.0035 + Math.sin(i / 700) * 0.00012;
+      d.c[i] = px;
+      d.h[i] = Math.max(d.o[i], px) * (1 + Math.abs(rnd()) * 0.0008);
+      d.l[i] = Math.min(d.o[i], px) * (1 - Math.abs(rnd()) * 0.0008);
+      d.v[i] = 5 + rnd() * 6;
+    }
+    const g = readGauge(d);
+    const whys = {};
+    for (let k = 0; k < 600; k++) {
+      const x = 1600 + k * 9;
+      const dir = k % 2 ? 1 : -1;
+      const entry = d.c[x];
+      const p = { pad: 0, minStop: 60 + (k % 5) * 40, tfix: true, tgt: 'rr', rr: 1.5 + (k % 4) / 2, minRR: 1, hold: k % 5 ? 1440 : 120, ttl: 8, wait: k % 3 === 0 };
+      const got = play(d, { x, t: d.t[x] + MIN, dir, type: 'market', entry, stop: entry, atr: 0, lad: [], tfMs: MIN }, p);
+      if (got.kind !== 2) continue;
+      const stop = entry * (1 - (dir * p.minStop) / 1e4);
+      const s = new BotSim();
+      s.place({ dir, type: p.wait ? 'limit' : 'market', entry, stop: got.stop, target: got.target, hold: p.hold, ttl: Infinity }, d.t[x]);
+      expect(got.stop).toBeCloseTo(stop, 6);
+      for (let z = x + 1; z < n && s.state !== 'flat'; z++) s.bar(d.t[z], d.o[z], d.h[z], d.l[z], d.c[z], { L: g.L[z], S: g.S[z] });
+      const tr = s.trades[0];
+      expect([tr.why, tr.t1, tr.r]).toEqual([got.why, d.t[got.end] + MIN, got.r]);
+      whys[tr.why] = (whys[tr.why] ?? 0) + 1;
+    }
+    // …and every kind of exit was among them
+    expect(Object.keys(whys).sort()).toEqual(['loss cut', 'profit banked', 'profit lock', 'stop', 'target', 'time']);
   });
 
   it('no trade is held past the longest hold', () => {
@@ -56,86 +157,34 @@ describe('position management', () => {
     expect(tr.why).toBe('time');
     expect((tr.t1 - tr.t0) / MIN).toBeLessThanOrEqual(MAX_HOLD + 1);
   });
-
-  /** a long from 100 (stop 99, target 110) that ran past +1 R; the next closes come with the gauge's reading */
-  const ran = (o = {}) => {
-    const s = new BotSim({ costs: COSTS, ...o });
-    s.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 600, ttl: T0 + 10 * MIN }, T0);
-    let t = T0;
-    const bar = (c, L = 0) => s.bar((t += MIN), c, c + 0.02, c - 0.02, c, { L, S: 63 });
-    bar(100);
-    bar(101.2);
-    return { s, bar };
-  };
-
-  it('a verified turn takes the profit that is there; a pause lets the trade run', () => {
-    const { s, bar } = ran();
-    // half given back but only three signs; all six signs but little given back: held
-    expect([bar(100.4, 0b000111), bar(100.8, 63)]).toEqual([null, null]);
-    const tr = bar(100.4, 0b001111);
-    expect(tr.why).toBe('momentum');
-    expect(tr.r).toBeCloseTo(0.4);
-    expect(s.state).toBe('flat');
-  });
-
-  it('a turn never closes a trade at a loss, nor one that has not run', () => {
-    // (4 bps in profit, but not after its fees)
-    const { s, bar } = ran({ costs: FORGE_COSTS });
-    expect(bar(100.04, 63)).toBe(null);
-    expect(s.state).toBe('in');
-    const n = new BotSim({ costs: COSTS });
-    n.place({ dir: 1, type: 'market', entry: 100, stop: 99, target: 110, hold: 600, ttl: T0 + 10 * MIN }, T0);
-    for (const c of [100, 100.3, 100.1]) expect(n.bar(T0 + MIN, c, c, c, c, { L: 63, S: 0 })).toBe(null);
-  });
-
-  it('what holding through a turn would have made is learned, and a kind of turn that does not pay stops being believed', () => {
-    const log = new TurnLog();
-    const seen = [];
-    const { bar } = ran({ verified: (n) => log.verified('scalp', n), onTurn: (...x) => seen.push(x) });
-    expect(bar(100.4, 0b001111).why).toBe('momentum');
-    // …price went on to the target without it
-    for (const c of [102, 106, 110.5]) bar(c);
-    expect(seen.length).toBe(1);
-    expect([seen[0][0], +seen[0][1].toFixed(2), +seen[0][2].toFixed(2)]).toEqual([4, 0.4, 10]);
-    for (let i = 0; i < 60; i++) log.add('scalp', 4, 0.4, i % 3 ? 1.5 : -0.2);
-    expect([log.verified('scalp', 4), log.verified('scalp', 5), log.verified('intraday', 4)]).toEqual([false, true, true]);
-    // not believed: held, and what that made is still noted
-    const h = ran({ verified: (n) => log.verified('scalp', n), onTurn: (...x) => seen.push(x) });
-    expect(h.bar(100.4, 0b001111)).toBe(null);
-    for (const c of [100.1, 98.9]) h.bar(c);
-    expect(seen.length).toBe(2);
-  });
 });
 
-describe('the momentum gauge', () => {
-  /** `n` minutes drifting by `step(i)`, volume heavier on the way */
+describe('the trend signs', () => {
+  /** `n` minutes drifting by `step(i)` */
   const series = (n, step) => {
     let c = 100;
-    return Array.from({ length: n }, (_, i) => {
-      const o = c;
-      c += step(i) + Math.sin(i * 1.7) * 0.02;
-      return { o, h: Math.max(o, c) + 0.01, l: Math.min(o, c) - 0.01, c, v: 10, pc: c * 2 };
-    });
+    return Array.from({ length: n }, (_, i) => ({ c: (c += step(i) + Math.sin(i * 1.7) * 0.02), v: 10 + (i % 7) }));
   };
 
-  it('reads a rise as no danger to a long, and a clear fall after it as a turn', () => {
-    const up = series(400, () => 0.02);
-    expect(COUNT[gaugeNow(up).L]).toBeLessThanOrEqual(1);
-    expect(COUNT[gaugeNow(up).S]).toBeGreaterThanOrEqual(4);
-    const turned = series(400, (i) => (i < 360 ? 0.02 : -0.08));
-    expect(COUNT[gaugeNow(turned).L]).toBeGreaterThanOrEqual(5);
-    expect(signNames(gaugeNow(turned).L)).toContain('structure');
-    expect(gaugeNow(up.slice(0, 200))).toBe(null);
+  it('reads a rise as no danger to a long, and a long fall after it as the trend gone', () => {
+    const up = series(1700, () => 0.02);
+    expect(gaugeNow(up)).toEqual({ L: 0, S: 7 });
+    const turned = series(1900, (i) => (i < 1600 ? 0.004 : -0.05));
+    expect(gaugeNow(turned).L & GONE).toBe(GONE);
+    expect(signNames(gaugeNow(turned).L)).toEqual(['day', 'push', 'tired']);
+    expect(gaugeNow(up.slice(0, 1400))).toBe(null);
   });
 
   it('the live reading of a minute is the one the backtest has for it', () => {
-    const rows = series(900, (i) => Math.sin(i / 60) * 0.05);
-    const col = (k) => Float64Array.from(rows, (r) => r[k]);
-    const all = readGauge({ h: col('h'), l: col('l'), c: col('c'), v: col('v'), pc: col('pc') });
-    for (const at of [500, 640, 777, 899]) {
-      const g = gaugeNow(rows.slice(at - 329, at + 1));
+    const rows = series(4000, (i) => Math.sin(i / 260) * 0.05);
+    const all = readGauge({ c: Float64Array.from(rows, (r) => r.c), v: Float64Array.from(rows, (r) => r.v) });
+    const seen = new Set();
+    for (let at = 1600; at < 4000; at += 37) {
+      const g = gaugeNow(rows.slice(at - 1529, at + 1));
       expect([g.L, g.S]).toEqual([all.L[at], all.S[at]]);
+      seen.add(g.L);
     }
+    expect(seen.size).toBeGreaterThan(3);
   });
 });
 

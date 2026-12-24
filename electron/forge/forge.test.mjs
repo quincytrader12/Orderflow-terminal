@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ForgeDesk, changes, slimReport, lessonFrom, CYCLE } from './forge.mjs';
-import { ForgeLive } from './live.mjs';
+import { ForgeLive, PART_MS } from './live.mjs';
+import { PM } from './sim.mjs';
+import { GONE, TIRED_BIT } from './gauge.mjs';
 import { randomGenes, blockedBy, sessionOf, lessonWords } from './models.mjs';
 import { barsFile, readRows, loadBasket } from './bars.mjs';
 import { mergeBars } from './bars.mjs';
@@ -274,6 +276,23 @@ describe('Bot Forge desk', () => {
     fd.stop();
   });
 
+  it('a real position is shown on its bot’s chart as it is on the exchange, and a closed minute that says so closes it at once', async () => {
+    const { fd, ccxt, at } = desk();
+    fd.addCand(cand('crt', 1, 'nudge'), ['BTC']);
+    fd.roster();
+    const d = fd.deployed[0];
+    fd.secretOf = () => 'k';
+    const t = Math.floor(at() / 60_000) * 60_000 - 60_000;
+    fd.live.pos.set('BTC', { id: d.id, name: d.name, coin: 'BTC', dir: 1, state: 'open', at: t - 60_000, until: t - 60_000 + 600 * 60_000, hold: 600, stop: 100.76, stop0: 98, target: 106, pm: true, peak: 1.2, locked: true, riskUsd: 2.5, size: 5, filled: 5, entryPx: 100, stopId: 's', tgtId: 't', maker: true });
+    fd.live.priceOf = () => 101;
+    expect(fd.chart(d.id, 60, 'BTC', 5).pos).toMatchObject({ live: true, entry: 100, stop: 100.76, locked: true, riskUsd: 2.5 });
+    fd.gaugeAt = () => ({ L: GONE, S: 0 });
+    fd.onMinute('BTC', { t, o: 101, h: 101, l: 101, c: 101, v: 1 });
+    for (let k = 0; k < 20 && !ccxt.closed.length; k++) await new Promise((r) => setTimeout(r, 5));
+    expect(ccxt.closed.length).toBe(1);
+    fd.stop();
+  });
+
   it('one position manager: bots saved with fitted exits take it, settings and record otherwise untouched', () => {
     const { fd } = desk();
     fd.addCand(cand('crt', 1, 'nudge'), ['BTC']);
@@ -283,7 +302,7 @@ describe('Bot Forge desk', () => {
     d.finalCheck = { gKey: 'x', state: 'passed' };
     const { be, lk, lkAt, mo, ...rest } = d.g;
     fd.oneManager();
-    expect(d.g).toEqual({ ...rest, be: 1, lk: 0.5, lkAt: 2, mo: 0 });
+    expect(d.g).toEqual({ ...rest, be: PM.be, lk: PM.lk, lkAt: PM.lkAt, mo: 0 });
     expect(fd.finalOf(d).state).toBe('none');
     fd.stop();
   });
@@ -772,40 +791,118 @@ describe('Bot Forge live orders', () => {
     expect(closed[0].why).toBe('no stop: closed');
   });
 
-  it('manages a live run: the stop follows the run once it has gone far enough, and momentum turning takes the profit', async () => {
-    const { ccxt, live, closed, setPx } = setup();
-    await live.enter(bot, 'BTC', { dir: 1, type: 'market', stop: 99, target: 120, hold: 600 }, { riskUsd: 5, maxUsd: 10_000 });
-    ccxt.status.set(ccxt.orders[0].id, { status: 'closed', filled: 5, average: 100 });
+  /** a long of 5 from 100, stop 98 (1 R = 2), target 106 (3 R), protected on the exchange */
+  const inTrade = async () => {
+    const x = setup();
+    x.moved = 0;
+    x.live.onMoved = () => x.moved++;
+    await x.live.enter(bot, 'BTC', { dir: 1, type: 'market', stop: 98, target: 106, hold: 600 }, { riskUsd: 10, maxUsd: 10_000 });
+    x.ccxt.status.set(x.ccxt.orders[0].id, { status: 'closed', filled: 5, average: 100 });
+    await x.live.tick();
+    x.stops = () => x.ccxt.orders.filter((o) => o.type === 'stop-market');
+    x.at = async (px) => (x.setPx(px), await x.live.tick());
+    return x;
+  };
+  const minute = (x, c, g = null, h = c, l = c) => x.live.minute('BTC', { t: 1_000_000 + 60_000, h, l, c }, g);
+
+  it('live: the exchange’s own stop follows the run, a new one placed before the old one goes, and is saved at once', async () => {
+    const x = await inTrade();
+    expect(x.stops()[0].triggerPrice).toBe(98);
+    await x.at(101.4); // +0.7 R: its room
+    expect(x.stops().length).toBe(1);
+    await x.at(101.9); // +0.95 R: 0.38 R locked
+    expect(x.stops()[1]).toMatchObject({ reduceOnly: true, side: 'sell', size: 5 });
+    expect(x.stops()[1].triggerPrice).toBeCloseTo(100.76);
+    expect(x.ccxt.cancelled).toEqual([x.stops()[0].id]);
+    expect(x.moved).toBe(1);
+    await x.at(102); // not an order for every tick
+    expect(x.stops().length).toBe(2);
+    await x.at(105.5); // 2.75 R of 3 R: gives back 15% at most
+    expect(x.stops().at(-1).triggerPrice).toBeCloseTo(100 + 2 * 2.75 * 0.85);
+    // it comes back: the stop on the exchange fills, and that is what is booked
+    x.ccxt.status.set(x.stops().at(-1).id, { status: 'closed', filled: 5, average: 104.67 });
+    await x.at(104.6);
+    expect(x.closed[0]).toMatchObject({ why: 'profit lock', exit: 104.67 });
+    expect(x.ccxt.closed.length).toBe(0);
+    expect(x.live.open.length).toBe(0);
+  });
+
+  it('live: a stop that cannot be moved stays, is tried again, and a price already behind the lock is closed at market', async () => {
+    const x = await inTrade();
+    x.ccxt.failStop = true;
+    await x.at(102);
+    expect(x.live.pos.get('BTC')).toMatchObject({ stop: 98, locked: false });
+    expect(x.ccxt.cancelled).toEqual([]);
+    x.ccxt.failStop = false;
+    await x.at(101.9);
+    expect(x.live.pos.get('BTC').stop).toBeCloseTo(100.8);
+    const y = await inTrade();
+    y.ccxt.failStop = true;
+    await y.at(102);
+    await y.at(100.5);
+    expect(y.ccxt.closed.length).toBe(1);
+    expect(y.closed[0].why).toBe('profit lock');
+  });
+
+  it('live: a spent move is banked and a dead loser cut, decided as on paper', async () => {
+    const x = await inTrade();
+    expect(minute(x, 100.8, { L: GONE, S: 0 }, 100.9)).toBe(false); // it has not run half an R
+    expect(minute(x, 100.8, { L: TIRED_BIT, S: 0 }, 101.2)).toBe(false);
+    expect(minute(x, 100.8, { L: GONE, S: 0 })).toBe(true);
+    await x.at(100.8);
+    expect(x.closed[0]).toMatchObject({ why: 'profit banked', peak: 0.6 });
+    const y = await inTrade();
+    const late = (min) => y.live.minute('BTC', { t: 1_000_000 + min * 60_000, h: 99, l: 98.9, c: 99 }, { L: GONE, S: 0 });
+    expect([late(100), late(361)]).toEqual([false, true]);
+    await y.at(99);
+    expect(y.closed[0].why).toBe('loss cut');
+    expect(y.closed[0].r).toBeGreaterThan(-0.6);
+  });
+
+  it('live: a close that fails keeps the stop on the exchange and is tried again', async () => {
+    const x = await inTrade();
+    const close = x.ccxt.closePosition;
+    x.ccxt.closePosition = async () => {
+      throw new Error('timeout');
+    };
+    minute(x, 101, { L: GONE, S: 0 }, 101.2);
+    await x.at(101);
+    expect(x.live.pos.get('BTC')).toMatchObject({ state: 'open', lastError: 'timeout' });
+    expect(x.ccxt.cancelled).toEqual([]);
+    // the kill switch says so too, and does not lose sight of it
+    await x.live.flattenAll();
+    expect(x.live.open.length).toBe(1);
+    x.ccxt.closePosition = close;
+    await x.at(101);
+    expect(x.closed.length).toBe(1);
+  });
+
+  it('live: after a restart the stop is found again, put back if it is gone, and the minutes missed count towards the lock', async () => {
+    const x = await inTrade();
+    const saved = JSON.parse(JSON.stringify(x.live.snapshot()));
+    const live = new ForgeLive({ ccxt: x.ccxt, secretOf: () => 'k', priceOf: () => 101.5, onClosed: (t) => x.closed.push(t), now: () => 1_300_000 });
+    live.restore(saved);
+    const until = live.pos.get('BTC').until;
+    const was = saved[0].stopId;
+    x.ccxt.status.set(was, { status: 'canceled', filled: 0 });
     await live.tick();
-    const first = ccxt.orders.find((o) => o.type === 'stop-market');
-    expect(first.triggerPrice).toBe(99);
-    for (const px of [101, 102.5, 104, 106, 108, 108, 108]) {
-      setPx(px);
-      live.minute('BTC', px);
-      await live.tick();
-    }
-    const stops = ccxt.orders.filter((o) => o.type === 'stop-market');
-    expect(stops.length).toBeGreaterThan(2);
-    const last = stops[stops.length - 1];
-    expect(last.triggerPrice).toBeCloseTo(104, 5);
-    expect(ccxt.cancelled).toContain(first.id);
-    expect(live.pos.get('BTC').peak).toBeCloseTo(8);
-    // the run fades: half given back, and the gauge's signs agree → out at market next pass
-    expect(ccxt.closed.length).toBe(0);
-    // three signs are a pause, not a turn; four with little of the run given back neither
-    live.minute('BTC', 103.9, { L: 0b000111, S: 0 });
-    live.minute('BTC', 107, { L: 0b011111, S: 0 });
-    // a turn the desk's record does not believe is held through
-    live.minute('BTC', 103.9, { L: 0b001111, S: 0 }, () => false);
+    expect(live.pos.get('BTC')).toMatchObject({ state: 'open', stop: 98, until });
+    expect(live.pos.get('BTC').stopId).not.toBe(was);
+    // it ran 0.95 R while the app was away: nothing is decided on old minutes, but the run is protected
+    expect(live.minute('BTC', { t: 1_060_000, h: 101.9, l: 100, c: 101.5 }, { L: GONE, S: 0 }, false)).toBe(false);
     await live.tick();
-    expect(ccxt.closed.length).toBe(0);
-    live.minute('BTC', 103.9, { L: 0b001111, S: 0 });
-    setPx(103.9);
+    expect(live.pos.get('BTC').stop).toBeCloseTo(100.76);
+  });
+
+  it('live: an entry filled in part does not wait unprotected for the rest', async () => {
+    const { ccxt, live, tick } = setup();
+    await live.enter(bot, 'BTC', { dir: 1, type: 'limit', entry: 100, stop: 98, target: 106, hold: 600, ttl: 9_000_000 }, { riskUsd: 10, maxUsd: 10_000 });
+    ccxt.status.set(ccxt.orders[0].id, { status: 'open', filled: 2, average: 100 });
     await live.tick();
-    expect(ccxt.closed).toEqual([{ sym: 'BTC/USDC:USDC', side: 'long' }]);
-    expect(closed[0].why).toBe('momentum');
-    expect(closed[0].r).toBeGreaterThan(3.5);
-    expect(closed[0].peak).toBeCloseTo(8);
+    tick(PART_MS);
+    await live.tick();
+    expect(ccxt.cancelled).toEqual([ccxt.orders[0].id]);
+    expect(ccxt.orders.find((o) => o.type === 'stop-market')).toMatchObject({ size: 2, triggerPrice: 98 });
   });
 
   it('an unfilled entry is cancelled when its time is up; the kill switch closes what is held', async () => {

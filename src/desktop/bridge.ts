@@ -743,7 +743,7 @@ export interface HftChart {
   bars?: [number, number, number, number, number][];
   barMs?: number;
   trades: { t0: number; t1: number; dir: number; entry: number; exit: number; net: number; why: string; r?: number; /** the R:R it was planned at */ rr?: number | null; peak?: number }[];
-  pos: { dir: number; entry: number; at: number; maker: boolean; stop?: number; /** the stop it opened with (1 R) */ stop0?: number; target?: number; /** the stop is at the entry */ be?: boolean; /** the profit lock is trailing it */ locked?: boolean; peak?: number; /** the position manager's gauge (electron/forge/gauge.mjs): signs of a reversal against it */ gauge?: { n: number; of: number; need: number; signs: string[] } | null } | null;
+  pos: { dir: number; entry: number; at: number; maker: boolean; stop?: number; /** the stop it opened with (1 R) */ stop0?: number; target?: number; /** its stop is locking profit */ locked?: boolean; /** its best run (R) */ peak?: number; /** the trend it was taken with, as its manager reads it (electron/forge/gauge.mjs), and the signs against it */ gauge?: { trend: 'with' | 'weak' | 'gone'; signs: string[] } | null; /** the real position on the exchange, and its dollars at risk */ live?: boolean; riskUsd?: number } | null;
   rest: { dir: number; px: number }[];
   curve: [number, number][];
   life: HftLife & { sumR?: number; avgR?: number; /** the R:R its trades were planned at, on average */ avgRR?: number | null };
@@ -990,8 +990,6 @@ export interface ForgeView {
   stages: { id: string; word: string }[];
   models: { id: string; name: string; title: string; school?: string; source: string }[];
   confirm: { scalp: { trades: number; hours: number }; intraday: { trades: number; hours: number }; pf: number; t: number; steps: [number, number][]; keep: number; stage: string };
-  /** turns the position managers saw on paper, and the R kept by closing on them rather than holding */
-  turns?: { n: number; savedR: number };
   minTrades: { scalp: number; intraday: number };
   /** the Optimisation desk (electron/forge/forge.mjs optView) */
   opt?: ForgeOpt;

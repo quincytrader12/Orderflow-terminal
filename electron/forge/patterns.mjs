@@ -24,8 +24,8 @@ import { Engine } from './concepts.mjs';
 import { Bot, MODELS, geneSpace, engineKey, blockedBy, sessionOf, withTrend, momentumOf } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, HOUSE, WAIT_MS, PM, managed, fading, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD, MAX_RISK } from './sim.mjs';
-import { COUNT, gaugeOf } from './gauge.mjs';
+import { FORGE_COSTS, HOUSE, WAIT_MS, PM, managed, lockOf, behind, verdictOf, costR, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD, MAX_RISK } from './sim.mjs';
+import { gaugeOf } from './gauge.mjs';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -285,26 +285,25 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   const riskF = Math.abs(fill - stop);
   if (dir > 0 ? l[y] <= stop : h[y] >= stop) return close(data, y, stop, 'stop', false, o[y], dir, C);
   if (mkt && (dir > 0 ? h[y] >= target * (1 + thr) : l[y] <= target * (1 - thr))) return close(data, y, target, 'target', true, NaN, dir, C);
-  // position management: the same rule as the paper simulator (sim.mjs BotSim.bar), written out here because
-  // this walk is most of the breeder's work — one object a minute was a sixth of its time
-  const M = managed(p);
-  const { be, lk, lkAt } = M;
+  // position management: the paper simulator's rule (sim.mjs manage) on plain numbers, because this walk is most of
+  // the breeder's work — one object a minute was a sixth of its time
   const long = dir > 0;
-  const signs = M.pm ? (long ? gaugeOf(data).L : gaugeOf(data).S) : null;
+  const signs = managed(p).pm ? (long ? gaugeOf(data).L : gaugeOf(data).S) : null;
   const tgtPx = long ? target * (1 + thr) : target * (1 - thr);
+  const rr = Math.abs(target - fill) / riskF;
+  const cost = costR(fill, riskF, maker, C);
   let cur = stop;
   let peak = 0;
-  let beDone = false;
   let locked = false;
   for (let z = y + 1; z < n; z++) {
     const hz = h[z];
     const lz = l[z];
     if (long ? lz <= cur : hz >= cur) {
       OUT.peak = peak;
-      return close(data, z, cur, locked ? 'profit lock' : beDone && cur === fill ? 'breakeven' : 'stop', false, o[z], dir, C);
+      return close(data, z, cur, locked ? 'profit lock' : 'stop', false, o[z], dir, C);
     }
     if (long ? hz >= tgtPx : lz <= tgtPx) {
-      OUT.peak = Math.max(peak, Math.abs(target - fill) / riskF);
+      OUT.peak = Math.max(peak, rr);
       return close(data, z, target, 'target', true, NaN, dir, C);
     }
     if (t[z] + MIN >= until) {
@@ -314,22 +313,26 @@ export function play(data, oc, p, C = FORGE_COSTS) {
     const fav = (long ? hz - fill : fill - lz) / riskF;
     const newPeak = fav > peak;
     if (newPeak) peak = fav;
-    if (signs && peak >= PM.arm && COUNT[signs[z]] >= PM.signs && fading(peak, ((c[z] - fill) * dir) / riskF) && rOf(c[z], 'momentum', false, NaN, fill, maker, stop, dir, C) > 0) {
-      OUT.peak = peak;
-      return close(data, z, c[z], 'momentum', false, NaN, dir, C);
-    }
-    // the stop only moves when the trade makes a new best
-    if (!newPeak) continue;
-    if (be && !beDone && peak >= be) {
-      beDone = true;
-      if ((fill - cur) * dir > 0) cur = fill;
-    }
-    if (lk > 0 && peak >= lkAt) {
-      const lvl = fill + dir * riskF * peak * (1 - lk);
-      if ((lvl - cur) * dir > 0) {
-        cur = lvl;
-        locked = true;
+    if (!signs || (!newPeak && !signs[z])) continue;
+    const now = ((c[z] - fill) * dir) / riskF;
+    let why = signs[z] ? verdictOf(now, peak, rr, (t[z] - t[y]) / MIN, signs[z], cost) : '';
+    // the lock only rises when the trade makes a new best
+    if (!why && newPeak) {
+      const keep = lockOf(peak, rr);
+      if (keep > 0) {
+        if (now <= keep) why = behind(now);
+        else {
+          const lvl = fill + dir * riskF * keep;
+          if ((lvl - cur) * dir > 0) {
+            cur = lvl;
+            locked = true;
+          }
+        }
       }
+    }
+    if (why) {
+      OUT.peak = peak;
+      return close(data, z, c[z], why, false, NaN, dir, C);
     }
   }
   OUT.kind = 3;

@@ -21,7 +21,7 @@ import { randomBytes } from 'node:crypto';
 import { Engine } from './concepts.mjs';
 import { Bot, botName, describe, engineKey, lessonWords, MODELS, MODEL_IDS, SESSIONS, sessionOf, SOURCES, MIN_STOP } from './models.mjs';
 import { BotSim, lifeOf, statsOf, FORGE_COSTS, HOUSE, PM } from './sim.mjs';
-import { COUNT, GAUGE_WARM, SIGNS, TurnLog, gaugeNow, signNames } from './gauge.mjs';
+import { GAUGE_WARM, GONE, gaugeNow, signNames } from './gauge.mjs';
 import { STAGES, STAGE_WORD, rankScore, stageAt, MIN_TRADES } from './gauntlet.mjs';
 import { addPast, mergeBars, readRows, spanOf, tailRows, barsFile, pairOf } from './bars.mjs';
 import { EXAM, WEEK, examKey, weekGaps } from './exam.mjs';
@@ -259,8 +259,6 @@ export class ForgeDesk {
     this.bench = s.bench ?? {};
     /** the paper record of each pattern that left the desk: it carries on if the pattern comes back */
     this.past = s.past ?? {};
-    /** what closing on a turn was worth, from the desk's own trades (gauge.mjs) */
-    this.turns = new TurnLog(s.turns);
     /** open paper trades kept through a change of settings: bot → coin → { sim, at } */
     this.heldSims = new Map();
     /** the paper trades open when the app went, and the last minute each coin was played to: carried on from there */
@@ -285,6 +283,7 @@ export class ForgeDesk {
     if ((s.cfgV ?? 1) < 7) this.raiseBar();
     if ((s.cfgV ?? 1) < 8) this.oneManager();
     if ((s.cfgV ?? 1) < 9) this.houseRules();
+    if ((s.cfgV ?? 1) < 10) this.oneManager();
     this.offers = s.offers ?? {};
     this.liveDay = s.liveDay ?? { day: '', lossUsd: 0, trades: 0, usd: 0 };
     this.dailySent = s.dailySent ?? '';
@@ -302,6 +301,7 @@ export class ForgeDesk {
         onClosed: (tr) => this.liveClosed(tr),
         onCost: (x) => this.liveCost(x),
         onMissed: (x) => this.liveFill(x.id, 'missed'),
+        onMoved: () => this.save(),
         slipBps: this.cfg.costs.slipBps,
         say: (t, lvl) => this.say(t, lvl),
         now,
@@ -388,7 +388,7 @@ export class ForgeDesk {
   openSims() {
     const out = [...this.openSaved.values()];
     for (const [id, r] of this.run)
-      for (const [coin, s] of r.sims) if (s.state !== 'flat' || s.ghosts.length) out.push({ id, coin, state: s.state, order: s.order, pos: s.pos, ghosts: s.ghosts });
+      for (const [coin, s] of r.sims) if (s.state !== 'flat') out.push({ id, coin, state: s.state, order: s.order, pos: s.pos });
     return out;
   }
 
@@ -406,12 +406,11 @@ export class ForgeDesk {
     try {
       const body = JSON.stringify({
         v: 1,
-        cfgV: 9,
+        cfgV: 10,
         cfg: this.cfg,
         dropped: this.dropped,
         bench: this.bench,
         past: this.past,
-        turns: this.turns.rows,
         modelLife: this.modelLife,
         cands: this.cands,
         deployed: this.deployed,
@@ -793,8 +792,8 @@ export class ForgeDesk {
   }
 
   /**
-   * v8: one position manager for every bot (sim.mjs PM) in place of the fitted breakeven, lock and momentum
-   * average. Settings and records stay; the final check before live runs again, as the exits are new.
+   * v8, v10: one position manager for every bot (sim.mjs PM), taken up at once, by the trades already open too.
+   * Settings and records stay; the exam and the final check before live are run again, as the exits are new.
    */
   oneManager() {
     for (const x of [...this.cands, ...this.deployed]) {
@@ -1237,7 +1236,7 @@ export class ForgeDesk {
       E.users.add(d.id);
       r.keys.set(coin, key);
       r.bots.set(coin, new Bot(d.model, d.g));
-      r.sims.set(coin, this.heldSim(d, coin) ?? this.savedSim(d, coin, new BotSim({ costs: this.cfg.costs, keep: 50, verified: (n) => this.turns.verified(d.style, n), onTurn: (n, closed, held) => this.turns.add(d.style, n, closed, held) })));
+      r.sims.set(coin, this.heldSim(d, coin) ?? this.savedSim(d, coin, new BotSim({ costs: this.cfg.costs, keep: 50 })));
     }
   }
 
@@ -1247,7 +1246,7 @@ export class ForgeDesk {
     const x = this.openSaved.get(k);
     if (!x) return sim;
     this.openSaved.delete(k);
-    return Object.assign(sim, { state: x.state, order: x.order ?? null, pos: x.pos ?? null, ghosts: x.ghosts ?? [] });
+    return Object.assign(sim, { state: x.state, order: x.order ?? null, pos: x.pos ?? null });
   }
 
   /** the open paper trades of a bot whose settings are about to change: they run to their own end */
@@ -1286,12 +1285,11 @@ export class ForgeDesk {
     return first > from + MIN ? [...this.chartRows(coin, from, first), ...live] : live;
   }
 
-  /** the momentum gauge of a coin at the minute that opened at `t` (gauge.mjs), or null with too little history */
+  /** the trend signs of a coin at the minute that opened at `t` (gauge.mjs), or null with too little history */
   gaugeAt(coin, t) {
     const had = this.gauges.get(coin);
     if (had?.t === t) return had.g;
-    const pair = new Map(this.minutesTo(pairOf(coin), t).map((b) => [b.t, b.c]));
-    const g = gaugeNow(this.minutesTo(coin, t).map((b) => ({ h: b.h, l: b.l, c: b.c, v: b.v, pc: pair.get(b.t) })));
+    const g = gaugeNow(this.minutesTo(coin, t));
     this.gauges.set(coin, { t, g });
     return g;
   }
@@ -1458,15 +1456,17 @@ export class ForgeDesk {
     const old = b.t <= (this.resumeTo[coin] ?? 0);
     if (!old) this.seen[coin] = b.t;
     // the gauge is read only for a coin with a trade on
-    const real = this.live.pos?.get(coin)?.state === 'open' && this.exNow() - (b.t + MIN) < FRESH_MS;
+    const held = this.live.pos?.get(coin)?.state === 'open';
+    const real = held && this.exNow() - (b.t + MIN) < FRESH_MS;
     const on = !old && (real || this.deployed.some((d) => d.on !== false && this.run.get(d.id)?.sims.get(coin)?.state === 'in'));
     const g = on ? this.gaugeAt(coin, b.t) : null;
-    if (real) this.live.minute?.(coin, b.c, g, (style, n) => this.turns.verified(style, n));
+    // the real position first: a decision to close goes to the exchange at once, not on the next pass
+    if (held && this.live.minute?.(coin, b, g, real)) void this.live.tick().then(() => this.persistSoon());
     for (const d of this.deployed) {
       if (d.on === false || old) continue;
       const r = this.run.get(d.id);
       const sim = r?.sims.get(coin);
-      if (!sim || (sim.state === 'flat' && !sim.ghosts.length)) continue;
+      if (!sim || sim.state === 'flat') continue;
       const tr = sim.bar(b.t, b.o, b.h, b.l, b.c, g);
       if (tr) this.paperTrade(d, coin, tr);
     }
@@ -2780,7 +2780,10 @@ export class ForgeDesk {
     }
     const sim = r?.sims.get(c);
     const P = sim?.pos;
-    const pos = P ? { dir: P.dir, entry: P.entry, at: P.at, maker: !!P.maker, stop: P.stop, stop0: P.stop0, target: P.target, be: !!P.beDone, locked: !!P.locked, peak: P.peak ?? 0, gauge: this.gaugeView(c, P.dir) } : null;
+    // a real position on the exchange is shown as it is there: its own entry, stop and run, not its paper twin's
+    const L = this.live.pos?.get(c);
+    const real = L && L.id === id && (L.state === 'open' || L.state === 'protecting') && L.entryPx > 0 ? L : null;
+    const pos = real ? { dir: real.dir, entry: real.entryPx, at: real.at, maker: !!real.maker, stop: real.stop, stop0: real.stop0, target: real.target, locked: !!real.locked, peak: real.peak ?? 0, gauge: this.gaugeView(c, real.dir), live: true, riskUsd: real.riskUsd } : P ? { dir: P.dir, entry: P.entry, at: P.at, maker: !!P.maker, stop: P.stop, stop0: P.stop0, target: P.target, locked: !!P.locked, peak: P.peak ?? 0, gauge: this.gaugeView(c, P.dir) } : null;
     const rest = sim?.order ? [{ dir: sim.order.dir, px: sim.order.entry }] : [];
     const rrOf = (x) => (x.stop !== undefined && x.target !== undefined && Math.abs(x.entry - x.stop) > 0 ? Math.abs(x.target - x.entry) / Math.abs(x.entry - x.stop) : null);
     const trades = (rec?.trades ?? []).filter((x) => x.coin === c && x.t1 >= from).map((x) => ({ t0: x.t0, t1: x.t1, dir: x.dir, entry: x.entry, exit: x.exit, net: x.net, r: x.r, why: x.why, rr: rrOf(x), peak: x.peak }));
@@ -2815,13 +2818,13 @@ export class ForgeDesk {
     };
   }
 
-  /** the gauge beside a position: how many of the six signs are against it, and which */
+  /** the trend beside a position, as its manager sees it: with it, weakening, or gone, and the signs against it */
   gaugeView(coin, dir) {
     const t = this.feeds.get(coin)?.lastT;
     const g = t > 0 ? this.gaugeAt(coin, t) : null;
     if (!g) return null;
     const m = dir > 0 ? g.L : g.S;
-    return { n: COUNT[m], of: SIGNS.length, need: PM.signs, signs: signNames(m) };
+    return { trend: (m & GONE) === GONE ? 'gone' : m ? 'weak' : 'with', signs: signNames(m) };
   }
 
   /** everything the Forge window shows */
@@ -2892,7 +2895,6 @@ export class ForgeDesk {
       stages: STAGES.map((s) => ({ id: s, word: STAGE_WORD[s] })),
       models: MODEL_IDS.map((m) => ({ id: m, name: MODELS[m].name, title: MODELS[m].title, school: MODELS[m].school, source: SOURCES[m] })),
       confirm: CONFIRM,
-      turns: this.turns.summary(),
       minTrades: MIN_TRADES,
       opt: this.optView(now),
     };

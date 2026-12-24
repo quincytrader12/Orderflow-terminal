@@ -9,7 +9,7 @@
 //   a trade still open at its longest hold is closed at the minute's close, taker fee
 // Results are kept in basis points of the price and in R: the net result over the risk the stop set.
 
-import { COUNT } from './gauge.mjs';
+import { GONE, TIRED_BIT } from './gauge.mjs';
 
 export const FORGE_COSTS = { takerBps: 4.5, makerBps: 1.5, slipBps: 1, thrBps: 1 };
 const MIN = 60_000;
@@ -52,7 +52,7 @@ export function warmFrom(t, warmDays = 3) {
 }
 
 /** exits that are stop orders: a gap through them fills at the open */
-export const STOPS = new Set(['stop', 'breakeven', 'profit lock']);
+export const STOPS = new Set(['stop', 'profit lock']);
 
 /** the furthest a target may sit (R) and the longest a trade may be held (minutes): no bot holds for days */
 export const MAX_RR = 5;
@@ -61,54 +61,82 @@ export const MAX_HOLD = 1440;
 export const MAX_RISK = 0.05;
 
 /**
- * The position manager every trade gets, the same in the backtest, on paper and live. It gives the trade room
- * and closes it when the move has turned, not when it has merely paused:
- *   breakeven   the stop to the entry once it has run `be` R
- *   the lock    from `lkAt` R the stop follows, keeping half of the run
- *   the turn    in profit after its costs, having run `arm` R and given back `gave` of it, with at least `signs`
- *               of the gauge's six signs against it (gauge.mjs): out at that minute's close
- * Measured with the momentum rule's wide stops on five separate periods (2018 to 2026): turning at 1 R keeps the
- * average trade within 0.004 R of holding on and wins 48 trades in 100 instead of 41; turning at half an R wins 60
- * but gives up half of the profit. It makes the record steadier; it is not an edge of its own.
+ * The position manager every trade gets, the same in the backtest, on paper and live: what a careful discretionary
+ * trader does with an open position, written down. All of it in R (1 R: the risk the first stop set).
+ *   lock     once it has run `lkAt` R the stop follows the best price, giving back at most `lk` of the run; from
+ *            `midAt` of the way to the target at most `midLk`; from `nearAt` of it at most `nearLk`. If price has
+ *            already fallen behind that level, it is closed there and then
+ *   bank     in profit after its costs and the move is spent: a run of `spAt` R whose two trend signs have both gone
+ *            (gauge.mjs GONE), or one `spP` of the way to the target that has slipped behind its 4-hour average
+ *   cut      a loser open for `ctM` minutes, `ctR` R under, that never ran `ctPk` R and whose trend has gone: closed
+ *            for part of the risk instead of waiting for all of it
+ * Measured on five separate periods (2018 to 2026, 66,000 trades with the momentum rule, a fresh draw after the
+ * numbers were fixed): against the manager before it (breakeven at 1 R, a lock from 2 R that a 2 R target could never
+ * reach) the average trade is the same (-0.0025 R, with an error of 0.004); full stops fall from 24 trades in 100 to
+ * 10, the average loser from 0.65 R to 0.57 R and the spread of results by a seventh. Holding everything to its stop or
+ * its target makes about 0.014 R a trade more and hands back one good run in six. Tighter locks, trailing
+ * under candles, halves taken early and closing on one big candle all cost more than they saved.
  */
-export const PM = { be: 1, lk: 0.5, lkAt: 2, arm: 1, gave: 0.5, signs: 4 };
+export const PM = { be: 0, lkAt: 0.75, lk: 0.6, midAt: 0.6, midLk: 0.5, nearAt: 0.9, nearLk: 0.15, spAt: 0.5, spP: 0.75, ctM: 360, ctR: 0.4, ctPk: 0.75 };
 export function managed(q) {
   // the optimiser's raw read of a pattern (patterns.mjs fitPattern's first pick) only
-  return q.raw ? { be: 0, lk: 0, lkAt: 2, pm: false } : { be: PM.be, lk: PM.lk, lkAt: PM.lkAt, pm: true };
+  return { pm: !q.raw };
 }
 
-/** has the trade given back enough of a run worth protecting (peak and now in R) for a turn to matter? */
-export const fading = (peak, now) => peak >= PM.arm && now <= peak * (1 - PM.gave);
+/** the profit (R) the stop must keep after a run of `peak` R towards a target `rr` R away; 0: none yet */
+export function lockOf(peak, rr) {
+  if (!(peak >= PM.lkAt)) return 0;
+  const way = peak / rr;
+  return peak * (1 - (way >= PM.nearAt ? PM.nearLk : way >= PM.midAt ? PM.midLk : PM.lk));
+}
 
-/** the breakeven and the lock after a closed minute: the stop from the next minute */
-export function manageStop(P, entry, risk) {
-  const dir = P.dir;
-  let stop = P.stop;
-  if (P.be && !P.beDone && P.peak >= P.be) {
-    P.beDone = true;
-    if ((entry - stop) * dir > 0) stop = entry;
-  }
-  if (P.lk > 0 && P.peak >= P.lkAt) {
-    const lvl = entry + dir * risk * P.peak * (1 - P.lk);
-    if ((lvl - stop) * dir > 0) {
-      stop = lvl;
+/**
+ * Should the trade be closed at this minute's close, and why? '' to stay in. All in R.
+ * @param now   the open result at the close
+ * @param peak  its best run so far
+ * @param rr    the target's distance
+ * @param held  minutes since the entry
+ * @param mask  the signs against it (gauge.mjs)
+ * @param cost  what closing now costs, both ends
+ */
+export function verdictOf(now, peak, rr, held, mask, cost) {
+  const gone = (mask & GONE) === GONE;
+  if (now > cost) {
+    if ((gone && peak >= PM.spAt) || (mask & TIRED_BIT && peak >= PM.spP * rr)) return 'profit banked';
+  } else if (gone && held >= PM.ctM && now < -PM.ctR && peak < PM.ctPk) return 'loss cut';
+  return '';
+}
+
+/** price fell behind the lock before it could be set: out, for what is left */
+export const behind = (now) => (now > 0 ? 'profit lock' : 'loss cut');
+
+/** what a round trip costs in R: the fees of both ends and the slippage of a market exit */
+export const costR = (entry, risk, maker, C) => ((entry / risk) * ((maker ? C.makerBps : C.takerBps) + C.takerBps + C.slipBps)) / 1e4;
+
+/** an open position after a closed minute: the reason to close it at `px`, or '' with its stop where it belongs */
+export function manage(P, px, held, mask, cost) {
+  const now = ((px - P.entry) * P.dir) / P.risk;
+  const rr = Math.abs(P.target - P.entry) / P.risk;
+  const why = verdictOf(now, P.peak, rr, held, mask, cost);
+  if (why) return why;
+  const keep = lockOf(P.peak, rr);
+  if (keep > 0) {
+    if (now <= keep) return behind(now);
+    const lvl = P.entry + P.dir * P.risk * keep;
+    if ((lvl - P.stop) * P.dir > 0) {
+      P.stop = lvl;
       P.locked = true;
     }
   }
-  return stop;
+  return '';
 }
 
 export class BotSim {
   /**
    * @param o.costs  FORGE_COSTS-shaped
    * @param o.keep   trades kept (the totals keep everything)
-   * @param o.verified  is a turn with n signs worth acting on (gauge.mjs TurnLog)
-   * @param o.onTurn    (n, closedR, heldR) once it is known what holding through a turn made
    */
-  constructor({ costs = FORGE_COSTS, keep = 400, verified = () => true, onTurn = null } = {}) {
-    this.verified = verified;
-    this.onTurn = onTurn;
-    this.ghosts = [];
+  constructor({ costs = FORGE_COSTS, keep = 400 } = {}) {
     this.c = { ...FORGE_COSTS, ...costs };
     this.keep = keep;
     this.state = 'flat';
@@ -137,11 +165,10 @@ export class BotSim {
 
   /**
    * One 1-minute candle starting at t. `g`: the gauge's masks at its close ({ L, S }, gauge.mjs); without it
-   * no turn is seen.
+   * the profit is locked but nothing is banked or cut early.
    */
   bar(t, o, h, l, c, g = null) {
     const C = this.c;
-    if (this.ghosts.length) this.haunt(t, o, h, l, c);
     if (this.state === 'pending') {
       const q = this.order;
       if (t >= q.ttl) {
@@ -171,7 +198,7 @@ export class BotSim {
         return null;
       }
       this.tot.filled++;
-      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + Math.min(q.hold, MAX_HOLD) * MIN, maker, ...managed(q), beDone: false, peak: 0, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
+      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + Math.min(q.hold, MAX_HOLD) * MIN, maker, ...managed(q), peak: 0, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
       this.order = null;
       this.state = 'in';
       // the fill's own minute: only the stop (a market fill at the open sees the whole minute after it)
@@ -184,47 +211,19 @@ export class BotSim {
     const P = this.pos;
     const x = this.step(P, t, o, h, l, c);
     if (x) return this.exit(x.px, t, x.why, x.maker, x.open);
-    // the turn: verified by the gauge, taken at this close
-    if (P.pm && g) {
-      const n = COUNT[P.dir > 0 ? g.L : g.S];
-      if (n >= PM.signs && fading(P.peak, ((c - P.entry) * P.dir) / P.risk)) {
-        const now = this.result(P, c, 'momentum', false).r;
-        if (now > 0) {
-          const out = this.verified(n);
-          if (this.onTurn && !P.turn) {
-            P.turn = { n, r: now };
-            if (out) this.ghosts.push({ ...P, pm: false });
-          }
-          if (out) return this.exit(c, t, 'momentum', false);
-        }
-      }
-    }
-    P.stop = manageStop(P, P.entry, P.risk);
-    return null;
+    const why = P.pm ? manage(P, c, (t - P.at) / MIN, g ? (P.dir > 0 ? g.L : g.S) : 0, costR(P.entry, P.risk, P.maker, C)) : '';
+    return why ? this.exit(c, t, why, false) : null;
   }
 
   /** an open position through one minute: how it closes, or null (its best run is noted) */
   step(P, t, o, h, l, c) {
     const thr = this.c.thrBps / 1e4;
-    if (P.dir > 0 ? l <= P.stop : h >= P.stop) return { px: P.stop, why: P.locked ? 'profit lock' : P.beDone && P.stop === P.entry ? 'breakeven' : 'stop', maker: false, open: o };
+    if (P.dir > 0 ? l <= P.stop : h >= P.stop) return { px: P.stop, why: P.locked ? 'profit lock' : 'stop', maker: false, open: o };
     if (P.dir > 0 ? h >= P.target * (1 + thr) : l <= P.target * (1 - thr)) return { px: P.target, why: 'target', maker: true };
     if (t + MIN >= P.until) return { px: c, why: 'time', maker: false };
     const fav = P.risk > 0 ? (P.dir > 0 ? h - P.entry : P.entry - l) / P.risk : 0;
     if (fav > P.peak) P.peak = fav;
     return null;
-  }
-
-  /** the trades closed on a turn, followed as if they had been held: what the turn was worth */
-  haunt(t, o, h, l, c) {
-    this.ghosts = this.ghosts.filter((P) => {
-      const x = this.step(P, t, o, h, l, c);
-      if (!x) {
-        P.stop = manageStop(P, P.entry, P.risk);
-        return true;
-      }
-      this.onTurn?.(P.turn.n, P.turn.r, this.result(P, x.px, x.why, x.maker, x.open).r);
-      return false;
-    });
   }
 
   /** what closing at `px` makes: a stop or time exit pays slippage and the taker fee, a target the maker fee */
@@ -244,8 +243,6 @@ export class BotSim {
   exit(px, t, why, maker, open = NaN) {
     const P = this.pos;
     const { fill, gross, net, riskBps, r } = this.result(P, px, why, maker, open);
-    // a turn the record did not believe: held on, and this is what that made
-    if (P.turn && why !== 'momentum') this.onTurn?.(P.turn.n, P.turn.r, r);
     const tr = { t0: P.at, t1: t + MIN, dir: P.dir, entry: P.entry, exit: fill, stop: P.stop0, target: P.target, gross, net, r, riskBps, why, makerIn: P.maker, tag: P.why, peak: +(why === 'target' && P.risk > 0 ? Math.max(P.peak ?? 0, Math.abs(P.target - P.entry) / P.risk) : (P.peak ?? 0)).toFixed(2) };
     this.trades.push(tr);
     if (this.trades.length > this.keep) this.trades.splice(0, this.trades.length - this.keep);

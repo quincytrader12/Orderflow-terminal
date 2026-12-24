@@ -638,9 +638,7 @@ export function describe(model, g) {
   if (g.tfix || (!['crt', 'po3', 'qt', 'ote'].includes(model) && !OWN_TARGET.has(model) && !MORE_OWN_TARGET.has(model) && !MORE3_OWN_TARGET.has(model))) out.push(`${g.mom ? 'target ' : g.tfix ? 'target (fitted, not the model’s) ' : ''}${g.tgt === 'liq' ? `liquidity ≥ ${g.minRR}R` : `${g.rr}R`}`);
   if (g.pad) out.push(`stop ${g.pad} ATR past the pattern`);
   out.push(`${g.hold >= 60 ? `${g.hold / 60}h` : `${g.hold}m`} max`);
-  if (g.be) out.push(`BE at ${g.be}R`);
-  if (g.lk) out.push(`lock ${Math.round((1 - g.lk) * 100)}% of the run from ${g.lkAt ?? 2}R`);
-  out.push('out when the move has turned');
+  out.push(`locks profit from ${PM.lkAt}R`, 'banks it when the move is spent', 'cuts a loser whose trend has gone');
   return { title: m?.title ?? model, words: out.filter(Boolean).join(' · ') };
 }
 

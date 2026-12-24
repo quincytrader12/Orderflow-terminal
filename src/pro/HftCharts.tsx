@@ -28,16 +28,19 @@ const liveFmt = (v: number) => (v >= 1000 ? v.toFixed(1) : v >= 10 ? v.toFixed(3
 /** a level's label: just right of the entry, or against the price scale when the entry is near it */
 const labelAt = (xa: number, PW: number) => (xa > PW - 130 ? { x: PW - 4, textAnchor: "end" as const } : { x: Math.max(4, xa + 4) });
 
-/** the stop's state: the first stop, at breakeven, or the profit lock keeping x R */
+/** the stop's state: the first stop, at the entry, or locking x R of profit */
 function stopWord(p: NonNullable<HftChart["pos"]>) {
   const r0 = p.stop0 !== undefined && p.stop !== undefined ? Math.abs(p.entry - p.stop0) : 0;
   const kept = r0 > 0 && p.stop !== undefined ? ((p.stop - p.entry) * p.dir) / r0 : 0;
-  if (p.locked && kept > 0.01) return `LOCK +${kept.toFixed(1)}R`;
-  if (p.be || (r0 > 0 && Math.abs(kept) < 0.01)) return "BREAKEVEN";
+  if (kept > 0.005) return `LOCK +${kept.toFixed(2)}R`;
+  if (r0 > 0 && Math.abs(kept) <= 0.005) return "BREAKEVEN";
   return "STOP";
 }
-/** the position manager's gauge: which signs of a turn are against the trade */
-const gaugeTip = (g: NonNullable<NonNullable<HftChart["pos"]>["gauge"]>) => `Signs of a reversal: ${g.signs.length ? g.signs.join(", ") : "none"}. At ${g.need} of ${g.of}, with half of the run given back, the profit is taken.`;
+/** what the position manager (electron/forge/sim.mjs PM) is doing with the trade */
+const stopTip = (p: NonNullable<HftChart["pos"]>) => `Best run ${signed(p.peak ?? 0, 2)}R. Profit is locked from +0.75R, tighter as the target nears.`;
+const TREND = { with: ["With it", ""], weak: ["Weakening", ""], gone: ["Gone", "down"] } as const;
+const SIGN = { day: "price is past the day's average", push: "the last 4 hours moved against it", tired: "price slipped behind its 4-hour average" } as Record<string, string>;
+const trendTip = (g: NonNullable<NonNullable<HftChart["pos"]>["gauge"]>) => `${g.signs.length ? g.signs.map((x) => SIGN[x] ?? x).join("; ") : "Nothing against the trade"}. When the trend is gone, profit is banked and an old loser is cut.`;
 const barName = (ms: number) => (ms >= 3_600_000 && ms % 3_600_000 === 0 ? `${ms / 3_600_000}h` : ms >= 60_000 ? `${Math.round(ms / 60_000)}m` : `${Math.round(ms / 1000)}s`);
 
 /** the time to the candle's close, as a clock */
@@ -217,6 +220,8 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
   /** a level that is off the scale: at its edge, with an arrow */
   const yIn = (v: number) => Math.max(T + 4, Math.min(H - B - 4, y(v)));
   const off = (v: number) => (v > hi ? " ↑" : v < lo ? " ↓" : "");
+  /** …and how far away it is: a level off the scale has no line, so it never looks as if price were at it */
+  const away = (v: number) => (off(v) ? `${off(v)} ${(Math.abs(v / last - 1) * 100).toFixed(1)}% away` : "");
   const labelY = (v: number, under: boolean) => (yIn(v) < T + 14 ? yIn(v) + 11 : yIn(v) > H - B - 14 ? yIn(v) - 4 : yIn(v) + (under ? 11 : -3));
   const yInv = (py: number) => lo + (1 - (py - T) / (H - T - B)) * (hi - lo);
   const t0 = ch.from;
@@ -324,19 +329,19 @@ export function CandleChart({ ch, height }: { ch: HftChart; height?: number }) {
             <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.entry)} y2={yIn(ch.pos.entry)} className={ch.pos.dir > 0 ? "hft-s-long" : "hft-s-short"} strokeWidth={1.3} />
             {ch.pos.stop !== undefined && Number.isFinite(ch.pos.stop) && (
               <g data-hft-stop>
-                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.stop)} y2={yIn(ch.pos.stop)} className={ch.pos.locked || ch.pos.be ? "hft-s-win" : "hft-s-loss"} strokeDasharray="5 3" />
-                <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.stop, ch.pos.dir > 0)} className={`hft-tick ${ch.pos.locked || ch.pos.be ? "hft-f-win" : "hft-f-loss"}`}>
+                {!off(ch.pos.stop) && <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.stop)} y2={y(ch.pos.stop)} className={stopWord(ch.pos) === "STOP" ? "hft-s-loss" : "hft-s-win"} strokeDasharray="5 3" />}
+                <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.stop, ch.pos.dir > 0)} className={`hft-tick ${stopWord(ch.pos) === "STOP" ? "hft-f-loss" : "hft-f-win"}`}>
                   {stopWord(ch.pos)} {priceFmt(ch.pos.stop)}
-                  {off(ch.pos.stop)}
+                  {away(ch.pos.stop)}
                 </text>
               </g>
             )}
             {ch.pos.target !== undefined && Number.isFinite(ch.pos.target) && (
               <g data-hft-target>
-                <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={yIn(ch.pos.target)} y2={yIn(ch.pos.target)} className="hft-s-win" strokeDasharray="5 3" />
+                {!off(ch.pos.target) && <line x1={Math.max(0, x(ch.pos.at))} x2={PW} y1={y(ch.pos.target)} y2={y(ch.pos.target)} className="hft-s-win" strokeDasharray="5 3" />}
                 <text {...labelAt(x(ch.pos.at), PW)} y={labelY(ch.pos.target, ch.pos.dir < 0)} className="hft-tick hft-f-win">
                   TARGET {priceFmt(ch.pos.target)}
-                  {off(ch.pos.target)}
+                  {away(ch.pos.target)}
                 </text>
               </g>
             )}
@@ -484,7 +489,7 @@ function PositionStrip({ ch, last: read }: { ch: HftChart; last: number | null }
   return (
     <div className={`hft-now ${cls}`} data-hft-position>
       <div className="hft-now-top">
-        <span className={`hft-now-side ${p.dir > 0 ? "long" : "short"}`}>{p.dir > 0 ? "LONG" : "SHORT"}</span>
+        <span className={`hft-now-side ${p.dir > 0 ? "long" : "short"}`}>{`${p.live ? "LIVE " : ""}${p.dir > 0 ? "LONG" : "SHORT"}`}</span>
         <span className="hft-now-at">at {priceFmt(p.entry)}</span>
         {openR !== null && (
           <span className="hft-rail" title="the first stop · the entry · price now · the target">
@@ -494,15 +499,17 @@ function PositionStrip({ ch, last: read }: { ch: HftChart; last: number | null }
             <i className={`hft-rail-now ${cls}`} style={{ left: at(openR) }} />
           </span>
         )}
-        <span className={`hft-now-stop ${p.locked || p.be ? "safe" : ""}`}>{stopWord(p)}</span>
+        <span className={`hft-now-stop ${stopWord(p) === "STOP" ? "" : "safe"}`} title={stopTip(p)}>
+          {stopWord(p)}
+        </span>
       </div>
       <Figures
         rows={[
-          ["Open profit", inR ? money(openR! * (ch.riskUsd ?? 0)) : `${signed((move / p.entry) * 1e4, 1)} bps`, cls],
+          ["Open profit", inR ? money(openR! * (p.riskUsd ?? ch.riskUsd ?? 0)) : `${signed((move / p.entry) * 1e4, 1)} bps`, cls],
           ["Now", inR ? `${signed(openR, 2)}R` : "—", inR ? cls : ""],
           ["R:R", rr !== null ? `1:${f(rr, 1)}` : "—"],
           p.gauge
-            ? ["Reversal", <i title={gaugeTip(p.gauge)} data-hft-gauge>{`${p.gauge.n} of ${p.gauge.of}`}</i>, p.gauge.n >= p.gauge.need ? "down" : ""]
+            ? ["Trend", <i title={trendTip(p.gauge)} data-hft-gauge>{TREND[p.gauge.trend]?.[0] ?? "—"}</i>, TREND[p.gauge.trend]?.[1] ?? ""]
             : ["Stop", p.stop !== undefined && Number.isFinite(p.stop) ? priceFmt(p.stop) : "—"],
         ]}
       />

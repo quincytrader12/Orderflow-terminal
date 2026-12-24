@@ -159,7 +159,7 @@ export function ForgeDesk() {
       {s.deployed.length > 0 && <Book s={s} />}
       <div className="muted hft-auto-line" data-forge-auto>
         {s.cfg.autoPaper
-          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · proof: six unseen months, final check, then 4 to 7 days on paper${(s.history.exam ?? 1) < 0.99 ? ` · exam history ${Math.round((s.history.exam ?? 0) * 100)}%` : ""}${s.turns?.n ? ` · reversals taken ${s.turns.n}, ${s.turns.savedR >= 0 ? "+" : "−"}${Math.abs(s.turns.savedR).toFixed(1)}R against holding` : ""}`
+          ? `Auto-paper · ${s.cfg.paperN} max · ${s.cfg.perModel} per model · proof: six unseen months, final check, then 4 to 7 days on paper${(s.history.exam ?? 1) < 0.99 ? ` · exam history ${Math.round((s.history.exam ?? 0) * 100)}%` : ""}`
           : "Auto-paper off"}
       </div>
       {!s.deployed.length ? (
@@ -202,7 +202,7 @@ function Funnel({ s, stageIdx }: { s: ForgeView; stageIdx: (id: string) => numbe
   const counts = s.stages.map((_st, i) => (i === 0 ? tested : s.cands.filter((c) => stageIdx(c.stage) >= i).length));
   const plain: Record<string, string> = {
     bred: "every bot the breeder ran over the history",
-    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold, breakeven) and the conditions it clearly loses under left out, from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — it fills an empty chart until a bot that also held up on unseen data takes the place",
+    trained: "pattern lab: every occurrence of the pattern found, its execution (stop, target, hold) and the conditions it clearly loses under left out, from how it resolved on the first 70%; then in profit there (enough trades, profit factor ≥ 1.15, t ≥ 1), evenly over months and coins — it fills an empty chart until a bot that also held up on unseen data takes the place",
     holdout: "still in profit on the last 30% it never saw",
     steady: "every third of the history positive; still positive without its best day",
     costs: "still positive at three times the slippage and a dearer taker fee",
@@ -854,7 +854,7 @@ function LivePanel({ s }: { s: ForgeView }) {
                 <td className={p.dir > 0 ? "up" : "down"}>{p.dir > 0 ? "Long" : "Short"}</td>
                 <td>{p.state}</td>
                 <td className="mono">{f(p.entry, 4)}</td>
-                <td className="mono">{f(p.stop, 4)}</td>
+                <td className={`mono ${(p.stop - p.entry) * p.dir > 0 ? "up" : ""}`}>{f(p.stop, 4)}</td>
                 <td className="mono">{f(p.target, 4)}</td>
                 <td className="mono">{f(p.size, 4)}</td>
                 <td className="mono">${f(p.riskUsd, 2)}</td>
