@@ -64,8 +64,10 @@ export const MAX_RISK = 0.05;
  * The position manager every trade gets, the same in the backtest, on paper and live: what a careful discretionary
  * trader does with an open position, written down. All of it in R (1 R: the risk the first stop set).
  *   lock     once it has run `lkAt` R the stop follows the best price, giving back at most `lk` of the run; from
- *            `midAt` of the way to the target at most `midLk`; from `nearAt` of it at most `nearLk`. If price has
- *            already fallen behind that level, it is closed there and then
+ *            `midAt` of the way to the target at most `midLk`; from `clAt` of it at most `clLk`, from `nearAt` at most
+ *            `nearLk`. While the move is losing its strength (weakOf: `wkN` of the three signs against it, or no new
+ *            best for `wkM` minutes) at most `wkLk`. The stop only ever moves up; if price has already fallen behind
+ *            that level, it is closed there and then
  *   bank     in profit after its costs and the move is spent: a run of `spAt` R whose two trend signs have both gone
  *            (gauge.mjs GONE), or one `spP` of the way to the target that has slipped behind its 4-hour average
  *   cut      a loser open for `ctM` minutes, `ctR` R under, that never ran `ctPk` R and whose trend has gone: closed
@@ -74,20 +76,27 @@ export const MAX_RISK = 0.05;
  * numbers were fixed): against the manager before it (breakeven at 1 R, a lock from 2 R that a 2 R target could never
  * reach) the average trade is the same (-0.0025 R, with an error of 0.004); full stops fall from 24 trades in 100 to
  * 10, the average loser from 0.65 R to 0.57 R and the spread of results by a seventh. Holding everything to its stop or
- * its target makes about 0.014 R a trade more and hands back one good run in six. Tighter locks, trailing
+ * its target makes about 0.014 R a trade more and hands back one good run in six.
+ * The steps for a fading move and for the last fifth of the way came later (v2.25): over 60,000 trades of five periods
+ * they cost 0.8% of the profit (within chance), and of the trades they change 7 in 10 end higher. Keeping half or more
+ * of every run from the start cost 5 to 60%, tightening after a sudden spike up to 36%. Trailing
  * under candles, halves taken early and closing on one big candle all cost more than they saved.
  */
-export const PM = { be: 0, lkAt: 0.75, lk: 0.6, midAt: 0.6, midLk: 0.5, nearAt: 0.9, nearLk: 0.15, spAt: 0.5, spP: 0.75, ctM: 360, ctR: 0.4, ctPk: 0.75 };
+export const PM = { be: 0, lkAt: 0.75, lk: 0.6, midAt: 0.6, midLk: 0.5, clAt: 0.8, clLk: 0.2, nearAt: 0.9, nearLk: 0.15, wkLk: 0.45, wkN: 2, wkM: 480, spAt: 0.5, spP: 0.75, ctM: 360, ctR: 0.4, ctPk: 0.75 };
 export function managed(q) {
   // the optimiser's raw read of a pattern (patterns.mjs fitPattern's first pick) only
   return { pm: !q.raw };
 }
 
+/** is the move losing its strength? `mask`: the signs against it (gauge.mjs); `idle`: minutes since its best */
+export const weakOf = (mask, idle) => idle >= PM.wkM || (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) >= PM.wkN;
+
 /** the profit (R) the stop must keep after a run of `peak` R towards a target `rr` R away; 0: none yet */
-export function lockOf(peak, rr) {
+export function lockOf(peak, rr, weak = false) {
   if (!(peak >= PM.lkAt)) return 0;
   const way = peak / rr;
-  return peak * (1 - (way >= PM.nearAt ? PM.nearLk : way >= PM.midAt ? PM.midLk : PM.lk));
+  const give = way >= PM.nearAt ? PM.nearLk : way >= PM.clAt ? PM.clLk : way >= PM.midAt ? PM.midLk : PM.lk;
+  return peak * (1 - (weak && PM.wkLk < give ? PM.wkLk : give));
 }
 
 /**
@@ -113,13 +122,14 @@ export const behind = (now) => (now > 0 ? 'profit lock' : 'loss cut');
 /** what a round trip costs in R: the fees of both ends and the slippage of a market exit */
 export const costR = (entry, risk, maker, C) => ((entry / risk) * ((maker ? C.makerBps : C.takerBps) + C.takerBps + C.slipBps)) / 1e4;
 
-/** an open position after a closed minute: the reason to close it at `px`, or '' with its stop where it belongs */
-export function manage(P, px, held, mask, cost) {
+/** an open position after the closed minute `t`: the reason to close it at `px`, or '' with its stop where it belongs */
+export function manage(P, px, t, mask, cost) {
   const now = ((px - P.entry) * P.dir) / P.risk;
   const rr = Math.abs(P.target - P.entry) / P.risk;
-  const why = verdictOf(now, P.peak, rr, held, mask, cost);
+  const why = verdictOf(now, P.peak, rr, (t - P.at) / MIN, mask, cost);
   if (why) return why;
-  const keep = lockOf(P.peak, rr);
+  // (a position from before its best run was timed: from now)
+  const keep = lockOf(P.peak, rr, weakOf(mask, (t - (P.peakAt ??= t)) / MIN));
   if (keep > 0) {
     if (now <= keep) return behind(now);
     const lvl = P.entry + P.dir * P.risk * keep;
@@ -198,7 +208,7 @@ export class BotSim {
         return null;
       }
       this.tot.filled++;
-      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + Math.min(q.hold, MAX_HOLD) * MIN, maker, ...managed(q), peak: 0, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
+      this.pos = { dir: q.dir, entry: fill, stop: q.stop, stop0: q.stop, target: q.target, at: t, until: t + Math.min(q.hold, MAX_HOLD) * MIN, maker, ...managed(q), peak: 0, peakAt: t, locked: false, why: q.why ?? '', risk: Math.abs(fill - q.stop) };
       this.order = null;
       this.state = 'in';
       // the fill's own minute: only the stop (a market fill at the open sees the whole minute after it)
@@ -211,7 +221,7 @@ export class BotSim {
     const P = this.pos;
     const x = this.step(P, t, o, h, l, c);
     if (x) return this.exit(x.px, t, x.why, x.maker, x.open);
-    const why = P.pm ? manage(P, c, (t - P.at) / MIN, g ? (P.dir > 0 ? g.L : g.S) : 0, costR(P.entry, P.risk, P.maker, C)) : '';
+    const why = P.pm ? manage(P, c, t, g ? (P.dir > 0 ? g.L : g.S) : 0, costR(P.entry, P.risk, P.maker, C)) : '';
     return why ? this.exit(c, t, why, false) : null;
   }
 
@@ -222,7 +232,10 @@ export class BotSim {
     if (P.dir > 0 ? h >= P.target * (1 + thr) : l <= P.target * (1 - thr)) return { px: P.target, why: 'target', maker: true };
     if (t + MIN >= P.until) return { px: c, why: 'time', maker: false };
     const fav = P.risk > 0 ? (P.dir > 0 ? h - P.entry : P.entry - l) / P.risk : 0;
-    if (fav > P.peak) P.peak = fav;
+    if (fav > P.peak) {
+      P.peak = fav;
+      P.peakAt = t;
+    }
     return null;
   }
 

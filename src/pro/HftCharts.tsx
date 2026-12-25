@@ -40,7 +40,7 @@ function stopWord(p: NonNullable<HftChart["pos"]>) {
 }
 const isStop = (p: NonNullable<HftChart["pos"]>) => stopWord(p).startsWith("STOP");
 /** what the position manager (electron/forge/sim.mjs PM) is doing with the trade */
-const stopTip = (p: NonNullable<HftChart["pos"]>) => `Best run ${signed(p.peak ?? 0, 2)}R. Profit is locked from +0.75R, tighter as the target nears; the bot's other coins then get less room.`;
+const stopTip = (p: NonNullable<HftChart["pos"]>) => `Best run ${signed(p.peak ?? 0, 2)}R. Profit is locked from +0.75R, tighter when the move fades or the target nears; the bot's other coins then get less room.`;
 const TREND = { with: ["With it", ""], weak: ["Weakening", ""], gone: ["Gone", "down"] } as const;
 const SIGN = { day: "price is past the day's average", push: "the last 4 hours moved against it", tired: "price slipped behind its 4-hour average" } as Record<string, string>;
 const trendTip = (g: NonNullable<NonNullable<HftChart["pos"]>["gauge"]>) => `${g.signs.length ? g.signs.map((x) => SIGN[x] ?? x).join("; ") : "Nothing against the trade"}. When the trend is gone, profit is banked and an old loser is cut.`;

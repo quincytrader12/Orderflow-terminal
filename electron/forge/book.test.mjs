@@ -137,17 +137,18 @@ describe('live', () => {
       closePosition: async (_, sym) => void closed.push(sym),
     };
     const done = [];
-    const now = 10_000 * MIN;
+    let now = 10_000 * MIN;
     const live = new ForgeLive({ ccxt, secretOf: () => 'k', priceOf: (c) => px[c], now: () => now, say: () => {}, onClosed: (t) => done.push(t) });
     for (const coin of ['BTC', 'SOL']) {
       await live.enter({ id: 'b1', name: 'bot', style: 'scalp' }, coin, { dir: 1, type: 'market', stop: 98, target: 106, hold: 600 }, { riskUsd: 10, maxUsd: 10_000 });
       status.set(orders.at(-1).id, { status: 'closed', filled: 5, average: 100 });
       await live.tick();
     }
-    const minute = async (at) => {
+    const minute = async (at, mask = 0, later = 0) => {
+      now += later;
       Object.assign(px, at);
       await live.tick();
-      for (const [c, p] of Object.entries(at)) live.minute(c, { t: now + MIN, h: p, l: p, c: p }, { L: 0, S: 0 });
+      for (const [c, p] of Object.entries(at)) live.minute(c, { t: now + MIN, h: p, l: p, c: p }, { L: mask, S: mask });
       await live.tick();
     };
     return { live, orders, status, closed, done, minute };
@@ -168,6 +169,28 @@ describe('live', () => {
     await x.live.tick();
     expect(x.done[0]).toMatchObject({ coin: 'SOL', why: 'risk cut' });
     expect(x.live.pos.get('BTC').got).toBeLessThan(0);
+  });
+
+  it('the lock on the exchange follows the strength of the move, and never goes back', async () => {
+    const last = (x) => stops(x, 'BTC').at(-1).triggerPrice;
+    const x = await book();
+    // +0.9 R of 3 R: 40% kept
+    await x.minute({ BTC: 101.8 });
+    expect(last(x)).toBeCloseTo(100.72);
+    await x.minute({ BTC: 101.7 }, 1);
+    expect(stops(x, 'BTC').length).toBe(2);
+    // two signs against it: 55%
+    await x.minute({ BTC: 101.6 }, 6);
+    expect(last(x)).toBeCloseTo(100.99);
+    // the move picks up again: the stop stays, until the run itself earns more
+    await x.minute({ BTC: 102 });
+    expect(stops(x, 'BTC').length).toBe(3);
+    await x.minute({ BTC: 103 });
+    expect(last(x)).toBeCloseTo(101.2);
+    // no new best for 8 hours
+    await x.minute({ BTC: 102.8 }, 0, 481 * MIN);
+    expect(last(x)).toBeCloseTo(101.65);
+    expect(x.closed).toEqual([]);
   });
 
   it('SOL already further under when BTC locks: closed at market', async () => {

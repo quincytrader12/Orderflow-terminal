@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { BotSim, FORGE_COSTS, PM, lockOf, managed, MAX_HOLD } from './sim.mjs';
-import { DAY_BIT, GONE, TIRED_BIT, gaugeNow, readGauge, signNames } from './gauge.mjs';
+import { DAY_BIT, PUSH_BIT, GONE, TIRED_BIT, gaugeNow, readGauge, signNames } from './gauge.mjs';
 import { play } from './patterns.mjs';
 
 const MIN = 60_000;
@@ -39,9 +39,22 @@ describe('position management', () => {
     expect(lockOf(0.74, 3)).toBe(0);
     expect(lockOf(0.75, 3)).toBeCloseTo(0.3);
     expect(lockOf(1.8, 3)).toBeCloseTo(0.9); // 60% of the way
+    expect(lockOf(2.41, 3)).toBeCloseTo(1.928); // 80% of the way
     expect(lockOf(2.7, 3)).toBeCloseTo(2.295); // 90% of the way
-    // it only ever rises
-    for (const rr of [1.5, 2, 3, 5]) for (let p = 0.75, was = 0; p < rr; p += 0.01) expect(lockOf(p, rr)).toBeGreaterThan(was), (was = lockOf(p, rr));
+    expect(lockOf(0.87, 2)).toBeCloseTo(0.348);
+    expect(lockOf(0.87, 2, true)).toBeCloseTo(0.4785); // the move is fading
+    for (const rr of [1.5, 2, 3, 5]) {
+      for (const weak of [false, true]) {
+        for (let p = 0.75, was = 0; p < rr; p += 0.01) {
+          const k = lockOf(p, rr, weak);
+          // it only ever rises, a fading move never keeps less, and nothing keeps less than the lock before v2.25 did
+          expect(k).toBeGreaterThan(was);
+          expect(k).toBeGreaterThanOrEqual(lockOf(p, rr));
+          expect(k).toBeGreaterThanOrEqual(p * (p / rr >= 0.9 ? 0.85 : p / rr >= 0.6 ? 0.5 : 0.4) - 1e-9);
+          was = k;
+        }
+      }
+    }
   });
 
   /** a trade from its entry, stop and target through [high, low, close] minutes */
@@ -76,6 +89,21 @@ describe('position management', () => {
     // the same spike and fall inside one minute: out at that minute's close, not left to the first stop
     const w = trade(1, e, 59.31, 66.65, [[e + 0.95 * R, e, e + 0.09 * R]]).tr;
     expect([w.why, +w.r.toFixed(2)]).toEqual(['profit lock', 0.09]);
+  });
+
+  it('the lock follows the strength of the move: up when two signs turn or it stalls for 8 hours, never back down', () => {
+    const run = (n, mask) => trade(1, 100, 99, 102, [[100.87, 100, 100.8], ...Array.from({ length: n }, () => [100.8, 100.6, 100.7])], { mask }).P;
+    expect(run(100, () => 0).stop).toBeCloseTo(100.348);
+    // one sign is a pause
+    expect(run(100, () => DAY_BIT).stop).toBeCloseTo(100.348);
+    // two: up, and it stays up when they are gone again
+    expect(run(100, (k) => (k === 50 ? PUSH_BIT | TIRED_BIT : 0)).stop).toBeCloseTo(100.4785);
+    // no new best for 8 hours
+    expect(run(479, () => 0).stop).toBeCloseTo(100.348);
+    expect(run(480, () => 0).stop).toBeCloseTo(100.4785);
+    // price already behind the higher lock: out there and then
+    const { tr } = trade(1, 100, 99, 102, [[100.87, 100, 100.8], [100.8, 100.4, 100.42]], { mask: (k) => (k ? PUSH_BIT | TIRED_BIT : 0) });
+    expect([tr.why, +tr.r.toFixed(2)]).toEqual(['profit lock', 0.42]);
   });
 
   it('a short is managed the same way', () => {

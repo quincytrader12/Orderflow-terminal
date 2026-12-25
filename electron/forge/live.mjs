@@ -8,7 +8,7 @@
 // power gone; a spent move is banked and a dead loser cut at market. Positions are saved, and on start-up each one
 // is checked against the exchange before anything else happens.
 
-import { managed, lockOf, behind, verdictOf, costR, MAX_HOLD } from './sim.mjs';
+import { managed, lockOf, weakOf, behind, verdictOf, costR, MAX_HOLD } from './sim.mjs';
 import { bookRule, joinBook, payBook } from './book.mjs';
 const MIN = 60_000;
 /** the stop is moved once the lock has risen this much (R): not an order for every tick */
@@ -242,9 +242,13 @@ export class ForgeLive {
     const risk = Math.abs(p.entryPx - p.stop0);
     if (p.pm === false || !(px > 0) || !(risk > 0)) return;
     const run = ((px - p.entryPx) * p.dir) / risk;
-    if (run > (p.peak ?? 0)) p.peak = run;
+    if (run > (p.peak ?? 0)) {
+      p.peak = run;
+      p.peakAt = now;
+      p.weak = false;
+    }
     // the profit lock (sim.mjs lockOf): the exchange's own stop follows the run, so the profit is kept there
-    const keep = lockOf(p.peak ?? 0, Math.abs(p.target - p.entryPx) / risk);
+    const keep = lockOf(p.peak ?? 0, Math.abs(p.target - p.entryPx) / risk, p.weak);
     const lvl = p.entryPx + p.dir * risk * keep;
     if (!(keep > 0) || (lvl - p.stop) * p.dir < risk * LOCK_STEP) return this.stepBook(p, secret, px, risk);
     // price is already behind what should be locked: closed there and then
@@ -290,18 +294,28 @@ export class ForgeLive {
     // a minute that began before the entry says nothing about the trade's run
     if (!(risk > 0) || b.t < opened) return false;
     const best = ((p.dir > 0 ? b.h : b.l) - p.entryPx) * p.dir;
-    if (best / risk > (p.peak ?? 0)) p.peak = best / risk;
+    if (best / risk > (p.peak ?? 0)) {
+      p.peak = best / risk;
+      p.peakAt = b.t;
+      p.weak = false;
+    }
     if (!fresh || !g) return false;
     const now = ((b.c - p.entryPx) * p.dir) / risk;
     const cost = costR(p.entryPx, risk, p.maker, { ...this.fees, slipBps: this.slipBps });
-    p.exitNow = verdictOf(now, p.peak, Math.abs(p.target - p.entryPx) / risk, (b.t - opened) / MIN, p.dir > 0 ? g.L : g.S, cost) || p.exitNow;
+    const mask = p.dir > 0 ? g.L : g.S;
+    const rr = Math.abs(p.target - p.entryPx) / risk;
+    p.exitNow = verdictOf(now, p.peak, rr, (b.t - opened) / MIN, mask, cost) || p.exitNow;
     if (p.exitNow) return true;
+    // the move is losing its strength: the lock takes more of the run (the next pass moves the exchange's stop)
+    p.weak = weakOf(mask, (b.t - (p.peakAt ??= b.t)) / MIN);
     // managed with the bot's other positions the same way (book.mjs), as on paper
     const view = (x) => ({ ...x, entry: x.entryPx });
     const x = bookRule(view(p), this.sibs(p).map(view), b.c, { ...this.fees, slipBps: this.slipBps });
     if (x?.out) p.exitNow = x.out;
     else if (x && (x.stop - p.stop) * p.dir >= risk * BOOK_STEP) p.want = x;
-    return !!(p.exitNow || p.want);
+    const keep = p.weak ? lockOf(p.peak, rr, true) : 0;
+    const raise = keep > 0 && (p.entryPx + p.dir * risk * keep - p.stop) * p.dir >= risk * LOCK_STEP;
+    return !!(p.exitNow || p.want || raise);
   }
 
   /** closed at market: the position first, its stop and target after, so it is never without a stop if the close fails */

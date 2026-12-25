@@ -24,7 +24,7 @@ import { Engine } from './concepts.mjs';
 import { Bot, MODELS, geneSpace, engineKey, blockedBy, sessionOf, withTrend, momentumOf } from './models.mjs';
 import { KZ_IDS } from './time.mjs';
 import { NEWS_LEVELS, currentNews } from './news.mjs';
-import { FORGE_COSTS, HOUSE, WAIT_MS, PM, managed, lockOf, behind, verdictOf, costR, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD, MAX_RISK } from './sim.mjs';
+import { FORGE_COSTS, HOUSE, WAIT_MS, PM, managed, lockOf, weakOf, behind, verdictOf, costR, statsOf, warmFrom, STOPS, MAX_RR, MAX_HOLD, MAX_RISK } from './sim.mjs';
 import { gaugeOf } from './gauge.mjs';
 
 const MIN = 60_000;
@@ -294,6 +294,8 @@ export function play(data, oc, p, C = FORGE_COSTS) {
   const cost = costR(fill, riskF, maker, C);
   let cur = stop;
   let peak = 0;
+  let peakT = t[y];
+  let fadeT = Infinity; // when a run worth locking has gone wkM minutes without a new best
   let locked = false;
   for (let z = y + 1; z < n; z++) {
     const hz = h[z];
@@ -312,13 +314,18 @@ export function play(data, oc, p, C = FORGE_COSTS) {
     }
     const fav = (long ? hz - fill : fill - lz) / riskF;
     const newPeak = fav > peak;
-    if (newPeak) peak = fav;
-    if (!signs || (!newPeak && !signs[z])) continue;
+    if (newPeak) {
+      peak = fav;
+      peakT = t[z];
+      if (peak >= PM.lkAt) fadeT = peakT + PM.wkM * MIN;
+    }
+    if (!signs || (!newPeak && !signs[z] && t[z] < fadeT)) continue;
+    const weak = fadeT < Infinity && weakOf(signs[z], (t[z] - peakT) / MIN);
     const now = ((c[z] - fill) * dir) / riskF;
     let why = signs[z] ? verdictOf(now, peak, rr, (t[z] - t[y]) / MIN, signs[z], cost) : '';
-    // the lock only rises when the trade makes a new best
-    if (!why && newPeak) {
-      const keep = lockOf(peak, rr);
+    // the lock only rises when the trade makes a new best, or its move weakens
+    if (!why && (newPeak || weak)) {
+      const keep = lockOf(peak, rr, weak);
       if (keep > 0) {
         if (now <= keep) why = behind(now);
         else {
